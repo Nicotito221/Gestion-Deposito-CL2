@@ -20,6 +20,7 @@ import { CyclicCount } from "./pages/CyclicCount";
 import { SupplyOrderBom } from "./pages/SupplyOrderBom";
 import { MaterialConfig } from "./pages/MaterialConfig";
 import { UserManagement } from "./pages/UserManagement";
+import { ContenedoresPlanificacion } from "./pages/ContenedoresPlanificacion";
 
 export const router = createBrowserRouter([
   {
@@ -206,6 +207,18 @@ export const router = createBrowserRouter([
             blockedSectors={["CL2"]}
           >
             <CyclicCount />
+          </ProtectedRoute>
+        ),
+      },
+      {
+        path: "contenedores-planificacion",
+        element: (
+          <ProtectedRoute
+            roles={["administrador", "gerente", "jefe", "analista"]}
+            blockedRoles={["deposito", "operario_deposito"]}
+            blockedSectors={["CL2"]}
+          >
+            <ContenedoresPlanificacion />
           </ProtectedRoute>
         ),
       },
