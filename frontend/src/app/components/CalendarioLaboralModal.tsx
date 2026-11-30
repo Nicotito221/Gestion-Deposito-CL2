@@ -54,7 +54,7 @@ export function CalendarioLaboralModal({
   const [diasFactoresMap, setDiasFactoresMap] = useState<Record<string, number>>({});
   const [factorModalOpen, setFactorModalOpen] = useState<boolean>(false);
   const [targetDia, setTargetDia] = useState<RundownCalendarioDia | null>(null);
-  const [inputFactor, setInputFactor] = useState<number>(1.0);
+  const [inputPorcentaje, setInputPorcentaje] = useState<number>(100);
   const [mesesCargados, setMesesCargados] = useState<MesDisponibleItem[]>([]);
 
   useEffect(() => {
@@ -105,19 +105,19 @@ export function CalendarioLaboralModal({
       });
     } else {
       setTargetDia(dia);
-      setInputFactor(1.0);
+      setInputPorcentaje(100);
       setFactorModalOpen(true);
     }
   };
 
   const handleConfirmarFactor = () => {
     if (!targetDia) return;
-    if (isNaN(inputFactor) || inputFactor <= 0 || inputFactor > 1) {
-      toast.error("El porcentaje/factor debe ser un valor mayor a 0 y menor o igual a 1 (ej: 0.5, 1.0)");
+    if (isNaN(inputPorcentaje) || inputPorcentaje <= 0 || inputPorcentaje > 100) {
+      toast.error("El porcentaje debe ser mayor a 0 y menor o igual a 100 (ej: 35, 50, 100)");
       return;
     }
     const fecha = targetDia.fecha;
-    const factorNum = Number(inputFactor);
+    const factorNum = Number(inputPorcentaje) / 100;
 
     setCalData((prev) => {
       if (!prev) return prev;
@@ -402,7 +402,7 @@ export function CalendarioLaboralModal({
 
               <div className="space-y-2">
                 <Label className="text-xs font-semibold text-slate-700">
-                  Porcentaje / Factor de Producción (&gt; 0 y &le; 1)
+                  Porcentaje de Producción (&gt; 0 y &le; 100)
                 </Label>
                 <p className="text-[11px] text-slate-500">
                   Indica qué proporción de un día promedio se asignará a cada producto en esta fecha:
@@ -410,20 +410,20 @@ export function CalendarioLaboralModal({
 
                 <div className="grid grid-cols-4 gap-1.5">
                   {[
-                    { label: "100%", val: 1.0 },
-                    { label: "75%", val: 0.75 },
-                    { label: "50%", val: 0.5 },
-                    { label: "25%", val: 0.25 },
+                    { label: "100%", val: 100 },
+                    { label: "75%", val: 75 },
+                    { label: "50%", val: 50 },
+                    { label: "25%", val: 25 },
                   ].map((p) => (
                     <Button
                       key={p.val}
                       type="button"
-                      variant={inputFactor === p.val ? "default" : "outline"}
+                      variant={inputPorcentaje === p.val ? "default" : "outline"}
                       size="sm"
-                      onClick={() => setInputFactor(p.val)}
-                      className={`text-xs h-8 ${inputFactor === p.val ? "bg-indigo-600 text-white" : ""}`}
+                      onClick={() => setInputPorcentaje(p.val)}
+                      className={`text-xs h-8 ${inputPorcentaje === p.val ? "bg-indigo-600 text-white" : ""}`}
                     >
-                      {p.label} ({p.val})
+                      {p.label}
                     </Button>
                   ))}
                 </div>
@@ -431,21 +431,21 @@ export function CalendarioLaboralModal({
                 <div className="pt-2 flex items-center gap-2">
                   <Input
                     type="number"
-                    min="0.01"
-                    max="1"
-                    step="0.05"
-                    value={inputFactor}
-                    onChange={(e) => setInputFactor(parseFloat(e.target.value) || 0)}
+                    min="1"
+                    max="100"
+                    step="1"
+                    value={inputPorcentaje}
+                    onChange={(e) => setInputPorcentaje(parseFloat(e.target.value.replace(",", ".")) || 0)}
                     className="h-9 text-xs font-mono font-bold"
                   />
                   <span className="text-xs font-semibold text-slate-600 whitespace-nowrap">
-                    = {Math.round((inputFactor || 0) * 100)}% de jornada promedio
+                    % de jornada promedio
                   </span>
                 </div>
               </div>
 
               <div className="p-2.5 bg-indigo-50/70 border border-indigo-200 rounded-lg text-[11px] text-indigo-900">
-                Los días ya planificados permanecerán intactos. Cada producto recibirá: <b>(Promedio diario × {inputFactor})</b> en esta nueva fecha.
+                Los días ya planificados permanecerán intactos. Cada producto recibirá: <b>(Promedio diario × {inputPorcentaje}%)</b> en esta nueva fecha.
               </div>
             </div>
           )}
