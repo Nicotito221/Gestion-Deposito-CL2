@@ -326,6 +326,24 @@ class SupplyService:
         if descuento_hoy:
             consolidator.aplicar_descuento_dia(get_argentina_today(), descuento_hoy)
 
+    @staticmethod
+    def _completar_dias_sin_consumo(consolidator: ProductionConsolidator) -> None:
+        from app.repositories.supply_repository import SPANISH_MONTHS
+
+        meses = {
+            (d.year, d.month)
+            for d in (consolidator.resolve_date_obj(c) for c in consolidator.daily_columns)
+            if d is not None
+        }
+        for anio, mes in meses:
+            dia = date(anio, mes, 1)
+            while dia.month == mes:
+                col_name = f"{dia.day}-{SPANISH_MONTHS.get(mes, 'mes')}"
+                if col_name not in consolidator.daily_columns:
+                    consolidator.daily_columns.append(col_name)
+                    consolidator.custom_tentative_dates[col_name] = dia.strftime("%d.%m.%Y")
+                dia += timedelta(days=1)
+
     def export_excel(
         self,
         fecha_corte: Optional[date] = None,
@@ -333,6 +351,7 @@ class SupplyService:
         descuento_hoy: Optional[float] = None,
     ) -> Tuple[str, str]:
         consolidator, filename = self._build_consolidator_from_db()
+        self._completar_dias_sin_consumo(consolidator)
         self._aplicar_fechas_tentativas(consolidator, fechas_tentativas)
         self._aplicar_descuento_hoy(consolidator, descuento_hoy)
         if fecha_corte is not None:
