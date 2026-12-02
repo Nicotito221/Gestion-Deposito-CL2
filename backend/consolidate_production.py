@@ -938,7 +938,24 @@ class ProductionConsolidator:
             ('Consumo', self.calculate_consumption(recalcular_bom=False))
         ]
 
-        _, columnas_tentativas = self.get_sorted_columns()
+        columnas_diarias, columnas_tentativas = self.get_sorted_columns()
+        columnas_valor = set(columnas_diarias) | set(columnas_tentativas) | {'Total'}
+
+        def tiene_cantidad(fila: List[Union[str, float]], indices: List[int]) -> bool:
+            for i in indices:
+                v = fila[i] if i < len(fila) else None
+                if isinstance(v, (int, float)) and abs(v) >= 0.5:
+                    return True
+            return False
+
+        datasets_filtrados = []
+        for key, (headers, rows) in datasets:
+            indices = [i for i, h in enumerate(headers) if h in columnas_valor]
+            if indices:
+                rows = [r for r in rows if tiene_cantidad(r, indices)]
+            datasets_filtrados.append((key, (headers, rows)))
+        datasets = datasets_filtrados
+
         etiquetas_tentativas = {
             c: f"{c} ({self.resolve_date_str(c).replace('.', '/')})" for c in columnas_tentativas if 'TOTAL' not in c.upper()
         }
