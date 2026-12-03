@@ -122,3 +122,28 @@ def apertura_retroactiva(
             pl += e.uso - e.entregas_planta
             tot += e.uso - e.arribos_externos + e.scrap
     return pl, tot
+
+
+def calcular_cobertura(stocks: List[float], usos: List[float]) -> List[Optional[float]]:
+    primero_posterior: List[Optional[float]] = [None] * len(usos)
+    siguiente: Optional[float] = None
+    for i in range(len(usos) - 1, -1, -1):
+        primero_posterior[i] = siguiente
+        if usos[i] > 0:
+            siguiente = usos[i]
+
+    resultado: List[Optional[float]] = []
+    ultimo: Optional[float] = None
+    for stock, uso in zip(stocks, usos):
+        if uso > 0:
+            ref: Optional[float] = uso
+            ultimo = uso
+        else:
+            ref = ultimo if ultimo is not None else primero_posterior[len(resultado)]
+        if stock <= 0:
+            resultado.append(0.0)
+        elif ref is None:
+            resultado.append(None)
+        else:
+            resultado.append(round(stock / ref, 2))
+    return resultado

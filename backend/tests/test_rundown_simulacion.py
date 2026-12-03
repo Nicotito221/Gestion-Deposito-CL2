@@ -4,6 +4,7 @@ from app.services.rundown_simulacion import (
     EntradasDia,
     PlanMes,
     apertura_retroactiva,
+    calcular_cobertura,
     plan_vehiculos_mes,
     simular_stock,
 )
@@ -97,3 +98,23 @@ def test_apertura_retroactiva_inversa_de_simular():
     pl, tot = apertura_retroactiva(fechas, ent, 100.0, 400.0, False)
     r = simular_stock(fechas, ent, pl, tot, False)
     assert r[-1].stock_planta == 100.0 and r[-1].stock_total == 400.0
+
+
+def test_cobertura_dia_normal():
+    assert calcular_cobertura([1000.0], [200.0]) == [5.0]
+
+
+def test_cobertura_fin_de_semana_con_arribo_usa_ultimo_uso():
+    assert calcular_cobertura([400.0, 1400.0], [100.0, 0.0]) == [4.0, 14.0]
+
+
+def test_cobertura_primer_dia_sin_uso_usa_siguiente():
+    assert calcular_cobertura([500.0, 400.0], [0.0, 100.0]) == [5.0, 4.0]
+
+
+def test_cobertura_sin_consumo_es_none():
+    assert calcular_cobertura([10000.0, 10000.0], [0.0, 0.0]) == [None, None]
+
+
+def test_cobertura_stock_negativo_es_cero():
+    assert calcular_cobertura([-5.0], [0.0]) == [0.0]

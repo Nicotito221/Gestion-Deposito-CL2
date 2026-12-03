@@ -100,7 +100,7 @@ class RundownDayCell(BaseModel):
     stock_final: float
     stock_planta: float = 0.0
     stock_cl2: float = 0.0
-    dias_cobertura: float
+    dias_cobertura: Optional[float] = None
     alerta_quiebre: bool
     tiene_ajuste: bool = False
     desvio_ajuste: float = 0.0
