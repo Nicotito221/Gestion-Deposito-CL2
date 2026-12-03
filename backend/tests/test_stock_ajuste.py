@@ -19,3 +19,12 @@ def test_clave_factura_trata_vacio_y_none_igual():
     assert clave_factura(None) == ""
     assert clave_factura("  ") == ""
     assert clave_factura(" F-1 ") == "F-1"
+
+
+def test_elegir_filas_arribo_prefiere_el_estado_objetivo_y_descarta_el_otro():
+    from app.repositories.rundown_repository import elegir_filas_arribo
+
+    assert elegir_filas_arribo([(1, "planificado"), (2, "confirmado")], "confirmado") == (2, [1])
+    assert elegir_filas_arribo([(1, "planificado"), (2, "confirmado")], "planificado") == (1, [2])
+    assert elegir_filas_arribo([(1, "planificado")], "confirmado") == (1, [])
+    assert elegir_filas_arribo([], "confirmado") == (None, [])

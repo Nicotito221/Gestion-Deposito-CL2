@@ -290,6 +290,38 @@ def test_edicion_manual_en_cero_no_toca_el_arribo_de_una_factura(material_cl2: D
     assert arribos[0][1] == 100.0
 
 
+def test_edicion_manual_confirmada_absorbe_el_planificado_de_la_misma_factura(material_cl2: Dict[str, Any]):
+    id_material = material_cl2["id_material"]
+    eta = get_argentina_today() + timedelta(days=5)
+    stock_inicial = _stock_actual(id_material)
+    for estado, cantidad in (("planificado", 50), ("confirmado", 30)):
+        _exec(
+            """
+            INSERT INTO dbo.rundown_transito_arribo (
+                id_proveedor, id_material, fecha_eta, tipo_via, factura_numero, cantidad, estado, destino
+            )
+            VALUES (?, ?, ?, 'Maritimo', ?, ?, ?, 'total')
+            """,
+            (material_cl2["id_proveedor"], id_material, eta, FACTURA, cantidad, estado),
+        )
+
+    RundownRepository().upsert_ingreso_dia(
+        id_proveedor=material_cl2["id_proveedor"],
+        id_material=id_material,
+        fecha_eta=eta,
+        tipo_via="Maritimo",
+        cantidad=80.0,
+        factura_numero=FACTURA,
+        estado="confirmado",
+    )
+
+    arribos = _arribos(id_material)
+    assert len(arribos) == 1
+    assert arribos[0][0] == "confirmado"
+    assert arribos[0][1] == 80.0
+    assert _stock_actual(id_material) == pytest.approx(stock_inicial + 50)
+
+
 def test_migracion_24_es_idempotente_y_registra_version_una_vez():
     execute_sql_file(MIGRACION)
     ingresos_antes = _fetchall("SELECT COUNT(*) FROM dbo.rundown_transito_arribo WHERE estado = 'planificado'")

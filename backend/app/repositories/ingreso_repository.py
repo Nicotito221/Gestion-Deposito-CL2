@@ -325,7 +325,7 @@ class IngresoRepository:
         factura: str, po: Optional[str], cantidad: float, fecha_eta: date, tipo_via: str,
     ) -> None:
         factura = factura.strip()
-        po = po.strip() if po else None
+        po = (po.strip() or None) if po else None
         cursor.execute(
             """
             SELECT TOP 1 id_transito

@@ -31,6 +31,13 @@ def clave_factura(factura_numero: Optional[str]) -> str:
     return (factura_numero or "").strip()
 
 
+def elegir_filas_arribo(filas: List[Tuple[int, str]], estado_objetivo: str) -> Tuple[Optional[int], List[int]]:
+    if not filas:
+        return None, []
+    ordenadas = sorted(filas, key=lambda f: 0 if f[1] == estado_objetivo else 1)
+    return ordenadas[0][0], [f[0] for f in ordenadas[1:]]
+
+
 class RundownRepository:
     def __init__(self, connection_factory=get_db_connection) -> None:
         self._get_connection = connection_factory
@@ -939,9 +946,17 @@ class RundownRepository:
                     """,
                     (id_proveedor, id_material, fecha_eta, tipo_via, destino, factura_clave),
                 )
-                row = cursor.fetchone()
-                if row:
-                    anterior = (str(row[1]), float(row[2] or 0.0), str(row[3]))
+                existentes = {int(r[0]): (str(r[1]), float(r[2] or 0.0), str(r[3])) for r in cursor.fetchall()}
+                id_destino, ids_sobrantes = elegir_filas_arribo(
+                    [(i, v[0]) for i, v in existentes.items()], estado
+                )
+                for id_sobrante in ids_sobrantes:
+                    cursor.execute(
+                        "DELETE FROM dbo.rundown_transito_arribo WHERE id_transito = ?", (id_sobrante,)
+                    )
+                    borrados.append(existentes[id_sobrante])
+                if id_destino is not None:
+                    anterior = existentes[id_destino]
                     cursor.execute(
                         """
                         UPDATE dbo.rundown_transito_arribo
@@ -952,7 +967,7 @@ class RundownRepository:
                             estado = ?
                         WHERE id_transito = ?
                         """,
-                        (cantidad, po_numero, factura_numero, observacion, estado, row[0]),
+                        (cantidad, po_numero, factura_clave or None, observacion, estado, id_destino),
                     )
                 else:
                     cursor.execute(
@@ -961,7 +976,7 @@ class RundownRepository:
                         (id_proveedor, id_material, fecha_eta, tipo_via, po_numero, factura_numero, cantidad, observacion, estado, destino)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (id_proveedor, id_material, fecha_eta, tipo_via, po_numero, factura_numero, cantidad, observacion, estado, destino),
+                        (id_proveedor, id_material, fecha_eta, tipo_via, po_numero, factura_clave or None, cantidad, observacion, estado, destino),
                     )
 
             delta = delta_confirmado(borrados, anterior, estado if cantidad != 0 else "planificado", cantidad, tipo_via)
