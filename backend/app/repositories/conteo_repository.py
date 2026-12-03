@@ -5,7 +5,7 @@ import pyodbc
 from app.core.config import get_db_connection
 from app.core.time import get_argentina_now
 from app.repositories.auditoria_repository import AuditoriaRepository
-from app.services.auditoria_detalle import construir_detalle
+from app.core.auditoria_detalle import construir_detalle
 
 
 class ConteoRepository:

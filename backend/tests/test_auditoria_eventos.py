@@ -1,6 +1,6 @@
 from datetime import date
 
-from app.services.auditoria_detalle import (
+from app.core.auditoria_detalle import (
     construir_detalle,
     eventos_upsert_arribo,
     items_cantidades,

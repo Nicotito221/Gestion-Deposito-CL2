@@ -28,3 +28,12 @@ def test_elegir_filas_arribo_prefiere_el_estado_objetivo_y_descarta_el_otro():
     assert elegir_filas_arribo([(1, "planificado"), (2, "confirmado")], "planificado") == (1, [2])
     assert elegir_filas_arribo([(1, "planificado")], "confirmado") == (1, [])
     assert elegir_filas_arribo([], "confirmado") == (None, [])
+
+
+def test_total_base_con_planta_conserva_el_cl2_de_la_base():
+    from app.repositories.rundown_repository import total_base_con_planta
+
+    assert total_base_con_planta(30.0, 100.0, 40.0) == 90.0
+    assert total_base_con_planta(30.0, 100.0, None) == 130.0
+    assert total_base_con_planta(30.0, 20.0, 40.0) == 30.0
+    assert total_base_con_planta(30.0, None, 40.0) is None

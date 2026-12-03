@@ -1,10 +1,10 @@
--- Duplicados que impiden crear las unicidades de la migracion 23.
+-- Duplicados que impiden crear las unicidades de las migraciones 23 y 24.
 
--- UX_rta_clave: arribos en transito repetidos
-SELECT id_proveedor, id_material, fecha_eta, tipo_via, destino, COUNT(*) AS cantidad_filas,
-       MIN(id_transito) AS primer_id, MAX(id_transito) AS ultimo_id
+-- UX_rta_clave_factura: arribos en transito repetidos
+SELECT id_proveedor, id_material, fecha_eta, tipo_via, destino, estado, factura_numero,
+       COUNT(*) AS cantidad_filas, MIN(id_transito) AS primer_id, MAX(id_transito) AS ultimo_id
 FROM dbo.rundown_transito_arribo
-GROUP BY id_proveedor, id_material, fecha_eta, tipo_via, destino
+GROUP BY id_proveedor, id_material, fecha_eta, tipo_via, destino, estado, factura_numero
 HAVING COUNT(*) > 1
 ORDER BY cantidad_filas DESC, id_proveedor, id_material, fecha_eta;
 

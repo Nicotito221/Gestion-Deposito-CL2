@@ -1,8 +1,8 @@
 from datetime import date, timedelta
 
+from app.schemas.plan import PlanMes
 from app.services.rundown_simulacion import (
     EntradasDia,
-    PlanMes,
     apertura_retroactiva,
     calcular_cobertura,
     plan_vehiculos_mes,

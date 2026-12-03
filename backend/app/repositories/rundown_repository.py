@@ -4,10 +4,10 @@ import pyodbc
 
 from app.core.config import get_db_connection
 from app.core.time import get_argentina_today, get_fecha_operativa_stock
+from app.core.auditoria_detalle import construir_detalle, eventos_upsert_arribo
 from app.repositories.auditoria_repository import AuditoriaRepository
 from app.repositories.stock_movimientos import aplicar_ingreso_confirmado, delta_confirmado, signo_stock
-from app.services.auditoria_detalle import construir_detalle, eventos_upsert_arribo
-from app.services.rundown_simulacion import PlanMes
+from app.schemas.plan import PlanMes
 from app.schemas.rundown import (
     PlanSemanalItemConfirm,
     RundownTransitoCreate,
@@ -59,6 +59,14 @@ def cantidad_en_destino(
     if sumar and fila_destino is not None and fila_destino[0] == estado:
         return cantidad + fila_destino[1]
     return cantidad
+
+
+def total_base_con_planta(
+    planta: float, base_total: Optional[float], base_planta: Optional[float]
+) -> Optional[float]:
+    if base_total is None:
+        return None
+    return planta + max(0.0, base_total - (base_planta or 0.0))
 
 
 def elegir_filas_arribo(filas: List[Tuple[int, str]], estado_objetivo: str) -> Tuple[Optional[int], List[int]]:
@@ -752,7 +760,8 @@ class RundownRepository:
         try:
             cursor.execute(
                 """
-                SELECT m.fecha_stock_inicial, ISNULL(p.deposito_en_planta, 0)
+                SELECT m.fecha_stock_inicial, ISNULL(p.deposito_en_planta, 0),
+                       CAST(m.stock_inicial_total AS FLOAT), CAST(m.stock_inicial_planta AS FLOAT)
                 FROM dbo.rundown_parametro_material m
                 JOIN dbo.proveedor p ON m.id_proveedor = p.id_proveedor
                 WHERE m.id_parametro = ?
@@ -762,6 +771,8 @@ class RundownRepository:
             row = cursor.fetchone()
             fecha_init = row[0] if row else None
             dep_en_planta = bool(row[1]) if row else False
+            base_total = float(row[2]) if row and row[2] is not None else None
+            base_planta = float(row[3]) if row and row[3] is not None else None
 
             cursor.execute(
                 "SELECT ISNULL(stock_actual, 0.0), ISNULL(stock_planta, 0.0) FROM dbo.stock_deposito WHERE id_material = ?",
@@ -812,6 +823,8 @@ class RundownRepository:
                 valores_a_guardar = [("total", target_total)]
 
             if fecha_init and fecha == fecha_init:
+                if target_planta is not None and target_total is None:
+                    target_total = total_base_con_planta(target_planta, base_total, base_planta)
                 if target_planta is not None and target_total is not None:
                     cursor.execute(
                         "UPDATE dbo.rundown_parametro_material SET stock_inicial_planta = ?, stock_inicial_total = ?, stock_inicial_referencia = ? WHERE id_parametro = ?",

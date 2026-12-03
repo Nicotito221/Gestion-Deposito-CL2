@@ -6,7 +6,7 @@ import pytest
 from app.repositories.rundown_repository import cantidad_en_destino, clave_busqueda_factura
 from app.schemas.rundown import RundownTransitoOut
 from app.services.rundown_service import RundownService
-from app.services.rundown_simulacion import PlanMes
+from app.schemas.plan import PlanMes
 
 PROVEEDOR = {
     "id_proveedor": 1,

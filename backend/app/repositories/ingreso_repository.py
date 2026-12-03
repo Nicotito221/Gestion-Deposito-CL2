@@ -8,7 +8,7 @@ from app.repositories.auditoria_repository import AuditoriaRepository
 from app.repositories.ingreso_calculo import cantidad_faltante, estado_final_recepcion
 from app.repositories.stock_movimientos import aplicar_ingreso_confirmado
 from app.schemas.ingreso import IngresoConfirmarRecepcion, IngresoCreate, IngresoRecepcionItem
-from app.services.auditoria_detalle import construir_detalle, items_cantidades, tipo_evento_recepcion
+from app.core.auditoria_detalle import construir_detalle, items_cantidades, tipo_evento_recepcion
 
 
 class IngresoRepository:
@@ -598,6 +598,16 @@ class IngresoRepository:
             estado_previo = str(ing_row[2] or "")
             revertidos: List[Tuple[str, float]] = []
 
+            user_id = id_usuario
+            if user_id:
+                cursor.execute("SELECT 1 FROM dbo.usuario WHERE id_usuario = ?", (user_id,))
+                if not cursor.fetchone():
+                    user_id = None
+            if not user_id:
+                cursor.execute("SELECT TOP 1 id_usuario FROM dbo.usuario WHERE activo = 1 ORDER BY id_usuario ASC")
+                u_row = cursor.fetchone()
+                user_id = int(u_row[0]) if u_row else 1
+
             cursor.execute(
                 "SELECT id_material, CAST(ISNULL(cantidad_recibida, 0.0) AS FLOAT) FROM dbo.ingreso_material_detalle WHERE id_ingreso = ?",
                 (id_ingreso,),
@@ -612,7 +622,7 @@ class IngresoRepository:
                         id_mat,
                         -cant_rec,
                         deposito_en_planta,
-                        id_usuario or 1,
+                        user_id,
                         f"Reversión stock por eliminación remito #{nro_factura}",
                     )
                 cursor.execute(
