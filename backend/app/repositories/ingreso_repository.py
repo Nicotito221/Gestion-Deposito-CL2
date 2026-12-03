@@ -4,6 +4,7 @@ import pyodbc
 
 from app.core.config import get_db_connection
 from app.core.time import get_argentina_now, get_argentina_today
+from app.repositories.stock_movimientos import aplicar_ingreso_confirmado
 from app.schemas.ingreso import IngresoConfirmarRecepcion, IngresoCreate, IngresoRecepcionItem
 
 
@@ -368,95 +369,14 @@ class IngresoRepository:
                     any_received = True
 
                 if cant_delta > 0:
-                    if dep_planta:
-                        cursor.execute(
-                            "SELECT id_parametro, stock_inicial_planta FROM dbo.rundown_parametro_material WHERE id_material = ? AND activo = 1",
-                            (id_mat,),
-                        )
-                        rpm_row = cursor.fetchone()
-                        id_param = int(rpm_row[0]) if rpm_row else None
-                        init_p = float(rpm_row[1] or 0.0) if rpm_row else 0.0
-
-                        if id_param:
-                            cursor.execute(
-                                "SELECT stock_ajustado FROM dbo.rundown_stock_ajuste WHERE id_parametro = ? AND fecha = ? AND tipo_stock = 'planta'",
-                                (id_param, fecha_recep_date),
-                            )
-                            adj_row = cursor.fetchone()
-                            if adj_row is not None:
-                                cur_p = float(adj_row[0] or 0.0)
-                                new_p = round(cur_p + cant_delta, 2)
-                                cursor.execute(
-                                    "UPDATE dbo.rundown_stock_ajuste SET stock_ajustado = ?, observacion = ?, fecha_creacion = SYSUTCDATETIME() WHERE id_parametro = ? AND fecha = ? AND tipo_stock = 'planta'",
-                                    (new_p, f"Ingreso proveedor {nro_factura} (#{id_ingreso})", id_param, fecha_recep_date),
-                                )
-                            else:
-                                cursor.execute(
-                                    "SELECT TOP 1 stock_ajustado FROM dbo.rundown_stock_ajuste WHERE id_parametro = ? AND tipo_stock = 'planta' AND fecha < ? ORDER BY fecha DESC, fecha_creacion DESC",
-                                    (id_param, fecha_recep_date),
-                                )
-                                prev_adj = cursor.fetchone()
-                                cur_p = float(prev_adj[0] or 0.0) if prev_adj else init_p
-                                new_p = round(cur_p + cant_delta, 2)
-                                cursor.execute(
-                                    """
-                                    INSERT INTO dbo.rundown_stock_ajuste (id_parametro, id_proveedor, id_material, fecha, tipo_stock, stock_ajustado, observacion, id_usuario, fecha_creacion)
-                                    VALUES (?, ?, ?, ?, 'planta', ?, ?, ?, SYSUTCDATETIME())
-                                    """,
-                                    (id_param, id_prov, id_mat, fecha_recep_date, new_p, f"Ingreso proveedor {nro_factura} (#{id_ingreso})", user_id),
-                                )
-                        else:
-                            cursor.execute("SELECT stock_planta FROM dbo.stock_deposito WHERE id_material = ?", (id_mat,))
-                            sd_row = cursor.fetchone()
-                            cur_p = float(sd_row[0] or 0.0) if sd_row else 0.0
-                            new_p = round(cur_p + cant_delta, 2)
-
-                        cursor.execute(
-                            """
-                            MERGE dbo.stock_deposito AS target
-                            USING (SELECT ? AS id_material, ? AS delta) AS source
-                            ON (target.id_material = source.id_material)
-                            WHEN MATCHED THEN
-                                UPDATE SET stock_planta = target.stock_planta + source.delta, fecha_actualizacion = GETDATE()
-                            WHEN NOT MATCHED THEN
-                                INSERT (id_material, stock_actual, stock_planta, stock_warehouse, fecha_actualizacion)
-                                VALUES (source.id_material, 0.0, source.delta, 0.0, GETDATE());
-                            """,
-                            (id_mat, cant_delta),
-                        )
-
-                        cursor.execute(
-                            """
-                            INSERT INTO dbo.movimiento_stock (id_material, tipo, cantidad, stock_anterior, stock_posterior, id_usuario, fecha, observacion)
-                            VALUES (?, 'ingreso_proveedor', ?, ?, ?, ?, GETDATE(), ?)
-                            """,
-                            (id_mat, cant_delta, cur_p, new_p, user_id, f"Recepción factura {nro_factura} (#{id_ingreso}) en Planta"),
-                        )
-                    else:
-                        cursor.execute("SELECT stock_actual FROM dbo.stock_deposito WITH (UPDLOCK, HOLDLOCK) WHERE id_material = ?", (id_mat,))
-                        stk_row = cursor.fetchone()
-                        if stk_row is not None:
-                            stk_ant = float(stk_row[0] or 0.0)
-                            stk_post = round(stk_ant + cant_delta, 2)
-                            cursor.execute(
-                                "UPDATE dbo.stock_deposito SET stock_actual = ?, fecha_actualizacion = GETDATE() WHERE id_material = ?",
-                                (stk_post, id_mat),
-                            )
-                        else:
-                            stk_ant = 0.0
-                            stk_post = cant_delta
-                            cursor.execute(
-                                "INSERT INTO dbo.stock_deposito (id_material, stock_actual, fecha_actualizacion) VALUES (?, ?, GETDATE())",
-                                (id_mat, stk_post),
-                            )
-
-                        cursor.execute(
-                            """
-                            INSERT INTO dbo.movimiento_stock (id_material, tipo, cantidad, stock_anterior, stock_posterior, id_usuario, fecha, observacion)
-                            VALUES (?, 'ingreso_proveedor', ?, ?, ?, ?, GETDATE(), ?)
-                            """,
-                            (id_mat, cant_delta, stk_ant, stk_post, user_id, f"Recepción factura {nro_factura} (#{id_ingreso}) en CL2"),
-                        )
+                    aplicar_ingreso_confirmado(
+                        cursor,
+                        id_mat,
+                        cant_delta,
+                        dep_planta,
+                        user_id,
+                        f"Recepción factura {nro_factura} (#{id_ingreso}) en {'Planta' if dep_planta else 'CL2'}",
+                    )
 
                     cursor.execute(
                         """
@@ -548,7 +468,7 @@ class IngresoRepository:
         try:
             cursor.execute(
                 """
-                SELECT im.id_ingreso, im.numero_factura, im.estado, ISNULL(p.deposito_en_planta, 0) AS deposito_en_planta, im.fecha_recepcion
+                SELECT im.id_ingreso, im.numero_factura, im.estado, ISNULL(p.deposito_en_planta, 0) AS deposito_en_planta
                 FROM dbo.ingreso_material im
                 INNER JOIN dbo.proveedor p ON im.id_proveedor = p.id_proveedor
                 WHERE im.id_ingreso = ?
@@ -562,10 +482,6 @@ class IngresoRepository:
             nro_factura = str(ing_row[1] or "")
             estado = str(ing_row[2] or "pendiente")
             deposito_en_planta = bool(ing_row[3])
-            fecha_recep = ing_row[4]
-            fecha_recep_date = (
-                fecha_recep.date() if isinstance(fecha_recep, datetime) else (fecha_recep or get_argentina_today())
-            )
 
             if estado in ("completo", "parcial"):
                 cursor.execute(
@@ -583,54 +499,14 @@ class IngresoRepository:
                     if cant_rec <= 0:
                         continue
 
-                    if deposito_en_planta:
-                        cursor.execute(
-                            "SELECT id_parametro FROM dbo.rundown_parametro_material WHERE id_material = ? AND activo = 1",
-                            (id_mat,),
-                        )
-                        p_row = cursor.fetchone()
-                        if p_row:
-                            id_param = int(p_row[0])
-                            cursor.execute(
-                                "SELECT stock_ajustado FROM dbo.rundown_stock_ajuste WHERE id_parametro = ? AND fecha = ? AND tipo_stock = 'planta'",
-                                (id_param, fecha_recep_date),
-                            )
-                            adj_row = cursor.fetchone()
-                            if adj_row is not None:
-                                stk_ant = float(adj_row[0] or 0.0)
-                                stk_post = max(0.0, stk_ant - cant_rec)
-                                cursor.execute(
-                                    """
-                                    UPDATE dbo.rundown_stock_ajuste
-                                    SET stock_ajustado = ?, observacion = ?, fecha_creacion = SYSUTCDATETIME()
-                                    WHERE id_parametro = ? AND fecha = ? AND tipo_stock = 'planta'
-                                    """,
-                                    (stk_post, f"Reversión por eliminación de factura {nro_factura}", id_param, fecha_recep_date),
-                                )
-                                cursor.execute(
-                                    """
-                                    INSERT INTO dbo.movimiento_stock (id_material, tipo, cantidad, stock_anterior, stock_posterior, id_usuario, fecha, observacion)
-                                    VALUES (?, 'ajuste_manual', ?, ?, ?, ?, GETDATE(), ?)
-                                    """,
-                                    (id_mat, -cant_rec, stk_ant, stk_post, id_usuario or 1, f"Reversión stock por eliminación remito #{nro_factura}"),
-                                )
-                    else:
-                        cursor.execute("SELECT stock_actual FROM dbo.stock_deposito WITH (UPDLOCK, HOLDLOCK) WHERE id_material = ?", (id_mat,))
-                        stk_row = cursor.fetchone()
-                        if stk_row is not None:
-                            stk_ant = float(stk_row[0] or 0.0)
-                            stk_post = max(0.0, stk_ant - cant_rec)
-                            cursor.execute(
-                                "UPDATE dbo.stock_deposito SET stock_actual = ?, fecha_actualizacion = GETDATE() WHERE id_material = ?",
-                                (stk_post, id_mat),
-                            )
-                            cursor.execute(
-                                """
-                                INSERT INTO dbo.movimiento_stock (id_material, tipo, cantidad, stock_anterior, stock_posterior, id_usuario, fecha, observacion)
-                                VALUES (?, 'ajuste_manual', ?, ?, ?, ?, GETDATE(), ?)
-                                """,
-                                (id_mat, -cant_rec, stk_ant, stk_post, id_usuario or 1, f"Reversión stock por eliminación remito #{nro_factura}"),
-                            )
+                    aplicar_ingreso_confirmado(
+                        cursor,
+                        id_mat,
+                        -cant_rec,
+                        deposito_en_planta,
+                        id_usuario or 1,
+                        f"Reversión stock por eliminación remito #{nro_factura}",
+                    )
 
                     cursor.execute(
                         "DELETE FROM dbo.rundown_transito_arribo WHERE id_material = ? AND factura_numero = ?",

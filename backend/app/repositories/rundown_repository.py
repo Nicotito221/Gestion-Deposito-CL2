@@ -4,6 +4,7 @@ import pyodbc
 
 from app.core.config import get_db_connection
 from app.core.time import get_argentina_today, get_fecha_operativa_stock
+from app.repositories.stock_movimientos import aplicar_ingreso_confirmado
 from app.services.rundown_simulacion import PlanMes
 from app.schemas.rundown import (
     PlanSemanalItemConfirm,
@@ -474,81 +475,17 @@ class RundownRepository:
                 p_row = cursor.fetchone()
                 dep_planta = bool(p_row[0]) if p_row else False
 
-                if dep_planta:
-                    cursor.execute(
-                        "SELECT id_parametro FROM dbo.rundown_parametro_material WHERE id_material = ? AND activo = 1",
-                        (data.id_material,),
-                    )
-                    rpm_rows = cursor.fetchall()
-                    for rpm in rpm_rows:
-                        rpm_id = int(rpm[0])
-                        cursor.execute(
-                            """
-                            SELECT stock_ajustado FROM dbo.rundown_stock_ajuste
-                            WHERE id_parametro = ? AND fecha = ? AND tipo_stock = 'planta'
-                            """,
-                            (rpm_id, data.fecha_eta),
-                        )
-                        adj_row = cursor.fetchone()
-                        if adj_row:
-                            new_adj = float(adj_row[0] or 0.0) + data.cantidad
-                            cursor.execute(
-                                """
-                                UPDATE dbo.rundown_stock_ajuste
-                                SET stock_ajustado = ?, observacion = ?, fecha_creacion = SYSUTCDATETIME()
-                                WHERE id_parametro = ? AND fecha = ? AND tipo_stock = 'planta'
-                                """,
-                                (new_adj, f"Ingreso confirmado #{new_id} ({data.factura_numero or 'S/F'})", rpm_id, data.fecha_eta),
-                            )
-                        else:
-                            cursor.execute(
-                                """
-                                INSERT INTO dbo.rundown_stock_ajuste (
-                                    id_parametro, id_proveedor, id_material, fecha, tipo_stock,
-                                    stock_ajustado, observacion, fecha_creacion
-                                ) VALUES (?, ?, ?, ?, 'planta', ?, ?, SYSUTCDATETIME())
-                                """,
-                                (rpm_id, data.id_proveedor, data.id_material, data.fecha_eta, data.cantidad, f"Ingreso confirmado #{new_id} ({data.factura_numero or 'S/F'})"),
-                            )
-                else:
-                    cursor.execute(
-                        "SELECT stock_actual FROM dbo.stock_deposito WITH (UPDLOCK, HOLDLOCK) WHERE id_material = ?",
-                        (data.id_material,),
-                    )
-                    stk_row = cursor.fetchone()
-                    stk_ant = float(stk_row[0] or 0.0) if stk_row else 0.0
-                    stk_post = round(stk_ant + data.cantidad, 2)
-                    if stk_row:
-                        cursor.execute(
-                            "UPDATE dbo.stock_deposito SET stock_actual = ?, fecha_actualizacion = SYSUTCDATETIME() WHERE id_material = ?",
-                            (stk_post, data.id_material),
-                        )
-                    else:
-                        cursor.execute(
-                            "INSERT INTO dbo.stock_deposito (id_material, stock_actual, fecha_actualizacion) VALUES (?, ?, SYSUTCDATETIME())",
-                            (data.id_material, stk_post),
-                        )
-
-                    cursor.execute("SELECT TOP 1 id_usuario FROM dbo.usuario WHERE activo = 1 ORDER BY id_usuario ASC")
-                    u_row = cursor.fetchone()
-                    default_uid = int(u_row[0]) if u_row else 1
-
-                    cursor.execute(
-                        """
-                        INSERT INTO dbo.movimiento_stock (
-                            id_material, tipo, cantidad, stock_anterior, stock_posterior,
-                            id_usuario, fecha, observacion
-                        ) VALUES (?, 'ingreso_proveedor', ?, ?, ?, ?, SYSUTCDATETIME(), ?)
-                        """,
-                        (
-                            data.id_material,
-                            data.cantidad,
-                            stk_ant,
-                            stk_post,
-                            default_uid,
-                            f"Ingreso confirmado desde Rundown #{new_id} | PO {data.po_numero or 'S/P'} | Factura {data.factura_numero or 'S/F'}",
-                        ),
-                    )
+                cursor.execute("SELECT TOP 1 id_usuario FROM dbo.usuario WHERE activo = 1 ORDER BY id_usuario ASC")
+                u_row = cursor.fetchone()
+                default_uid = int(u_row[0]) if u_row else 1
+                aplicar_ingreso_confirmado(
+                    cursor,
+                    data.id_material,
+                    data.cantidad,
+                    dep_planta,
+                    default_uid,
+                    f"Ingreso confirmado desde Rundown #{new_id} | PO {data.po_numero or 'S/P'} | Factura {data.factura_numero or 'S/F'}",
+                )
 
             conn.commit()
             return new_id
@@ -584,41 +521,14 @@ class RundownRepository:
                 u_row = cursor.fetchone()
                 default_uid = int(u_row[0]) if u_row else 1
 
-                if not dep_planta:
-                    cursor.execute("SELECT stock_actual FROM dbo.stock_deposito WITH (UPDLOCK, HOLDLOCK) WHERE id_material = ?", (id_mat,))
-                    s_row = cursor.fetchone()
-                    stk_ant = float(s_row[0] or 0.0) if s_row else 0.0
-                    stk_post = round(max(0.0, stk_ant - cant), 2)
-                    cursor.execute(
-                        "UPDATE dbo.stock_deposito SET stock_actual = ?, fecha_actualizacion = SYSUTCDATETIME() WHERE id_material = ?",
-                        (stk_post, id_mat),
-                    )
-                    cursor.execute(
-                        """
-                        INSERT INTO dbo.movimiento_stock (
-                            id_material, tipo, cantidad, stock_anterior, stock_posterior,
-                            id_usuario, fecha, observacion
-                        ) VALUES (?, 'ajuste_manual', ?, ?, ?, ?, SYSUTCDATETIME(), ?)
-                        """,
-                        (id_mat, cant, stk_ant, stk_post, default_uid, f"Reversión por eliminación de arribo confirmado #{id_transito}"),
-                    )
-                else:
-                    cursor.execute(
-                        "SELECT TOP 1 id_parametro FROM dbo.rundown_parametro_material WHERE id_material = ? AND activo = 1",
-                        (id_mat,),
-                    )
-                    pm_row = cursor.fetchone()
-                    if pm_row:
-                        pm_id = int(pm_row[0])
-                        cursor.execute(
-                            """
-                            UPDATE dbo.rundown_stock_ajuste
-                            SET stock_ajustado = CASE WHEN stock_ajustado >= ? THEN stock_ajustado - ? ELSE 0.0 END,
-                                observacion = ?, fecha_creacion = SYSUTCDATETIME()
-                            WHERE id_parametro = ? AND tipo_stock = 'planta'
-                            """,
-                            (cant, cant, f"Reversión arribo confirmado #{id_transito}", pm_id),
-                        )
+                aplicar_ingreso_confirmado(
+                    cursor,
+                    id_mat,
+                    -cant,
+                    dep_planta,
+                    default_uid,
+                    f"Reversión por eliminación de arribo confirmado #{id_transito}",
+                )
 
             cursor.execute(
                 "DELETE FROM dbo.rundown_transito_arribo WHERE id_transito = ?",
@@ -983,49 +893,45 @@ class RundownRepository:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
-            if fecha_origen and fecha_origen != fecha_eta:
+            delta_confirmado = 0.0
+
+            def borrar(where: str, params: Tuple[Any, ...]) -> int:
                 cursor.execute(
-                    """
+                    f"""
                     DELETE FROM dbo.rundown_transito_arribo
-                    WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND tipo_via = ? AND destino = ?
+                    OUTPUT DELETED.estado, CAST(DELETED.cantidad AS FLOAT)
+                    WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND destino = ?{where}
                     """,
-                    (id_proveedor, id_material, fecha_origen, tipo_via, destino),
+                    params,
                 )
-                if cursor.rowcount == 0:
-                    cursor.execute(
-                        """
-                        DELETE FROM dbo.rundown_transito_arribo
-                        WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND destino = ?
-                        """,
-                        (id_proveedor, id_material, fecha_origen, destino),
-                    )
+                filas = cursor.fetchall()
+                suma = sum(float(f[1] or 0.0) for f in filas if str(f[0]) == "confirmado")
+                nonlocal delta_confirmado
+                delta_confirmado -= suma
+                return len(filas)
+
+            def borrar_por_via_o_dia(fecha: date) -> None:
+                if borrar(" AND tipo_via = ?", (id_proveedor, id_material, fecha, destino, tipo_via)) == 0:
+                    borrar("", (id_proveedor, id_material, fecha, destino))
+
+            if fecha_origen and fecha_origen != fecha_eta:
+                borrar_por_via_o_dia(fecha_origen)
 
             if cantidad == 0:
-                cursor.execute(
-                    """
-                    DELETE FROM dbo.rundown_transito_arribo
-                    WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND tipo_via = ? AND destino = ?
-                    """,
-                    (id_proveedor, id_material, fecha_eta, tipo_via, destino),
-                )
-                if cursor.rowcount == 0:
-                    cursor.execute(
-                        """
-                        DELETE FROM dbo.rundown_transito_arribo
-                        WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND destino = ?
-                        """,
-                        (id_proveedor, id_material, fecha_eta, destino),
-                    )
+                borrar_por_via_o_dia(fecha_eta)
             else:
                 cursor.execute(
                     """
-                    SELECT id_transito FROM dbo.rundown_transito_arribo
+                    SELECT id_transito, estado, CAST(cantidad AS FLOAT) FROM dbo.rundown_transito_arribo
                     WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND tipo_via = ? AND destino = ?
                     """,
                     (id_proveedor, id_material, fecha_eta, tipo_via, destino),
                 )
                 row = cursor.fetchone()
+                nuevo_confirmado = cantidad if estado == "confirmado" else 0.0
                 if row:
+                    previo_confirmado = float(row[2] or 0.0) if str(row[1]) == "confirmado" else 0.0
+                    delta_confirmado += nuevo_confirmado - previo_confirmado
                     cursor.execute(
                         """
                         UPDATE dbo.rundown_transito_arribo
@@ -1039,6 +945,7 @@ class RundownRepository:
                         (cantidad, po_numero, factura_numero, observacion, estado, row[0]),
                     )
                 else:
+                    delta_confirmado += nuevo_confirmado
                     cursor.execute(
                         """
                         INSERT INTO dbo.rundown_transito_arribo
@@ -1047,8 +954,28 @@ class RundownRepository:
                         """,
                         (id_proveedor, id_material, fecha_eta, tipo_via, po_numero, factura_numero, cantidad, observacion, estado, destino),
                     )
+
+            if destino == "total" and delta_confirmado != 0:
+                cursor.execute(
+                    "SELECT ISNULL(deposito_en_planta, 0) FROM dbo.proveedor WHERE id_proveedor = ?",
+                    (id_proveedor,),
+                )
+                p_row = cursor.fetchone()
+                cursor.execute("SELECT TOP 1 id_usuario FROM dbo.usuario WHERE activo = 1 ORDER BY id_usuario ASC")
+                u_row = cursor.fetchone()
+                aplicar_ingreso_confirmado(
+                    cursor,
+                    id_material,
+                    delta_confirmado,
+                    bool(p_row[0]) if p_row else False,
+                    int(u_row[0]) if u_row else 1,
+                    f"Arribo confirmado desde Rundown | {fecha_eta.isoformat()} | PO {po_numero or 'S/P'} | Factura {factura_numero or 'S/F'}",
+                )
             conn.commit()
             return True
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             cursor.close()
             conn.close()

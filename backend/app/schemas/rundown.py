@@ -10,7 +10,7 @@ class RundownTransitoCreate(BaseModel):
     tipo_via: str = Field(pattern=r"^(Maritimo|Aereo|Local|AjusteScrap)$")
     po_numero: Optional[str] = Field(default=None, max_length=50)
     factura_numero: Optional[str] = Field(default=None, max_length=50)
-    cantidad: float
+    cantidad: float = Field(ge=0)
     observacion: Optional[str] = Field(default=None, max_length=255)
     estado: str = Field(default="planificado", pattern=r"^(planificado|confirmado)$")
     destino: str = Field(default="total", pattern=r"^(total|planta)$")
@@ -61,7 +61,7 @@ class RundownIngresoDiaUpdate(BaseModel):
     id_material: str = Field(min_length=1, max_length=50)
     fecha_eta: date
     tipo_via: str = Field(pattern=r"^(Maritimo|Aereo|Local|AjusteScrap)$")
-    cantidad: float
+    cantidad: float = Field(ge=0)
     po_numero: Optional[str] = Field(default=None, max_length=50)
     factura_numero: Optional[str] = Field(default=None, max_length=50)
     observacion: Optional[str] = Field(default=None, max_length=255)
