@@ -12,6 +12,7 @@ from app.core.config import get_connection_string, get_db_connection
 from app.core.security import hash_password
 
 SQL_INIT_FILE = Path(__file__).resolve().parent / "00_init_database.sql"
+SQL_MIGRATIONS_EXCLUDED = {"00_init_database.sql", "08_esquema_deposito_cl2.sql"}
 
 
 def ensure_database_exists() -> None:
@@ -46,6 +47,8 @@ def execute_sql_file(file_path: Path) -> None:
         content = file_path.read_text(encoding="utf-8")
         batches = [b.strip() for b in re.split(r"(?im)^\s*GO\s*$", content) if b.strip()]
         for batch in batches:
+            if re.fullmatch(r"(?i)USE\s+\[?\w+\]?\s*;?", batch):
+                continue
             cursor.execute(batch)
         conn.commit()
     except Exception:
@@ -54,6 +57,13 @@ def execute_sql_file(file_path: Path) -> None:
     finally:
         cursor.close()
         conn.close()
+
+
+def execute_migrations() -> None:
+    migrations = sorted(Path(__file__).resolve().parent.glob("[0-9][0-9]_*.sql"))
+    for migration in migrations:
+        if migration.name not in SQL_MIGRATIONS_EXCLUDED:
+            execute_sql_file(migration)
 
 
 def seed_admin_user() -> None:
@@ -174,6 +184,7 @@ def reset_clean_state(wipe_operational_data: bool = False) -> None:
 def init_database(reset_other_users: bool = False, wipe_operational_data: bool = False) -> None:
     ensure_database_exists()
     execute_sql_file(SQL_INIT_FILE)
+    execute_migrations()
     seed_default_configuration()
     seed_admin_user()
     if reset_other_users:
