@@ -10,6 +10,7 @@ from app.core import config
 from app.core.config import get_db_connection
 from app.core.time import get_argentina_today
 from app.repositories.ingreso_repository import IngresoRepository
+from app.repositories.rundown_repository import RundownRepository
 from app.schemas.ingreso import IngresoConfirmarRecepcion, IngresoCreate, IngresoRecepcionItem
 from database.init_db import execute_sql_file
 
@@ -237,6 +238,56 @@ def test_dos_facturas_mismo_material_fecha_y_via_no_se_mezclan(material_cl2: Dic
         repo.delete_ingreso(id_a)
         repo.delete_ingreso(id_b)
         _exec("DELETE FROM dbo.rundown_transito_arribo WHERE id_material = ? AND factura_numero = ?", (id_material, otra))
+
+
+def test_dos_facturas_con_la_misma_oc_generan_dos_arribos(material_cl2: Dict[str, Any]):
+    repo = IngresoRepository()
+    id_material = material_cl2["id_material"]
+    otra = "TEST-9A-C"
+    eta = get_argentina_today() + timedelta(days=6)
+    ids = []
+    try:
+        for factura, cantidad in ((FACTURA, 100), (otra, 30)):
+            ids.append(
+                repo.create_ingreso(
+                    IngresoCreate(
+                        id_proveedor=material_cl2["id_proveedor"],
+                        numero_factura=factura,
+                        orden_compra="OC-TEST-9A",
+                        fecha_estimada_llegada=eta,
+                        tipo_via="Maritimo",
+                        items=[{"id_material": id_material, "cantidad_facturada": cantidad}],
+                    )
+                )
+            )
+        filas = _fetchall(
+            "SELECT estado, factura_numero, CAST(cantidad AS FLOAT) FROM dbo.rundown_transito_arribo "
+            "WHERE id_material = ? AND po_numero = 'OC-TEST-9A' ORDER BY factura_numero",
+            (id_material,),
+        )
+        assert filas == [("planificado", FACTURA, 100.0), ("planificado", otra, 30.0)]
+    finally:
+        for id_ingreso in ids:
+            repo.delete_ingreso(id_ingreso)
+        _exec("DELETE FROM dbo.rundown_transito_arribo WHERE id_material = ? AND po_numero = 'OC-TEST-9A'", (id_material,))
+
+
+def test_edicion_manual_en_cero_no_toca_el_arribo_de_una_factura(material_cl2: Dict[str, Any]):
+    id_material = material_cl2["id_material"]
+    eta = get_argentina_today() + timedelta(days=5)
+    _crear_pendiente(material_cl2, eta)
+
+    RundownRepository().upsert_ingreso_dia(
+        id_proveedor=material_cl2["id_proveedor"],
+        id_material=id_material,
+        fecha_eta=eta,
+        tipo_via="Maritimo",
+        cantidad=0.0,
+    )
+
+    arribos = _arribos(id_material)
+    assert len(arribos) == 1
+    assert arribos[0][1] == 100.0
 
 
 def test_migracion_24_es_idempotente_y_registra_version_una_vez():

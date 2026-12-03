@@ -56,3 +56,17 @@ def test_faltante_nunca_es_negativo_ni_falla_con_none():
 def test_estado_final_completo_e_incompleto():
     assert estado_final_recepcion([(40, 40), (10, 12)]) == "completo"
     assert estado_final_recepcion([(40, 38), (10, 10)]) == "incompleto"
+
+
+def test_material_repetido_en_items_es_invalido():
+    with pytest.raises(ValidationError, match="Material repetido en la factura: M1"):
+        IngresoCreate(
+            **_payload(
+                fecha_estimada_llegada="2026-12-10",
+                tipo_via="Local",
+                items=[
+                    {"id_material": "M1", "cantidad_facturada": 1},
+                    {"id_material": "M1 ", "cantidad_facturada": 2},
+                ],
+            )
+        )

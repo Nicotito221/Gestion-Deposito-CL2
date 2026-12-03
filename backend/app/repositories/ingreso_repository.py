@@ -127,7 +127,9 @@ class IngresoRepository:
             for ing in ingresos:
                 ing["items"] = items_by_ingreso.get(ing["id_ingreso"], [])
                 ing["total_items"] = len(ing["items"])
-                ing["cantidad_faltante"] = sum(it["cantidad_faltante"] for it in ing["items"])
+                ing["cantidad_faltante"] = (
+                    0.0 if ing["estado"] == "pendiente" else sum(it["cantidad_faltante"] for it in ing["items"])
+                )
 
             return ingresos
         finally:
@@ -212,7 +214,9 @@ class IngresoRepository:
 
             ingreso["items"] = items
             ingreso["total_items"] = len(items)
-            ingreso["cantidad_faltante"] = sum(it["cantidad_faltante"] for it in items)
+            ingreso["cantidad_faltante"] = (
+                0.0 if ingreso["estado"] == "pendiente" else sum(it["cantidad_faltante"] for it in items)
+            )
             return ingreso
         finally:
             cursor.close()
@@ -326,14 +330,18 @@ class IngresoRepository:
             """
             SELECT TOP 1 id_transito
             FROM dbo.rundown_transito_arribo
-            WHERE id_material = ? AND destino = 'total' AND estado = 'planificado'
+            WHERE id_proveedor = ? AND id_material = ? AND destino = 'total' AND estado = 'planificado'
               AND (
-                (factura_numero IS NOT NULL AND LTRIM(RTRIM(factura_numero)) = ?)
-                OR (po_numero IS NOT NULL AND ? IS NOT NULL AND LTRIM(RTRIM(po_numero)) = ?)
+                LTRIM(RTRIM(ISNULL(factura_numero, ''))) = ?
+                OR (
+                  ? IS NOT NULL
+                  AND LTRIM(RTRIM(ISNULL(factura_numero, ''))) = ''
+                  AND LTRIM(RTRIM(ISNULL(po_numero, ''))) = ?
+                )
               )
             ORDER BY CASE WHEN LTRIM(RTRIM(ISNULL(factura_numero, ''))) = ? THEN 0 ELSE 1 END, id_transito DESC
             """,
-            (id_material, factura, po, po, factura),
+            (id_proveedor, id_material, factura, po, po, factura),
         )
         existente = cursor.fetchone()
         id_existente = int(existente[0]) if existente else None
@@ -476,9 +484,10 @@ class IngresoRepository:
                 cursor.execute(
                     """
                     DELETE FROM dbo.rundown_transito_arribo
-                    WHERE id_material = ? AND estado = 'planificado' AND LTRIM(RTRIM(factura_numero)) = ?
+                    WHERE id_proveedor = ? AND id_material = ? AND estado = 'planificado'
+                      AND LTRIM(RTRIM(factura_numero)) = ?
                     """,
-                    (id_mat, nro_factura.strip()),
+                    (id_prov, id_mat, nro_factura.strip()),
                 )
 
                 if cant_delta > 0:
@@ -532,7 +541,7 @@ class IngresoRepository:
         try:
             cursor.execute(
                 """
-                SELECT im.id_ingreso, im.numero_factura, im.estado, ISNULL(p.deposito_en_planta, 0) AS deposito_en_planta
+                SELECT im.id_ingreso, im.numero_factura, im.estado, im.id_proveedor, ISNULL(p.deposito_en_planta, 0) AS deposito_en_planta
                 FROM dbo.ingreso_material im
                 INNER JOIN dbo.proveedor p ON im.id_proveedor = p.id_proveedor
                 WHERE im.id_ingreso = ?
@@ -544,7 +553,8 @@ class IngresoRepository:
                 return False
 
             nro_factura = str(ing_row[1] or "")
-            deposito_en_planta = bool(ing_row[3])
+            id_proveedor = int(ing_row[3])
+            deposito_en_planta = bool(ing_row[4])
 
             cursor.execute(
                 "SELECT id_material, CAST(ISNULL(cantidad_recibida, 0.0) AS FLOAT) FROM dbo.ingreso_material_detalle WHERE id_ingreso = ?",
@@ -563,8 +573,8 @@ class IngresoRepository:
                         f"Reversión stock por eliminación remito #{nro_factura}",
                     )
                 cursor.execute(
-                    "DELETE FROM dbo.rundown_transito_arribo WHERE id_material = ? AND LTRIM(RTRIM(factura_numero)) = ?",
-                    (id_mat, nro_factura.strip()),
+                    "DELETE FROM dbo.rundown_transito_arribo WHERE id_proveedor = ? AND id_material = ? AND LTRIM(RTRIM(factura_numero)) = ?",
+                    (id_proveedor, id_mat, nro_factura.strip()),
                 )
 
             cursor.execute("UPDATE dbo.movimiento_stock SET id_ingreso = NULL WHERE id_ingreso = ?", (id_ingreso,))

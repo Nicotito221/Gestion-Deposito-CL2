@@ -24,6 +24,13 @@ def base_a_restaurar(tipo_borrado: str, restantes: Dict[str, float]) -> Dict[str
     return {tipo: valor for tipo, valor in restantes.items() if tipo != tipo_borrado}
 
 
+PREDICADO_FACTURA = "LTRIM(RTRIM(ISNULL(factura_numero, ''))) = ?"
+
+
+def clave_factura(factura_numero: Optional[str]) -> str:
+    return (factura_numero or "").strip()
+
+
 class RundownRepository:
     def __init__(self, connection_factory=get_db_connection) -> None:
         self._get_connection = connection_factory
@@ -897,13 +904,15 @@ class RundownRepository:
         try:
             borrados: List[Tuple[str, float, str]] = []
             anterior: Optional[Tuple[str, float, str]] = None
+            factura_clave = clave_factura(factura_numero)
 
             def borrar(where: str, params: Tuple[Any, ...]) -> int:
                 cursor.execute(
                     f"""
                     DELETE FROM dbo.rundown_transito_arribo
                     OUTPUT DELETED.estado, CAST(DELETED.cantidad AS FLOAT), DELETED.tipo_via
-                    WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND destino = ?{where}
+                    WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND destino = ?
+                      AND {PREDICADO_FACTURA}{where}
                     """,
                     params,
                 )
@@ -912,8 +921,9 @@ class RundownRepository:
                 return len(filas)
 
             def borrar_por_via_o_dia(fecha: date) -> None:
-                if borrar(" AND tipo_via = ?", (id_proveedor, id_material, fecha, destino, tipo_via)) == 0:
-                    borrar("", (id_proveedor, id_material, fecha, destino))
+                base = (id_proveedor, id_material, fecha, destino, factura_clave)
+                if borrar(" AND tipo_via = ?", (*base, tipo_via)) == 0:
+                    borrar("", base)
 
             if fecha_origen and fecha_origen != fecha_eta:
                 borrar_por_via_o_dia(fecha_origen)
@@ -922,11 +932,12 @@ class RundownRepository:
                 borrar_por_via_o_dia(fecha_eta)
             else:
                 cursor.execute(
-                    """
+                    f"""
                     SELECT id_transito, estado, CAST(cantidad AS FLOAT), tipo_via FROM dbo.rundown_transito_arribo
                     WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND tipo_via = ? AND destino = ?
+                      AND {PREDICADO_FACTURA}
                     """,
-                    (id_proveedor, id_material, fecha_eta, tipo_via, destino),
+                    (id_proveedor, id_material, fecha_eta, tipo_via, destino, factura_clave),
                 )
                 row = cursor.fetchone()
                 if row:

@@ -22,6 +22,16 @@ class IngresoCreate(BaseModel):
     items: List[IngresoDetalleCreate] = Field(min_length=1)
 
     @model_validator(mode="after")
+    def sin_materiales_repetidos(self) -> "IngresoCreate":
+        vistos: set[str] = set()
+        for it in self.items:
+            clave = it.id_material.strip()
+            if clave in vistos:
+                raise ValueError(f"Material repetido en la factura: {clave}")
+            vistos.add(clave)
+        return self
+
+    @model_validator(mode="after")
     def exigir_llegada_si_pendiente(self) -> "IngresoCreate":
         if not self.confirmar_inmediato and (self.fecha_estimada_llegada is None or self.tipo_via is None):
             raise ValueError("La fecha estimada de llegada y la vía son obligatorias para un ingreso pendiente")

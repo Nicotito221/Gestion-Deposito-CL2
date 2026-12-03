@@ -689,7 +689,7 @@ export function Remitos() {
                               <Eye className="w-3.5 h-3.5" />
                             </Button>
 
-                            {ing.estado !== "completo" && (
+                            {(ing.estado === "pendiente" || ing.estado === "parcial") && (
                               <Button
                                 size="sm"
                                 onClick={() => handleOpenRecepcionModal(ing)}
