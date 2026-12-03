@@ -27,6 +27,20 @@ def base_a_restaurar(tipo_borrado: str, restantes: Dict[str, float]) -> Dict[str
 PREDICADO_FACTURA = "LTRIM(RTRIM(ISNULL(factura_numero, ''))) = ?"
 
 
+def agrupar_items_plan_semanal(items: List[Any]) -> List[Tuple[str, str, date, float]]:
+    grupos: Dict[Tuple[str, date], List[Any]] = {}
+    for item in items:
+        clave = (item.id_producto, item.fecha)
+        if clave not in grupos:
+            grupos[clave] = [item.sd, 0.0]
+        grupos[clave][1] += float(item.cantidad)
+    return [(sd, pid, f, cant) for (pid, f), (sd, cant) in grupos.items()]
+
+
+def acciones_calendario_dia(es_laboral: bool, tiene_detalle: bool, fecha_ya_planificada: bool) -> bool:
+    return es_laboral and tiene_detalle and not fecha_ya_planificada
+
+
 def clave_factura(factura_numero: Optional[str]) -> str:
     return (factura_numero or "").strip()
 
@@ -1503,6 +1517,10 @@ class RundownRepository:
                     (f, 1 if es_lab else 0, obs, f, 1 if es_lab else 0, obs),
                 )
 
+            if (anio, mes) not in self._meses_con_detalle_diario_cursor(cursor):
+                conn.commit()
+                return True
+
             cursor.execute(
                 f"""
                 SELECT DISTINCT fecha
@@ -1514,54 +1532,54 @@ class RundownRepository:
             fechas_existentes = {r[0] for r in cursor.fetchall()}
 
             for f, es_lab, _, factor in dias:
-                if not es_lab:
-                    if f in fechas_existentes:
+                if not acciones_calendario_dia(es_lab, True, f in fechas_existentes):
+                    continue
+                if not fechas_existentes:
+                    continue
+                cursor.execute(
+                    f"""
+                    SELECT
+                        pp.id_producto,
+                        SUM(pp.cantidad_planificada) AS total_cant,
+                        COUNT(DISTINCT pp.fecha) AS cant_dias,
+                        MAX(pp.id_importacion) AS id_imp,
+                        MAX(pp.id_usuario) AS id_usr
+                    FROM dbo.produccion_planificada pp
+                    LEFT JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
+                    WHERE pp.fecha >= DATEFROMPARTS(?, ?, 1)
+                      AND pp.fecha < DATEADD(month, 1, DATEFROMPARTS(?, ?, 1))
+                      AND pp.fecha != ?
+                      AND ISNULL(ia.nombre_archivo, '') NOT LIKE 'Plan Semanal%'
+                    GROUP BY pp.id_producto
+                    """,
+                    (*_rango_mes(anio, mes), f),
+                )
+                prods = cursor.fetchall()
+                eff_factor = factor if (factor and 0 < factor <= 1.0) else 1.0
+                for p_row in prods:
+                    pid = str(p_row[0])
+                    total_c = float(p_row[1] or 0.0)
+                    dias_c = int(p_row[2] or 1)
+                    id_imp = int(p_row[3] or 1)
+                    id_usr = int(p_row[4] or 1)
+                    prom = (total_c / dias_c) if dias_c > 0 else 0.0
+                    nueva_cant = int(round(prom * eff_factor))
+                    if nueva_cant > 0:
                         cursor.execute(
                             """
-                            DELETE FROM dbo.produccion_planificada
-                            WHERE fecha = ?
+                            INSERT INTO dbo.produccion_planificada
+                            (id_producto, fecha, cantidad_planificada, id_importacion, id_usuario, fecha_carga)
+                            VALUES (?, ?, ?, ?, ?, SYSUTCDATETIME())
                             """,
-                            (f,),
+                            (pid, f, nueva_cant, id_imp, id_usr),
                         )
-                else:
-                    if f not in fechas_existentes and len(fechas_existentes) > 0:
-                        cursor.execute(
-                            f"""
-                            SELECT 
-                                id_producto,
-                                SUM(cantidad_planificada) AS total_cant,
-                                COUNT(DISTINCT fecha) AS cant_dias,
-                                MAX(id_importacion) AS id_imp,
-                                MAX(id_usuario) AS id_usr
-                            FROM dbo.produccion_planificada
-                            WHERE {_RANGO_MES} AND fecha != ?
-                            GROUP BY id_producto
-                            """,
-                            (*_rango_mes(anio, mes), f),
-                        )
-                        prods = cursor.fetchall()
-                        eff_factor = factor if (factor and 0 < factor <= 1.0) else 1.0
-                        for p_row in prods:
-                            pid = str(p_row[0])
-                            total_c = float(p_row[1] or 0.0)
-                            dias_c = int(p_row[2] or 1)
-                            id_imp = int(p_row[3] or 1)
-                            id_usr = int(p_row[4] or 1)
-                            prom = (total_c / dias_c) if dias_c > 0 else 0.0
-                            nueva_cant = int(round(prom * eff_factor))
-                            if nueva_cant > 0:
-                                cursor.execute(
-                                    """
-                                    INSERT INTO dbo.produccion_planificada
-                                    (id_producto, fecha, cantidad_planificada, id_importacion, id_usuario, fecha_carga)
-                                    VALUES (?, ?, ?, ?, ?, SYSUTCDATETIME())
-                                    """,
-                                    (pid, f, nueva_cant, id_imp, id_usr),
-                                )
-                        fechas_existentes.add(f)
+                fechas_existentes.add(f)
 
             conn.commit()
             return True
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             cursor.close()
             conn.close()
@@ -2491,14 +2509,21 @@ class RundownRepository:
             registros_linea = 0
             registros_plan = 0
 
-            for item in items:
+            agrupados = agrupar_items_plan_semanal(items)
+            for fecha_carga in sorted({f for _, _, f, _ in agrupados}):
+                cursor.execute(
+                    "DELETE FROM dbo.rundown_plan_semanal_linea WHERE id_seccion = ? AND fecha = ?",
+                    (id_seccion, fecha_carga),
+                )
+
+            for sd, id_producto, fecha, cantidad in agrupados:
                 cursor.execute(
                     """
                     INSERT INTO dbo.rundown_plan_semanal_linea
                         (id_seccion, sd, id_producto, fecha, cantidad_diaria)
                     VALUES (?, ?, ?, ?, ?)
                     """,
-                    (id_seccion, item.sd, item.id_producto, item.fecha, float(item.cantidad)),
+                    (id_seccion, sd, id_producto, fecha, cantidad),
                 )
                 registros_linea += 1
 
@@ -2508,7 +2533,7 @@ class RundownRepository:
                         INSERT INTO dbo.producto (id_producto, nombre, descripcion, sector, activo)
                         VALUES (?, ?, ?, ?, 1)
                     """,
-                    (item.id_producto, item.id_producto, item.id_producto[:50], item.id_producto[:100], sec_nombre[:50]),
+                    (id_producto, id_producto, id_producto[:50], id_producto[:100], sec_nombre[:50]),
                 )
 
                 cursor.execute(
@@ -2525,7 +2550,7 @@ class RundownRepository:
                         INSERT (id_producto, fecha, cantidad_planificada, id_importacion, id_usuario, fecha_carga)
                         VALUES (src.id_producto, src.fecha, src.cantidad_planificada, src.id_importacion, src.id_usuario, SYSDATETIME());
                     """,
-                    (item.id_producto, item.fecha, float(item.cantidad), id_importacion, user_id),
+                    (id_producto, fecha, cantidad, id_importacion, user_id),
                 )
                 registros_plan += 1
 
