@@ -65,6 +65,7 @@ class RundownService:
                 es_proyectado_manual=bool(m.get("es_proyectado_manual", False)),
                 periodo_copia=m.get("periodo_copia"),
                 total_volumen=float(m.get("total_volumen", 0.0)),
+                tiene_detalle_diario=bool(m.get("tiene_detalle_diario", False)),
             )
             for m in meses_raw
         ]

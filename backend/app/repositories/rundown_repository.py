@@ -1,14 +1,23 @@
 from datetime import date
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import pyodbc
 
 from app.core.config import get_db_connection
 from app.core.time import get_argentina_today
+from app.services.rundown_simulacion import PlanMes
 from app.schemas.rundown import (
     PlanSemanalItemConfirm,
     RundownTransitoCreate,
     RundownTransitoOut,
 )
+
+_RANGO_MES = "fecha >= DATEFROMPARTS(?, ?, 1) AND fecha < DATEADD(month, 1, DATEFROMPARTS(?, ?, 1))"
+_RANGO_MES_PP = "pp.fecha >= DATEFROMPARTS(?, ?, 1) AND pp.fecha < DATEADD(month, 1, DATEFROMPARTS(?, ?, 1))"
+_NO_SEMANAL = "ISNULL(ia.nombre_archivo, '') NOT LIKE 'Plan Semanal%'"
+
+
+def _rango_mes(anio: int, mes: int) -> Tuple[int, int, int, int]:
+    return (anio, mes, anio, mes)
 
 
 class RundownRepository:
@@ -58,11 +67,29 @@ class RundownRepository:
             conn.close()
 
     def get_parametros_proveedor(self, id_proveedor: int) -> List[Dict[str, Any]]:
+        return self.get_parametros_proveedores([id_proveedor])
+
+    def get_ids_proveedores_con_parametros(self) -> List[int]:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
             cursor.execute(
-                """
+                "SELECT DISTINCT id_proveedor FROM dbo.rundown_parametro_material WHERE activo = 1 ORDER BY id_proveedor"
+            )
+            return [int(r[0]) for r in cursor.fetchall()]
+        finally:
+            cursor.close()
+            conn.close()
+
+    def get_parametros_proveedores(self, ids_proveedor: List[int]) -> List[Dict[str, Any]]:
+        if not ids_proveedor:
+            return []
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            placeholders = ",".join("?" for _ in ids_proveedor)
+            cursor.execute(
+                f"""
                 SELECT m.id_parametro, m.id_proveedor, m.id_material, m.descripcion, m.unidad,
                        m.lote_mts, m.scrap_porcentaje, m.factor_conversion, m.categoria_cabina,
                        m.stock_inicial_referencia, m.fecha_stock_inicial,
@@ -70,8 +97,10 @@ class RundownRepository:
                        p.id_producto, p.factor_uso,
                        CAST(ISNULL(sd.stock_actual, 0.0) AS FLOAT) AS stock_cl2,
                        ISNULL(m.tipo_empaque, 'pallet') AS tipo_empaque,
-                       ef.id_seccion_efectiva
+                       ef.id_seccion_efectiva,
+                       ISNULL(pr.deposito_en_planta, 0) AS deposito_en_planta
                 FROM dbo.rundown_parametro_material m
+                INNER JOIN dbo.proveedor pr ON pr.id_proveedor = m.id_proveedor
                 LEFT JOIN dbo.rundown_parametro_producto p ON m.id_parametro = p.id_parametro
                 LEFT JOIN dbo.stock_deposito sd ON m.id_material = sd.id_material
                 OUTER APPLY (
@@ -89,16 +118,18 @@ class RundownRepository:
                         )
                     END AS id_seccion_efectiva
                 ) ef
-                WHERE m.id_proveedor = ? AND m.activo = 1
-                ORDER BY m.id_parametro, p.id_producto
+                WHERE m.id_proveedor IN ({placeholders}) AND m.activo = 1
+                ORDER BY m.id_proveedor, m.id_parametro, p.id_producto
                 """,
-                (id_proveedor,),
+                tuple(ids_proveedor),
             )
-            rows = cursor.fetchall()
             params_dict: Dict[int, Dict[str, Any]] = {}
-            for r in rows:
+            for r in cursor.fetchall():
                 p_id = int(r[0])
                 if p_id not in params_dict:
+                    referencia = float(r[9]) if r[9] is not None else None
+                    stock_total = float(r[12]) if r[12] is not None else (referencia if referencia is not None else 0.0)
+                    stock_planta = float(r[11]) if r[11] is not None else stock_total
                     params_dict[p_id] = {
                         "id_parametro": p_id,
                         "id_proveedor": int(r[1]),
@@ -109,13 +140,14 @@ class RundownRepository:
                         "scrap_porcentaje": float(r[6]),
                         "factor_conversion": float(r[7]),
                         "categoria_cabina": str(r[8]) if r[8] else None,
-                        "stock_inicial_referencia": float(r[9]),
+                        "stock_inicial_referencia": referencia if referencia is not None else 0.0,
                         "fecha_stock_inicial": r[10],
-                        "stock_inicial_planta": float(r[11]) if r[11] is not None else 0.0,
-                        "stock_inicial_total": float(r[12]) if r[12] is not None else float(r[9]),
-                        "stock_cl2": float(r[15]) if len(r) > 15 and r[15] is not None else 0.0,
-                        "tipo_empaque": str(r[16]) if len(r) > 16 and r[16] else "pallet",
+                        "stock_inicial_planta": stock_planta,
+                        "stock_inicial_total": stock_total,
+                        "stock_cl2": float(r[15]) if r[15] is not None else 0.0,
+                        "tipo_empaque": str(r[16]) if r[16] else "pallet",
                         "id_seccion_efectiva": int(r[17]) if r[17] is not None else None,
+                        "deposito_en_planta": bool(r[18]),
                         "productos": [],
                     }
                 if r[13]:
@@ -123,29 +155,6 @@ class RundownRepository:
                         "id_producto": str(r[13]),
                         "factor_uso": float(r[14]),
                     })
-
-            missing_ids = [p_id for p_id, p_data in params_dict.items() if not p_data["productos"]]
-            if missing_ids:
-                for p_id in missing_ids:
-                    mat_id = params_dict[p_id]["id_material"]
-                    self.auto_link_bom_productos(p_id, mat_id)
-                placeholders = ",".join(["?"] * len(missing_ids))
-                cursor.execute(
-                    f"""
-                    SELECT id_parametro, id_producto, factor_uso
-                    FROM dbo.rundown_parametro_producto
-                    WHERE id_parametro IN ({placeholders})
-                    """,
-                    tuple(missing_ids),
-                )
-                for rp in cursor.fetchall():
-                    pid = int(rp[0])
-                    if pid in params_dict:
-                        params_dict[pid]["productos"].append({
-                            "id_producto": str(rp[1]),
-                            "factor_uso": float(rp[2]),
-                        })
-
             return list(params_dict.values())
         finally:
             cursor.close()
@@ -679,26 +688,21 @@ class RundownRepository:
     def get_stock_ajustes(
         self, id_proveedor: Union[int, List[int]], fecha_desde: date, fecha_hasta: date
     ) -> Dict[Tuple[int, date, str], float]:
+        ids = list(id_proveedor) if isinstance(id_proveedor, (list, tuple)) else [id_proveedor]
+        if not ids:
+            return {}
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
-            if isinstance(id_proveedor, (list, tuple)):
-                if not id_proveedor:
-                    return {}
-                placeholders = ",".join("?" for _ in id_proveedor)
-                where_clause = f"id_proveedor IN ({placeholders})"
-                query_params = (*id_proveedor, fecha_desde, fecha_hasta)
-            else:
-                where_clause = "id_proveedor = ?"
-                query_params = (id_proveedor, fecha_desde, fecha_hasta)
-
+            placeholders = ",".join("?" for _ in ids)
             cursor.execute(
                 f"""
-                SELECT id_parametro, fecha, tipo_stock, CAST(stock_ajustado AS FLOAT)
-                FROM dbo.rundown_stock_ajuste
-                WHERE {where_clause} AND fecha >= ? AND fecha <= ?
+                SELECT a.id_parametro, a.fecha, a.tipo_stock, CAST(a.stock_ajustado AS FLOAT)
+                FROM dbo.rundown_stock_ajuste a
+                INNER JOIN dbo.rundown_parametro_material m ON m.id_parametro = a.id_parametro
+                WHERE m.id_proveedor IN ({placeholders}) AND a.fecha >= ? AND a.fecha <= ?
                 """,
-                query_params,
+                (*ids, fecha_desde, fecha_hasta),
             )
             return {
                 (int(r[0]), r[1], str(r[2])): float(r[3])
@@ -1308,56 +1312,47 @@ class RundownRepository:
             conn.close()
 
     def _get_fecha_inicio_firme_cursor(self, cursor: pyodbc.Cursor) -> date:
-        from app.core.time import get_argentina_today
-        today = get_argentina_today()
-
-        cursor.execute(
-            """
-            SELECT COUNT(*)
-            FROM dbo.produccion_planificada
-            WHERE YEAR(fecha) = ? AND MONTH(fecha) = ?
-            """,
-            (today.year, today.month),
-        )
-        r = cursor.fetchone()
-        if r and int(r[0]) > 0:
-            return date(today.year, today.month, 1)
-
-        cursor.execute(
-            """
-            SELECT TOP 1 YEAR(fecha) AS anio, MONTH(fecha) AS mes
-            FROM dbo.produccion_planificada
-            GROUP BY YEAR(fecha), MONTH(fecha)
-            ORDER BY YEAR(fecha) DESC, MONTH(fecha) DESC
-            """
-        )
-        f_row = cursor.fetchone()
-        if f_row:
-            return date(int(f_row[0]), int(f_row[1]), 1)
-        return date(today.year, today.month, 1)
+        hoy = get_argentina_today()
+        return date(hoy.year, hoy.month, 1)
 
     def get_fecha_inicio_firme(self) -> date:
-        conn = self._get_connection()
+        hoy = get_argentina_today()
+        return date(hoy.year, hoy.month, 1)
+
+    def get_meses_con_detalle_diario(self) -> Set[Tuple[int, int]]:
+        conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
-            return self._get_fecha_inicio_firme_cursor(cursor)
+            return self._meses_con_detalle_diario_cursor(cursor)
         finally:
             cursor.close()
             conn.close()
+
+    @staticmethod
+    def _meses_con_detalle_diario_cursor(cursor: pyodbc.Cursor) -> Set[Tuple[int, int]]:
+        cursor.execute("SELECT anio, mes FROM dbo.plan_mes_diario")
+        return {(int(r[0]), int(r[1])) for r in cursor.fetchall()}
 
     def get_meses_disponibles(self) -> List[Dict[str, Any]]:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
-            d_firme = self._get_fecha_inicio_firme_cursor(cursor)
-            firme_tuple = (d_firme.year, d_firme.month)
+            hoy = get_argentina_today()
+            actual = (hoy.year, hoy.month)
+            con_detalle = self._meses_con_detalle_diario_cursor(cursor)
+
+            def _tiene_detalle(anio: int, mes: int) -> bool:
+                return (anio, mes) in con_detalle or (anio, mes) <= actual
 
             cursor.execute(
-                """
-                SELECT YEAR(fecha) AS anio, MONTH(fecha) AS mes, COUNT(DISTINCT fecha) AS cant_dias, SUM(cantidad_planificada) AS total_volumen
-                FROM dbo.produccion_planificada
-                GROUP BY YEAR(fecha), MONTH(fecha)
-                ORDER BY YEAR(fecha), MONTH(fecha)
+                f"""
+                SELECT YEAR(pp.fecha) AS anio, MONTH(pp.fecha) AS mes, COUNT(DISTINCT pp.fecha) AS cant_dias,
+                       SUM(pp.cantidad_planificada) AS total_volumen,
+                       SUM(CASE WHEN {_NO_SEMANAL} THEN 1 ELSE 0 END) AS filas_no_semanales
+                FROM dbo.produccion_planificada pp
+                LEFT JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
+                GROUP BY YEAR(pp.fecha), MONTH(pp.fecha)
+                ORDER BY YEAR(pp.fecha), MONTH(pp.fecha)
                 """
             )
             meses_nombres = (
@@ -1365,34 +1360,34 @@ class RundownRepository:
                 "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"
             )
             result_map: Dict[Tuple[int, int], Dict[str, Any]] = {}
+            filas_no_semanales: Dict[Tuple[int, int], int] = {}
             for r in cursor.fetchall():
                 anio = int(r[0])
                 mes = int(r[1])
-                cant_dias = int(r[2])
-                volumen = float(r[3] or 0.0)
+                filas_no_semanales[(anio, mes)] = int(r[4] or 0)
 
-                is_current_firme = (firme_tuple is not None and (anio, mes) == firme_tuple)
-                is_finalizado = (firme_tuple is not None and (anio, mes) < firme_tuple)
-                periodo = f"{anio:04d}-{mes:02d}"
+                es_firme = (anio, mes) == actual
+                es_finalizado = (anio, mes) < actual
                 nombre = meses_nombres[mes] if 1 <= mes <= 12 else str(mes)
-                if is_current_firme:
+                if es_firme:
                     label = f"{nombre} {anio} (En Firme)"
-                elif is_finalizado:
+                elif es_finalizado:
                     label = f"{nombre} {anio} (Finalizado)"
                 else:
                     label = f"{nombre} {anio}"
 
                 result_map[(anio, mes)] = {
-                    "periodo": periodo,
+                    "periodo": f"{anio:04d}-{mes:02d}",
                     "anio": anio,
                     "mes": mes,
-                    "cant_dias_datos": cant_dias,
-                    "total_volumen": volumen,
-                    "es_firme": is_current_firme,
-                    "es_finalizado": is_finalizado,
+                    "cant_dias_datos": int(r[2]),
+                    "total_volumen": float(r[3] or 0.0),
+                    "es_firme": es_firme,
+                    "es_finalizado": es_finalizado,
                     "es_proyectado_manual": False,
                     "periodo_copia": None,
                     "label": label,
+                    "tiene_detalle_diario": _tiene_detalle(anio, mes),
                 }
 
             cursor.execute(
@@ -1407,9 +1402,8 @@ class RundownRepository:
                 p_anio = int(r[1])
                 p_mes = int(r[2])
                 p_copia = str(r[3])
-                periodo = f"{p_anio:04d}-{p_mes:02d}"
 
-                if (p_anio, p_mes) in result_map:
+                if filas_no_semanales.get((p_anio, p_mes), 0) > 0:
                     continue
 
                 try:
@@ -1421,22 +1415,38 @@ class RundownRepository:
                     c_volumen = 0.0
 
                 nombre = meses_nombres[p_mes] if 1 <= p_mes <= 12 else str(p_mes)
-                label = f"{nombre} {p_anio} (Proy. de {c_nom})"
-
+                existente = result_map.get((p_anio, p_mes))
                 result_map[(p_anio, p_mes)] = {
-                    "periodo": periodo,
+                    "periodo": f"{p_anio:04d}-{p_mes:02d}",
                     "anio": p_anio,
                     "mes": p_mes,
-                    "cant_dias_datos": 0,
+                    "cant_dias_datos": existente["cant_dias_datos"] if existente else 0,
                     "total_volumen": c_volumen,
-                    "es_firme": False,
+                    "es_firme": (p_anio, p_mes) == actual,
+                    "es_finalizado": (p_anio, p_mes) < actual,
                     "es_proyectado_manual": True,
                     "periodo_copia": p_copia,
-                    "label": label,
+                    "label": f"{nombre} {p_anio} (Proy. de {c_nom})",
+                    "tiene_detalle_diario": _tiene_detalle(p_anio, p_mes),
                 }
 
-            sorted_keys = sorted(result_map.keys())
-            return [result_map[k] for k in sorted_keys]
+            if actual not in result_map:
+                nombre = meses_nombres[actual[1]]
+                result_map[actual] = {
+                    "periodo": f"{actual[0]:04d}-{actual[1]:02d}",
+                    "anio": actual[0],
+                    "mes": actual[1],
+                    "cant_dias_datos": 0,
+                    "total_volumen": 0.0,
+                    "es_firme": True,
+                    "es_finalizado": False,
+                    "es_proyectado_manual": False,
+                    "periodo_copia": None,
+                    "label": f"{nombre} {actual[0]} (En Firme)",
+                    "tiene_detalle_diario": True,
+                }
+
+            return [result_map[k] for k in sorted(result_map.keys())]
         finally:
             cursor.close()
             conn.close()
@@ -1516,12 +1526,12 @@ class RundownRepository:
                 )
 
             cursor.execute(
-                """
+                f"""
                 SELECT DISTINCT fecha
                 FROM dbo.produccion_planificada
-                WHERE YEAR(fecha) = ? AND MONTH(fecha) = ?
+                WHERE {_RANGO_MES}
                 """,
-                (anio, mes),
+                _rango_mes(anio, mes),
             )
             fechas_existentes = {r[0] for r in cursor.fetchall()}
 
@@ -1538,7 +1548,7 @@ class RundownRepository:
                 else:
                     if f not in fechas_existentes and len(fechas_existentes) > 0:
                         cursor.execute(
-                            """
+                            f"""
                             SELECT 
                                 id_producto,
                                 SUM(cantidad_planificada) AS total_cant,
@@ -1546,10 +1556,10 @@ class RundownRepository:
                                 MAX(id_importacion) AS id_imp,
                                 MAX(id_usuario) AS id_usr
                             FROM dbo.produccion_planificada
-                            WHERE YEAR(fecha) = ? AND MONTH(fecha) = ? AND fecha != ?
+                            WHERE {_RANGO_MES} AND fecha != ?
                             GROUP BY id_producto
                             """,
-                            (anio, mes, f),
+                            (*_rango_mes(anio, mes), f),
                         )
                         prods = cursor.fetchall()
                         eff_factor = factor if (factor and 0 < factor <= 1.0) else 1.0
@@ -1590,23 +1600,16 @@ class RundownRepository:
             sql = f"""
                 SELECT id_producto, SUM(cantidad_planificada)
                 FROM dbo.produccion_planificada
-                WHERE id_producto IN ({placeholders}) AND YEAR(fecha) = ? AND MONTH(fecha) = ?
+                WHERE id_producto IN ({placeholders}) AND {_RANGO_MES}
                 GROUP BY id_producto
             """
-            params: List[Any] = list(product_ids) + [anio, mes]
-            cursor.execute(sql, params)
+            cursor.execute(sql, list(product_ids) + list(_rango_mes(anio, mes)))
             res = {str(r[0]): float(r[1] or 0.0) for r in cursor.fetchall()}
             if res:
                 return res
 
             root_anio, root_mes = self._resolve_root_production_period(cursor, anio, mes)
-            sql_copia = f"""
-                SELECT id_producto, SUM(cantidad_planificada)
-                FROM dbo.produccion_planificada
-                WHERE id_producto IN ({placeholders}) AND YEAR(fecha) = ? AND MONTH(fecha) = ?
-                GROUP BY id_producto
-            """
-            cursor.execute(sql_copia, list(product_ids) + [root_anio, root_mes])
+            cursor.execute(sql, list(product_ids) + list(_rango_mes(root_anio, root_mes)))
             return {str(r[0]): float(r[1] or 0.0) for r in cursor.fetchall()}
         finally:
             cursor.close()
@@ -1619,8 +1622,13 @@ class RundownRepository:
         curr_anio, curr_mes = anio, mes
         for _ in range(max_depth):
             cursor.execute(
-                "SELECT COUNT(1) FROM dbo.produccion_planificada WHERE YEAR(fecha) = ? AND MONTH(fecha) = ?",
-                (curr_anio, curr_mes),
+                f"""
+                SELECT COUNT(1)
+                FROM dbo.produccion_planificada pp
+                LEFT JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
+                WHERE {_RANGO_MES_PP} AND {_NO_SEMANAL}
+                """,
+                _rango_mes(curr_anio, curr_mes),
             )
             row = cursor.fetchone()
             if row and row[0] > 0:
@@ -1644,13 +1652,67 @@ class RundownRepository:
                 break
 
         cursor.execute(
-            "SELECT TOP 1 YEAR(fecha), MONTH(fecha) FROM dbo.produccion_planificada ORDER BY fecha DESC"
+            f"""
+            SELECT TOP 1 YEAR(pp.fecha), MONTH(pp.fecha)
+            FROM dbo.produccion_planificada pp
+            LEFT JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
+            WHERE {_NO_SEMANAL}
+            ORDER BY pp.fecha DESC
+            """
         )
         latest = cursor.fetchone()
         if latest:
             return int(latest[0]), int(latest[1])
         hoy = get_argentina_today()
         return hoy.year, hoy.month
+
+    def get_plan_mes(self, product_ids: List[str], anio: int, mes: int) -> PlanMes:
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            hoy = get_argentina_today()
+            tiene_detalle = (anio, mes) <= (hoy.year, hoy.month) or (anio, mes) in self._meses_con_detalle_diario_cursor(cursor)
+            if not product_ids:
+                return PlanMes(diario={}, volumen={}, tiene_detalle_diario=tiene_detalle)
+
+            placeholders = ",".join("?" for _ in product_ids)
+            sql = f"""
+                SELECT pp.id_producto, pp.fecha,
+                       SUM(CAST(pp.cantidad_planificada AS FLOAT)) AS cantidad,
+                       CASE WHEN {_NO_SEMANAL} THEN 0 ELSE 1 END AS es_semanal
+                FROM dbo.produccion_planificada pp
+                LEFT JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
+                WHERE pp.id_producto IN ({placeholders}) AND {_RANGO_MES_PP}
+                GROUP BY pp.id_producto, pp.fecha, CASE WHEN {_NO_SEMANAL} THEN 0 ELSE 1 END
+            """
+            cursor.execute(sql, list(product_ids) + list(_rango_mes(anio, mes)))
+            diario: Dict[str, Dict[date, float]] = {}
+            volumen: Dict[str, float] = {}
+            hay_no_semanal = False
+            for r in cursor.fetchall():
+                producto = str(r[0])
+                cantidad = float(r[2] or 0.0)
+                es_semanal = bool(r[3])
+                if not es_semanal:
+                    hay_no_semanal = True
+                    volumen[producto] = volumen.get(producto, 0.0) + cantidad
+                if es_semanal or tiene_detalle:
+                    dias = diario.setdefault(producto, {})
+                    dias[r[1]] = dias.get(r[1], 0.0) + cantidad
+
+            if not hay_no_semanal:
+                root_anio, root_mes = self._resolve_root_production_period(cursor, anio, mes)
+                if (root_anio, root_mes) != (anio, mes):
+                    cursor.execute(sql, list(product_ids) + list(_rango_mes(root_anio, root_mes)))
+                    for r in cursor.fetchall():
+                        if not bool(r[3]):
+                            producto = str(r[0])
+                            volumen[producto] = volumen.get(producto, 0.0) + float(r[2] or 0.0)
+
+            return PlanMes(diario=diario, volumen=volumen, tiene_detalle_diario=tiene_detalle)
+        finally:
+            cursor.close()
+            conn.close()
 
     def search_materiales_catalogo(
         self, query: str, limit: int = 50
@@ -2162,22 +2224,21 @@ class RundownRepository:
         cursor = conn.cursor()
         try:
             cursor.execute(
+                "SELECT TOP 1 id_version FROM dbo.bom_version WHERE es_vigente = 1 ORDER BY fecha_importacion DESC"
+            )
+            version = cursor.fetchone()
+            if not version:
+                return 0
+
+            cursor.execute(
                 """
                 SELECT DISTINCT b.id_producto_raiz, b.factor_consumo_total
                 FROM dbo.bom_explosion_plana b
-                WHERE b.id_material_insumo = ?
-                  AND b.id_version = (SELECT TOP 1 id_version FROM dbo.bom_version ORDER BY es_vigente DESC, fecha_importacion DESC)
+                WHERE b.id_material_insumo = ? AND b.id_version = ?
                 """,
-                (id_material,),
+                (id_material, version[0]),
             )
             bom_rows = cursor.fetchall()
-
-            if not bom_rows:
-                cursor.execute("SELECT TOP 1 id_version FROM dbo.bom_version WHERE es_vigente = 1")
-                has_active_bom = cursor.fetchone() is not None
-                if not has_active_bom:
-                    cursor.execute("SELECT DISTINCT TOP 20 id_producto FROM dbo.produccion_planificada")
-                    bom_rows = [(r[0], 1.0) for r in cursor.fetchall()]
 
             count = 0
             for prod_id, factor in bom_rows:
@@ -2194,6 +2255,9 @@ class RundownRepository:
                 count += 1
             conn.commit()
             return count
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             cursor.close()
             conn.close()

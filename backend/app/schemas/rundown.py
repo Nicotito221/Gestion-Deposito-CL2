@@ -136,6 +136,7 @@ class RundownPeriodoItem(BaseModel):
     es_proyectado_manual: bool = False
     periodo_copia: Optional[str] = None
     total_volumen: float = 0.0
+    tiene_detalle_diario: bool = False
 
 
 class RundownSupplierReport(BaseModel):
