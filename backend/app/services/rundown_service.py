@@ -345,6 +345,9 @@ class RundownService:
             m_meta = ctx.transito_meta.get((id_material, d, "Maritimo"), {})
             a_meta = ctx.transito_meta.get((id_material, d, "Aereo"), {})
             l_meta = ctx.transito_meta.get((id_material, d, "Local"), {})
+            m_varias = len(ctx.transito_facturas.get((id_material, d, "Maritimo"), ())) > 1
+            a_varias = len(ctx.transito_facturas.get((id_material, d, "Aereo"), ())) > 1
+            l_varias = len(ctx.transito_facturas.get((id_material, d, "Local"), ())) > 1
 
             if alcance == "planta" and not es_dep_en_planta and envio_planificado > 0:
                 envio_meta = ctx.envios_planta_meta.get((id_material, d), {})
@@ -388,16 +391,19 @@ class RundownService:
                     maritimo_factura=m_meta.get("factura_numero"),
                     maritimo_obs=m_meta.get("observacion"),
                     maritimo_estado=m_meta.get("estado"),
+                    maritimo_varias_facturas=m_varias,
                     pedidos_aereos=aereo_mostrar,
                     aereo_po=a_meta.get("po_numero"),
                     aereo_factura=a_meta.get("factura_numero"),
                     aereo_obs=a_meta.get("observacion"),
                     aereo_estado=a_meta.get("estado"),
+                    aereo_varias_facturas=a_varias,
                     entregas_locales=local_mostrar,
                     local_po=local_po,
                     local_factura=local_factura,
                     local_obs=local_obs,
                     local_estado=local_estado,
+                    local_varias_facturas=l_varias and (alcance != "planta" or es_dep_en_planta),
                     ajuste_scrap=e.scrap,
                     stock_final=round(stock, 2),
                     stock_planta=round(estado.stock_planta, 2),
@@ -507,6 +513,7 @@ class RundownService:
             fecha_origen=data.fecha_origen,
             estado=data.estado,
             destino=destino,
+            factura_origen=data.factura_origen,
         )
 
     def upsert_consumo_dia(self, data: RundownConsumoDiaUpdate, id_usuario: Optional[int] = None) -> bool:

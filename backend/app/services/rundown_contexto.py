@@ -5,7 +5,7 @@ from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from app.repositories.despacho_repository import DespachoRepository
-from app.repositories.rundown_repository import RundownRepository
+from app.repositories.rundown_repository import RundownRepository, clave_factura
 from app.schemas.rundown import RundownTransitoOut
 from app.services.rundown_simulacion import EntradasDia, plan_vehiculos_mes, simular_stock
 
@@ -21,6 +21,7 @@ class ContextoRundown:
     entregas_planta: Dict[Tuple[str, date], Dict[str, Any]]
     transito_por_via: Dict[Tuple[str, date, str], float] = field(default_factory=dict)
     transito_meta: Dict[Tuple[str, date, str], Dict[str, Any]] = field(default_factory=dict)
+    transito_facturas: Dict[Tuple[str, date, str], Set[str]] = field(default_factory=dict)
     envios_planta: Dict[Tuple[str, date], float] = field(default_factory=dict)
     envios_planta_meta: Dict[Tuple[str, date], Dict[str, Any]] = field(default_factory=dict)
 
@@ -45,6 +46,7 @@ def _indexar_transitos(ctx: ContextoRundown) -> None:
             continue
         clave = (t.id_material, fecha, t.tipo_via)
         ctx.transito_por_via[clave] = ctx.transito_por_via.get(clave, 0.0) + t.cantidad
+        ctx.transito_facturas.setdefault(clave, set()).add(clave_factura(t.factura_numero))
         previo = ctx.transito_meta.get(clave)
         if previo is None:
             ctx.transito_meta[clave] = meta

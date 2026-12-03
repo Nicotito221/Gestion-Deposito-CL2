@@ -112,7 +112,10 @@ interface ViaPedidoDia {
   factura?: string | null;
   obs?: string | null;
   estado?: "planificado" | "confirmado" | null;
+  varias?: boolean;
 }
+
+const MENSAJE_VARIAS_FACTURAS = "Varias facturas: mover desde el ingreso";
 
 const CLASES_VIA_PEDIDO: Record<TipoViaPedido, string> = {
   Maritimo: "bg-blue-100 text-blue-800 hover:bg-blue-200",
@@ -123,13 +126,13 @@ const CLASES_VIA_PEDIDO: Record<TipoViaPedido, string> = {
 function viasPedidoDia(d: RundownMaterialGrid["dias"][number], depositoEnPlanta: boolean): ViaPedidoDia[] {
   const vias: ViaPedidoDia[] = [];
   if (depositoEnPlanta && (d.plan_maritimo || 0) > 0) {
-    vias.push({ via: "Maritimo", cantidad: d.plan_maritimo, po: d.maritimo_po, factura: d.maritimo_factura, obs: d.maritimo_obs, estado: d.maritimo_estado });
+    vias.push({ via: "Maritimo", cantidad: d.plan_maritimo, po: d.maritimo_po, factura: d.maritimo_factura, obs: d.maritimo_obs, estado: d.maritimo_estado, varias: d.maritimo_varias_facturas });
   }
   if (depositoEnPlanta && (d.pedidos_aereos || 0) > 0) {
-    vias.push({ via: "Aereo", cantidad: d.pedidos_aereos, po: d.aereo_po, factura: d.aereo_factura, obs: d.aereo_obs, estado: d.aereo_estado });
+    vias.push({ via: "Aereo", cantidad: d.pedidos_aereos, po: d.aereo_po, factura: d.aereo_factura, obs: d.aereo_obs, estado: d.aereo_estado, varias: d.aereo_varias_facturas });
   }
   if ((d.entregas_locales || 0) > 0) {
-    vias.push({ via: "Local", cantidad: d.entregas_locales, po: d.local_po, factura: d.local_factura, obs: d.local_obs, estado: d.local_estado });
+    vias.push({ via: "Local", cantidad: d.entregas_locales, po: d.local_po, factura: d.local_factura, obs: d.local_obs, estado: d.local_estado, varias: d.local_varias_facturas });
   }
   return vias;
 }
@@ -325,6 +328,7 @@ export function RundownVivo() {
     cantidad: number;
     po_numero: string;
     factura_numero: string;
+    factura_origen: string;
     observacion: string;
     estado: "planificado" | "confirmado";
   }>({
@@ -336,6 +340,7 @@ export function RundownVivo() {
     cantidad: 0,
     po_numero: "",
     factura_numero: "",
+    factura_origen: "",
     observacion: "",
     estado: "planificado",
   });
@@ -849,8 +854,13 @@ export function RundownVivo() {
     existingPo?: string | null,
     existingFactura?: string | null,
     existingObs?: string | null,
-    existingEstado?: "planificado" | "confirmado" | null
+    existingEstado?: "planificado" | "confirmado" | null,
+    variasFacturas?: boolean
   ) => {
+    if (variasFacturas) {
+      toast.info(MENSAJE_VARIAS_FACTURAS);
+      return;
+    }
     setIngresoEditForm({
       id_material: materialId,
       fecha_origen: fechaEta,
@@ -860,6 +870,7 @@ export function RundownVivo() {
       cantidad: currentVal,
       po_numero: existingPo || "",
       factura_numero: existingFactura || "",
+      factura_origen: existingFactura || "",
       observacion: existingObs || "",
       estado: existingEstado || "planificado",
     });
@@ -917,6 +928,7 @@ export function RundownVivo() {
         cantidad: ingresoEditForm.cantidad,
         po_numero: ingresoEditForm.po_numero.trim() || undefined,
         factura_numero: ingresoEditForm.factura_numero.trim() || undefined,
+        factura_origen: ingresoEditForm.factura_origen.trim(),
         observacion: ingresoEditForm.observacion.trim() || undefined,
         fecha_origen: isShifted ? ingresoEditForm.fecha_origen : undefined,
         estado: ingresoEditForm.estado,
@@ -952,7 +964,7 @@ export function RundownVivo() {
             fecha_eta: ingresoEditForm.fecha_eta,
             tipo_via: ingresoEditForm.tipo_via,
             cantidad: 0,
-            factura_numero: ingresoEditForm.factura_numero.trim() || undefined,
+            factura_numero: ingresoEditForm.factura_origen.trim() || undefined,
             destino: alcance,
           });
           if (ingresoEditForm.fecha_origen && ingresoEditForm.fecha_origen !== ingresoEditForm.fecha_eta) {
@@ -962,7 +974,7 @@ export function RundownVivo() {
               fecha_eta: ingresoEditForm.fecha_origen,
               tipo_via: ingresoEditForm.tipo_via,
               cantidad: 0,
-              factura_numero: ingresoEditForm.factura_numero.trim() || undefined,
+              factura_numero: ingresoEditForm.factura_origen.trim() || undefined,
               destino: alcance,
             });
           }
@@ -2279,7 +2291,7 @@ export function RundownVivo() {
                                   onClick={() => {
                                     if (draggedPedido) return;
                                     const v = vias[0];
-                                    handleCellClickIngreso(mat.id_material, d.fecha, d.dia_nombre, viaDefault, v?.cantidad ?? 0, v?.po, v?.factura, v?.obs, v?.estado);
+                                    handleCellClickIngreso(mat.id_material, d.fecha, d.dia_nombre, viaDefault, v?.cantidad ?? 0, v?.po, v?.factura, v?.obs, v?.estado, v?.varias);
                                   }}
                                   onDragOver={(e) => {
                                     if (isValidDropZone) {
@@ -2318,14 +2330,18 @@ export function RundownVivo() {
                                         return (
                                           <span
                                             key={v.via}
-                                            draggable
+                                            draggable={!v.varias}
                                             onClick={(e) => {
                                               e.stopPropagation();
                                               if (!draggedPedido) {
-                                                handleCellClickIngreso(mat.id_material, d.fecha, d.dia_nombre, v.via, v.cantidad, v.po, v.factura, v.obs, v.estado);
+                                                handleCellClickIngreso(mat.id_material, d.fecha, d.dia_nombre, v.via, v.cantidad, v.po, v.factura, v.obs, v.estado, v.varias);
                                               }
                                             }}
                                             onDragStart={(e) => {
+                                              if (v.varias) {
+                                                e.preventDefault();
+                                                return;
+                                              }
                                               e.stopPropagation();
                                               e.dataTransfer.setData("text/plain", `${mat.id_material}:${d.fecha}:${v.via}`);
                                               e.dataTransfer.effectAllowed = "move";
@@ -2341,7 +2357,7 @@ export function RundownVivo() {
                                               setDraggedPedido(null);
                                               setDragOverCell(null);
                                             }}
-                                            title={`${v.via}${v.factura || v.po ? ` | Factura: ${v.factura || "—"} | PO: ${v.po || "—"}` : ""}`}
+                                            title={v.varias ? MENSAJE_VARIAS_FACTURAS : `${v.via}${v.factura || v.po ? ` | Factura: ${v.factura || "—"} | PO: ${v.po || "—"}` : ""}`}
                                             className={`inline-flex items-center gap-0.5 ${CLASES_VIA_PEDIDO[v.via]} font-bold px-1.5 py-0.5 rounded text-[11px] cursor-grab active:cursor-grabbing select-none transition-all shadow-sm ${isBeingDragged ? "opacity-30 scale-95" : ""
                                               }`}
                                           >
@@ -2400,7 +2416,7 @@ export function RundownVivo() {
                                     key={d.fecha}
                                     onClick={() => {
                                       if (!draggedPedido) {
-                                        handleCellClickIngreso(mat.id_material, d.fecha, d.dia_nombre, "Maritimo", d.plan_maritimo, d.maritimo_po, d.maritimo_factura, d.maritimo_obs, d.maritimo_estado);
+                                        handleCellClickIngreso(mat.id_material, d.fecha, d.dia_nombre, "Maritimo", d.plan_maritimo, d.maritimo_po, d.maritimo_factura, d.maritimo_obs, d.maritimo_estado, d.maritimo_varias_facturas);
                                       }
                                     }}
                                     onDragOver={(e) => {
@@ -2429,15 +2445,21 @@ export function RundownVivo() {
                                           : "hover:bg-blue-100/70"
                                       }`}
                                     title={
-                                      d.maritimo_factura || d.maritimo_po
+                                      d.maritimo_varias_facturas
+                                        ? MENSAJE_VARIAS_FACTURAS
+                                        : d.maritimo_factura || d.maritimo_po
                                         ? `Factura: ${d.maritimo_factura || "—"} | PO: ${d.maritimo_po || "—"}${d.maritimo_obs ? ` (${d.maritimo_obs})` : ""}`
                                         : d.plan_maritimo > 0 ? "Arrastra para mover de día o haz clic para editar" : "Haz clic para cargar arribo marítimo"
                                     }
                                   >
                                     {d.plan_maritimo > 0 ? (
                                       <span
-                                        draggable
+                                        draggable={!d.maritimo_varias_facturas}
                                         onDragStart={(e) => {
+                                          if (d.maritimo_varias_facturas) {
+                                            e.preventDefault();
+                                            return;
+                                          }
                                           e.stopPropagation();
                                           e.dataTransfer.setData("text/plain", `${mat.id_material}:${d.fecha}`);
                                           e.dataTransfer.effectAllowed = "move";
@@ -2515,7 +2537,8 @@ export function RundownVivo() {
                                           d.aereo_po,
                                           d.aereo_factura,
                                           d.aereo_obs,
-                                          d.aereo_estado
+                                          d.aereo_estado,
+                                          d.aereo_varias_facturas
                                         );
                                       }
                                     }}
@@ -2545,15 +2568,21 @@ export function RundownVivo() {
                                           : "hover:bg-purple-100/70"
                                       }`}
                                     title={
-                                      d.aereo_factura || d.aereo_po
+                                      d.aereo_varias_facturas
+                                        ? MENSAJE_VARIAS_FACTURAS
+                                        : d.aereo_factura || d.aereo_po
                                         ? `Factura: ${d.aereo_factura || "—"} | PO: ${d.aereo_po || "—"}${d.aereo_obs ? ` (${d.aereo_obs})` : ""}`
                                         : d.pedidos_aereos > 0 ? "Arrastra para mover de día o haz clic para editar" : "Haz clic para cargar pedido aéreo"
                                     }
                                   >
                                     {d.pedidos_aereos > 0 ? (
                                       <span
-                                        draggable
+                                        draggable={!d.aereo_varias_facturas}
                                         onDragStart={(e) => {
+                                          if (d.aereo_varias_facturas) {
+                                            e.preventDefault();
+                                            return;
+                                          }
                                           e.stopPropagation();
                                           e.dataTransfer.setData("text/plain", `${mat.id_material}:${d.fecha}`);
                                           e.dataTransfer.effectAllowed = "move";
@@ -2616,13 +2645,16 @@ export function RundownVivo() {
                                           d.local_po,
                                           d.local_factura,
                                           d.local_obs,
-                                          d.local_estado
+                                          d.local_estado,
+                                          d.local_varias_facturas
                                         );
                                       }
                                     }}
                                     className="px-2 py-1.5 text-center font-mono border-r border-slate-100 hover:bg-emerald-100/60 cursor-pointer"
                                     title={
-                                      d.local_factura || d.local_po
+                                      d.local_varias_facturas
+                                        ? MENSAJE_VARIAS_FACTURAS
+                                        : d.local_factura || d.local_po
                                         ? `Factura: ${d.local_factura || "—"} | PO: ${d.local_po || "—"}${d.local_obs ? ` (${d.local_obs})` : ""}`
                                         : (d.entregas_locales || 0) > 0
                                           ? "Haz clic para ver/editar ingreso local"

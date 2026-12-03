@@ -3,6 +3,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
 
+from app.repositories.rundown_repository import clave_busqueda_factura
 from app.schemas.rundown import RundownTransitoOut
 from app.services.rundown_service import RundownService
 from app.services.rundown_simulacion import PlanMes
@@ -264,3 +265,50 @@ def test_ajuste_previo_a_base_se_ignora(svc_ajuste_viejo):
 def test_cierre_ayer_planta_incluye_remitos(svc_remito_dia_3):
     m = svc_remito_dia_3.get_cierre_ayer_stocks_map(date(2026, 12, 6))
     assert m["MAT1"]["stock_planta"] == 1000.0 - 5 * 100.0 + 500.0
+
+
+def _svc_con_transitos(transitos: List[RundownTransitoOut]) -> RundownService:
+    plan_dic = PlanMes(diario={"P1": {date(2026, 12, 1): 100.0}}, volumen={"P1": 100.0}, tiene_detalle_diario=True)
+    repo = RepoFalso(
+        parametros=[_param(1, "MAT1", date(2026, 11, 30), 1000.0, 3000.0, [{"id_producto": "P1", "factor_uso": 1.0}])],
+        planes={(2026, 12): plan_dic},
+        meses=[_mes(2026, 12, True)],
+        transitos=transitos,
+    )
+    return RundownService(repository=repo, despacho_repository=DespachoFalso())
+
+
+def _con_factura(t: RundownTransitoOut, factura: Optional[str]) -> RundownTransitoOut:
+    return t.model_copy(update={"factura_numero": factura})
+
+
+def test_celda_con_dos_facturas_marca_varias_y_suma_cantidad():
+    dia = date(2026, 12, 3)
+    svc = _svc_con_transitos([
+        _con_factura(_transito(1, "MAT1", dia, "Maritimo", 100.0), "F-1"),
+        _con_factura(_transito(2, "MAT1", dia, "Maritimo", 40.0), "F-2"),
+        _con_factura(_transito(3, "MAT1", dia, "Aereo", 10.0), "F-1"),
+    ])
+    celda = next(c for c in svc.get_supplier_rundown("PROV1", periodo="2026-12", alcance="total").materiales[0].dias if c.fecha == "2026-12-03")
+    assert celda.maritimo_varias_facturas is True
+    assert celda.plan_maritimo == 140.0
+    assert celda.aereo_varias_facturas is False
+    assert celda.local_varias_facturas is False
+
+
+def test_factura_vacia_y_nula_cuentan_como_un_solo_valor():
+    dia = date(2026, 12, 3)
+    svc = _svc_con_transitos([
+        _con_factura(_transito(1, "MAT1", dia, "Maritimo", 100.0), None),
+        _con_factura(_transito(2, "MAT1", dia, "Maritimo", 40.0), " "),
+    ])
+    celda = next(c for c in svc.get_supplier_rundown("PROV1", periodo="2026-12", alcance="total").materiales[0].dias if c.fecha == "2026-12-03")
+    assert celda.maritimo_varias_facturas is False
+    assert celda.plan_maritimo == 140.0
+
+
+def test_clave_busqueda_factura_prefiere_el_origen():
+    assert clave_busqueda_factura("NUEVA", "VIEJA") == "VIEJA"
+    assert clave_busqueda_factura("NUEVA", "") == ""
+    assert clave_busqueda_factura(" NUEVA ", None) == "NUEVA"
+    assert clave_busqueda_factura(None, None) == ""

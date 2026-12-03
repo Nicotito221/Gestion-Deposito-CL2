@@ -47,6 +47,10 @@ def clave_factura(factura_numero: Optional[str]) -> str:
     return (factura_numero or "").strip()
 
 
+def clave_busqueda_factura(factura_numero: Optional[str], factura_origen: Optional[str]) -> str:
+    return clave_factura(factura_origen if factura_origen is not None else factura_numero)
+
+
 def elegir_filas_arribo(filas: List[Tuple[int, str]], estado_objetivo: str) -> Tuple[Optional[int], List[int]]:
     if not filas:
         return None, []
@@ -921,6 +925,7 @@ class RundownRepository:
         fecha_origen: Optional[date] = None,
         estado: str = "planificado",
         destino: str = "total",
+        factura_origen: Optional[str] = None,
     ) -> bool:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
@@ -928,6 +933,7 @@ class RundownRepository:
             borrados: List[Tuple[str, float, str]] = []
             anterior: Optional[Tuple[str, float, str]] = None
             factura_clave = clave_factura(factura_numero)
+            factura_busqueda = clave_busqueda_factura(factura_numero, factura_origen)
 
             def borrar(where: str, params: Tuple[Any, ...]) -> int:
                 cursor.execute(
@@ -944,7 +950,7 @@ class RundownRepository:
                 return len(filas)
 
             def borrar_por_via_o_dia(fecha: date) -> None:
-                base = (id_proveedor, id_material, fecha, destino, factura_clave)
+                base = (id_proveedor, id_material, fecha, destino, factura_busqueda)
                 if borrar(" AND tipo_via = ?", (*base, tipo_via)) == 0:
                     borrar("", base)
 
@@ -954,15 +960,26 @@ class RundownRepository:
             if cantidad == 0:
                 borrar_por_via_o_dia(fecha_eta)
             else:
-                cursor.execute(
-                    f"""
-                    SELECT id_transito, estado, CAST(cantidad AS FLOAT), tipo_via FROM dbo.rundown_transito_arribo
-                    WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND tipo_via = ? AND destino = ?
-                      AND {PREDICADO_FACTURA}
-                    """,
-                    (id_proveedor, id_material, fecha_eta, tipo_via, destino, factura_clave),
-                )
-                existentes = {int(r[0]): (str(r[1]), float(r[2] or 0.0), str(r[3])) for r in cursor.fetchall()}
+                def leer_existentes(factura: str) -> Dict[int, Tuple[str, float, str]]:
+                    cursor.execute(
+                        f"""
+                        SELECT id_transito, estado, CAST(cantidad AS FLOAT), tipo_via FROM dbo.rundown_transito_arribo
+                        WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND tipo_via = ? AND destino = ?
+                          AND {PREDICADO_FACTURA}
+                        """,
+                        (id_proveedor, id_material, fecha_eta, tipo_via, destino, factura),
+                    )
+                    return {int(r[0]): (str(r[1]), float(r[2] or 0.0), str(r[3])) for r in cursor.fetchall()}
+
+                existentes = leer_existentes(factura_busqueda)
+                fusion_destino: Dict[int, Tuple[str, float, str]] = {}
+                if factura_busqueda != factura_clave:
+                    fusion_destino = leer_existentes(factura_clave)
+                if fusion_destino:
+                    for id_origen, fila_origen in existentes.items():
+                        cursor.execute("DELETE FROM dbo.rundown_transito_arribo WHERE id_transito = ?", (id_origen,))
+                        borrados.append(fila_origen)
+                    existentes = fusion_destino
                 id_destino, ids_sobrantes = elegir_filas_arribo(
                     [(i, v[0]) for i, v in existentes.items()], estado
                 )
@@ -971,6 +988,8 @@ class RundownRepository:
                         "DELETE FROM dbo.rundown_transito_arribo WHERE id_transito = ?", (id_sobrante,)
                     )
                     borrados.append(existentes[id_sobrante])
+                if fusion_destino and id_destino is not None:
+                    cantidad = cantidad + existentes[id_destino][1]
                 if id_destino is not None:
                     anterior = existentes[id_destino]
                     cursor.execute(

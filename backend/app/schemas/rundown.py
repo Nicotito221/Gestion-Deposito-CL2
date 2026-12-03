@@ -64,6 +64,7 @@ class RundownIngresoDiaUpdate(BaseModel):
     cantidad: float = Field(ge=0)
     po_numero: Optional[str] = Field(default=None, max_length=50)
     factura_numero: Optional[str] = Field(default=None, max_length=50)
+    factura_origen: Optional[str] = Field(default=None, max_length=50)
     observacion: Optional[str] = Field(default=None, max_length=255)
     fecha_origen: Optional[date] = None
     estado: str = Field(default="planificado", pattern=r"^(planificado|confirmado)$")
@@ -87,16 +88,19 @@ class RundownDayCell(BaseModel):
     maritimo_factura: Optional[str] = None
     maritimo_obs: Optional[str] = None
     maritimo_estado: Optional[str] = None
+    maritimo_varias_facturas: bool = False
     pedidos_aereos: float
     aereo_po: Optional[str] = None
     aereo_factura: Optional[str] = None
     aereo_obs: Optional[str] = None
     aereo_estado: Optional[str] = None
+    aereo_varias_facturas: bool = False
     entregas_locales: float
     local_po: Optional[str] = None
     local_factura: Optional[str] = None
     local_obs: Optional[str] = None
     local_estado: Optional[str] = None
+    local_varias_facturas: bool = False
     ajuste_scrap: float
     stock_final: float
     stock_planta: float = 0.0

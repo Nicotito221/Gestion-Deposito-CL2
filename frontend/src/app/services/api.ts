@@ -460,16 +460,19 @@ export interface RundownDayCell {
   maritimo_factura?: string | null;
   maritimo_obs?: string | null;
   maritimo_estado?: "planificado" | "confirmado" | null;
+  maritimo_varias_facturas?: boolean;
   pedidos_aereos: number;
   aereo_po?: string | null;
   aereo_factura?: string | null;
   aereo_obs?: string | null;
   aereo_estado?: "planificado" | "confirmado" | null;
+  aereo_varias_facturas?: boolean;
   entregas_locales: number;
   local_po?: string | null;
   local_factura?: string | null;
   local_obs?: string | null;
   local_estado?: "planificado" | "confirmado" | null;
+  local_varias_facturas?: boolean;
   ajuste_scrap: number;
   stock_final: number;
   stock_planta?: number;
@@ -553,6 +556,7 @@ export interface RundownIngresoDiaInput {
   cantidad: number;
   po_numero?: string;
   factura_numero?: string;
+  factura_origen?: string;
   observacion?: string;
   fecha_origen?: string;
   estado?: "planificado" | "confirmado";

@@ -39,3 +39,5 @@
 - [ ] Al abrir el calendario laboral sin mes inicial se muestra el mes actual y los factores parciales no se arrastran al cambiar de mes ni tras guardar.
 - [ ] Agregar una proyeccion de horizonte dispara una sola consulta de rundown (pestana Network).
 - [ ] Alternar "solo riesgo" refresca con el filtro actual; el modal de stock del dia de apertura (sin celda) en TBAR propone CL2 = stock inicial total - stock inicial planta.
+- [ ] Una celda con dos facturas el mismo dia y via no se arrastra (sin cursor de arrastre), el clic informa "Varias facturas: mover desde el ingreso" y no abre el modal.
+- [ ] Cambiar la factura de un arribo planificado desde el modal deja una sola fila con la factura nueva; si la factura nueva ya existia ese dia y via, las cantidades se suman.
