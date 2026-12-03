@@ -43,6 +43,19 @@ def _exec(sql: str, params: Tuple[Any, ...] = ()) -> None:
         conn.close()
 
 
+def _exec_fetch(sql: str, params: Tuple[Any, ...] = ()) -> Any:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(sql, params)
+        fila = cursor.fetchone()
+        conn.commit()
+        return fila
+    finally:
+        cursor.close()
+        conn.close()
+
+
 @pytest.fixture
 def limpieza() -> Iterator[None]:
     yield
@@ -50,6 +63,11 @@ def limpieza() -> Iterator[None]:
     _exec("DELETE FROM dbo.produccion_planificada WHERE id_producto = ?", (PRODUCTO,))
     _exec("DELETE FROM dbo.rundown_calendario_laboral WHERE fecha >= '2027-03-01' AND fecha < '2027-04-01'")
     _exec("DELETE FROM dbo.importacion_archivo WHERE nombre_archivo = 'T10 base'")
+    _exec(
+        "DELETE FROM dbo.importacion_archivo WHERE nombre_archivo = "
+        "'Plan Semanal ' + (SELECT nombre FROM dbo.rundown_seccion WHERE id_seccion = 1) "
+        "AND NOT EXISTS (SELECT 1 FROM dbo.produccion_planificada pp WHERE pp.id_importacion = importacion_archivo.id_importacion)"
+    )
     _exec("DELETE FROM dbo.plan_mes_diario WHERE anio = ? AND mes = ?", (ANIO, MES))
     _exec("DELETE FROM dbo.producto WHERE id_producto = ?", (PRODUCTO,))
 
@@ -58,7 +76,7 @@ def test_calendario_con_detalle_inserta_promedio_sin_plan_semanal(limpieza):
     repo = RundownRepository()
     _exec("IF NOT EXISTS (SELECT 1 FROM dbo.producto WHERE id_producto = ?) INSERT INTO dbo.producto (id_producto, nombre, descripcion, sector, activo) VALUES (?, ?, ?, 'T10', 1)", (PRODUCTO, PRODUCTO, PRODUCTO, PRODUCTO))
     _exec("INSERT INTO dbo.plan_mes_diario (anio, mes) VALUES (?, ?)", (ANIO, MES))
-    id_imp = _fetch(
+    id_imp = _exec_fetch(
         "INSERT INTO dbo.importacion_archivo (tipo, nombre_archivo, id_usuario, estado, observacion) OUTPUT INSERTED.id_importacion "
         "VALUES ('produccion_planificada', 'T10 base', (SELECT TOP 1 id_usuario FROM dbo.usuario ORDER BY id_usuario), 'procesada', 'T10')"
     )[0]
