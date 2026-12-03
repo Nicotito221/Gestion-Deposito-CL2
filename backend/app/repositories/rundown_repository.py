@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import pyodbc
 
@@ -355,6 +355,8 @@ class RundownRepository:
                 where_clause = "rpm.id_proveedor = ?"
                 prov_params = (id_proveedor,)
 
+            fecha_hasta_exclusiva = fecha_hasta + timedelta(days=1)
+
             cursor.execute("SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'caja_pedido'")
             has_cajas = bool(cursor.fetchone())
 
@@ -370,9 +372,9 @@ class RundownRepository:
                                r.id_pedido
                         FROM dbo.material_remito mr
                         INNER JOIN dbo.remito r ON mr.id_remito = r.id_remito
-                        WHERE r.estado = 'emitido'
-                          AND CAST(r.fecha_entrega AS DATE) >= ?
-                          AND CAST(r.fecha_entrega AS DATE) <= ?
+                        WHERE r.estado IN ('emitido', 'entregado')
+                          AND r.fecha_entrega >= ?
+                          AND r.fecha_entrega < ?
                         UNION ALL
                         SELECT cpi.id_material AS id_material,
                                CAST(r.fecha_entrega AS DATE) AS fecha_ent,
@@ -383,29 +385,45 @@ class RundownRepository:
                         INNER JOIN dbo.remito r ON mr.id_remito = r.id_remito
                         INNER JOIN dbo.caja_pedido cp ON mr.id_material = cp.codigo_caja AND cp.activo = 1
                         INNER JOIN dbo.caja_pedido_item cpi ON cp.id_caja = cpi.id_caja
-                        WHERE r.estado = 'emitido'
-                          AND CAST(r.fecha_entrega AS DATE) >= ?
-                          AND CAST(r.fecha_entrega AS DATE) <= ?
+                        WHERE r.estado IN ('emitido', 'entregado')
+                          AND r.fecha_entrega >= ?
+                          AND r.fecha_entrega < ?
                     ) src
-                    INNER JOIN dbo.rundown_parametro_material rpm ON src.id_material = rpm.id_material AND rpm.activo = 1
-                    WHERE {where_clause}
+                    WHERE EXISTS (
+                        SELECT 1
+                        FROM dbo.rundown_parametro_material rpm
+                        WHERE rpm.id_material = src.id_material
+                          AND rpm.activo = 1
+                          AND {where_clause}
+                    )
                     GROUP BY src.id_material, src.fecha_ent
                 """
-                query_params = (fecha_desde, fecha_hasta, fecha_desde, fecha_hasta, *prov_params)
+                query_params = (
+                    fecha_desde,
+                    fecha_hasta_exclusiva,
+                    fecha_desde,
+                    fecha_hasta_exclusiva,
+                    *prov_params,
+                )
             else:
                 sql = f"""
                     SELECT mr.id_material, CAST(r.fecha_entrega AS DATE), CAST(SUM(mr.cantidad) AS FLOAT),
                            MAX(r.id_remito), MAX(r.id_pedido)
                     FROM dbo.material_remito mr
                     INNER JOIN dbo.remito r ON mr.id_remito = r.id_remito
-                    INNER JOIN dbo.rundown_parametro_material rpm ON mr.id_material = rpm.id_material AND rpm.activo = 1
-                    WHERE {where_clause}
-                      AND r.estado = 'emitido'
-                      AND CAST(r.fecha_entrega AS DATE) >= ?
-                      AND CAST(r.fecha_entrega AS DATE) <= ?
+                    WHERE r.estado IN ('emitido', 'entregado')
+                      AND r.fecha_entrega >= ?
+                      AND r.fecha_entrega < ?
+                      AND EXISTS (
+                          SELECT 1
+                          FROM dbo.rundown_parametro_material rpm
+                          WHERE rpm.id_material = mr.id_material
+                            AND rpm.activo = 1
+                            AND {where_clause}
+                      )
                     GROUP BY mr.id_material, CAST(r.fecha_entrega AS DATE)
                 """
-                query_params = (*prov_params, fecha_desde, fecha_hasta)
+                query_params = (fecha_desde, fecha_hasta_exclusiva, *prov_params)
 
             cursor.execute(sql, query_params)
             rows = cursor.fetchall()

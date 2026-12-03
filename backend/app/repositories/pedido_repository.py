@@ -4,7 +4,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import pyodbc
 
 from app.core.config import get_db_connection
-from app.core.time import get_argentina_today, get_argentina_now
+from app.core.time import get_argentina_today, get_argentina_now, get_argentina_now_naive
 
 
 class PedidoRepository:
@@ -876,11 +876,11 @@ class PedidoRepository:
                     """
                     UPDATE dbo.pedido
                     SET estado = ?, fecha_despacho = GETDATE(),
-                        fecha_entrega = (CASE WHEN ? = 'completo' THEN GETDATE() ELSE fecha_entrega END),
+                        fecha_entrega = (CASE WHEN ? = 'completo' THEN ? ELSE fecha_entrega END),
                         comentario = COALESCE(?, comentario)
                     WHERE id_pedido = ?
                     """,
-                    (nuevo_estado, nuevo_estado, comentario, id_pedido),
+                    (nuevo_estado, nuevo_estado, get_argentina_now_naive(), comentario, id_pedido),
                 )
 
             conn.commit()
