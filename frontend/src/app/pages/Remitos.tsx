@@ -64,15 +64,21 @@ import {
   type IngresoOut,
   type IngresoCreate,
   type IngresoConfirmarRecepcion,
+  type IngresoTipoVia,
   type ProveedorFiltroItem,
   type MaterialCatalogoItem,
   type ParsedInvoiceResult,
 } from "../services/api";
 import { getTodayISODate } from "../components/ui/format";
 
+const LLEGADA_REQUERIDA = "La fecha estimada de llegada y la vía son obligatorias para un ingreso pendiente";
+
+const VIA_LABEL: Record<string, string> = { Maritimo: "Marítimo", Aereo: "Aéreo", Local: "Local" };
+
 const statusConfig: Record<string, { label: string; color: string; icon: typeof Clock }> = {
   pendiente: { label: "Pendiente de recepción", color: "bg-amber-50 text-amber-800 border-amber-300", icon: Clock },
   parcial: { label: "Recibido parcial", color: "bg-blue-50 text-blue-800 border-blue-300", icon: AlertCircle },
+  incompleto: { label: "Recibido incompleto", color: "bg-orange-50 text-orange-800 border-orange-300", icon: AlertCircle },
   completo: { label: "Recibido completo", color: "bg-emerald-50 text-emerald-800 border-emerald-300", icon: CheckCircle2 },
 };
 
@@ -100,6 +106,8 @@ export function Remitos() {
     fecha_emision: string;
     observacion: string;
     confirmar_inmediato: boolean;
+    fecha_estimada_llegada: string;
+    tipo_via: IngresoTipoVia | "";
   }>({
     id_proveedor: "",
     numero_factura: "",
@@ -107,6 +115,8 @@ export function Remitos() {
     fecha_emision: getTodayISODate(),
     observacion: "",
     confirmar_inmediato: false,
+    fecha_estimada_llegada: "",
+    tipo_via: "",
   });
   const [newItems, setNewItems] = useState<
     { id_material: string; nombre: string; unidad: string; cantidad: number; observacion: string }[]
@@ -282,6 +292,9 @@ export function Remitos() {
     setNewItems((prev) => prev.filter((it) => it.id_material !== idMat));
   };
 
+  const llegadaFaltante =
+    !newForm.confirmar_inmediato && (!newForm.fecha_estimada_llegada || newForm.tipo_via === "");
+
   const handleCreateIngresoSubmit = async () => {
     if (!newForm.id_proveedor || newForm.id_proveedor === "none") {
       toast.error("Seleccione un proveedor");
@@ -309,6 +322,10 @@ export function Remitos() {
         return;
       }
     }
+    if (llegadaFaltante) {
+      toast.error(LLEGADA_REQUERIDA);
+      return;
+    }
 
     const payload: IngresoCreate = {
       id_proveedor: parseInt(newForm.id_proveedor, 10),
@@ -318,6 +335,8 @@ export function Remitos() {
       observacion: newForm.observacion.trim() || undefined,
       confirmar_inmediato: newForm.confirmar_inmediato,
       fecha_recepcion: newForm.fecha_emision || undefined,
+      fecha_estimada_llegada: newForm.confirmar_inmediato ? undefined : newForm.fecha_estimada_llegada || undefined,
+      tipo_via: newForm.confirmar_inmediato || newForm.tipo_via === "" ? undefined : newForm.tipo_via,
       items: newItems.map((it) => ({
         id_material: it.id_material,
         cantidad_facturada: it.cantidad,
@@ -341,6 +360,8 @@ export function Remitos() {
         fecha_emision: getTodayISODate(),
         observacion: "",
         confirmar_inmediato: false,
+        fecha_estimada_llegada: "",
+        tipo_via: "",
       });
       setNewItems([]);
       await fetchIngresosList();
@@ -446,7 +467,7 @@ export function Remitos() {
   const kpis = useMemo(() => {
     const total = ingresos.length;
     const pendientes = ingresos.filter((i) => i.estado === "pendiente").length;
-    const parciales = ingresos.filter((i) => i.estado === "parcial").length;
+    const parciales = ingresos.filter((i) => i.estado === "parcial" || i.estado === "incompleto").length;
     const completos = ingresos.filter((i) => i.estado === "completo").length;
     return { total, pendientes, parciales, completos };
   }, [ingresos]);
@@ -524,7 +545,7 @@ export function Remitos() {
               <AlertCircle className="w-5 h-5" />
             </div>
             <div>
-              <p className="text-xs text-slate-500 font-medium">Recibidos Parcial</p>
+              <p className="text-xs text-slate-500 font-medium">Recibidos Incompleto / Parcial</p>
               <p className="text-xl font-bold text-blue-700">{kpis.parciales}</p>
             </div>
           </CardContent>
@@ -564,6 +585,7 @@ export function Remitos() {
                 <SelectContent>
                   <SelectItem value="all">Todos los estados</SelectItem>
                   <SelectItem value="pendiente">Pendientes</SelectItem>
+                  <SelectItem value="incompleto">Recibidos Incompleto</SelectItem>
                   <SelectItem value="parcial">Recibidos Parcial</SelectItem>
                   <SelectItem value="completo">Recibidos Completo</SelectItem>
                 </SelectContent>
@@ -594,6 +616,7 @@ export function Remitos() {
                   <TableHead className="w-32 text-xs font-semibold text-slate-700">Orden de Compra</TableHead>
                   <TableHead className="text-xs font-semibold text-slate-700">Proveedor</TableHead>
                   <TableHead className="w-28 text-xs font-semibold text-slate-700 text-center">F. Emisión</TableHead>
+                  <TableHead className="w-32 text-xs font-semibold text-slate-700 text-center">F. Estimada / Vía</TableHead>
                   <TableHead className="w-28 text-xs font-semibold text-slate-700 text-center">F. Recepción</TableHead>
                   <TableHead className="w-24 text-xs font-semibold text-slate-700 text-center">Ítems</TableHead>
                   <TableHead className="w-36 text-xs font-semibold text-slate-700 text-center">Acciones</TableHead>
@@ -602,7 +625,7 @@ export function Remitos() {
               <TableBody className="divide-y divide-slate-100">
                 {loading ? (
                   <TableRow>
-                    <TableCell colSpan={8} className="text-center py-12 text-slate-400">
+                    <TableCell colSpan={9} className="text-center py-12 text-slate-400">
                       <div className="flex items-center justify-center gap-2">
                         <RefreshCw className="w-4 h-4 animate-spin text-blue-600" />
                         <span>Cargando comprobantes...</span>
@@ -611,7 +634,7 @@ export function Remitos() {
                   </TableRow>
                 ) : ingresos.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={8} className="text-center py-12 text-slate-400">
+                    <TableCell colSpan={9} className="text-center py-12 text-slate-400">
                       No se encontraron comprobantes de ingreso.
                     </TableCell>
                   </TableRow>
@@ -641,6 +664,12 @@ export function Remitos() {
                         </TableCell>
                         <TableCell className="text-center text-xs font-mono text-slate-600">
                           {ing.fecha_emision ? String(ing.fecha_emision).split("T")[0] : "—"}
+                        </TableCell>
+                        <TableCell className="text-center text-xs font-mono text-slate-600">
+                          {ing.fecha_estimada_llegada ? String(ing.fecha_estimada_llegada).split("T")[0] : "—"}
+                          {ing.tipo_via && (
+                            <span className="block text-[10px] text-slate-400">{VIA_LABEL[ing.tipo_via] ?? ing.tipo_via}</span>
+                          )}
                         </TableCell>
                         <TableCell className="text-center text-xs font-mono text-slate-600">
                           {ing.fecha_recepcion ? String(ing.fecha_recepcion).split("T")[0] : "—"}
@@ -862,6 +891,47 @@ export function Remitos() {
               </div>
             </div>
 
+            {!newForm.confirmar_inmediato && (
+              <div className="space-y-1.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <Label className="text-xs font-semibold text-slate-700 flex items-center gap-1">
+                      <Calendar className="w-3.5 h-3.5 text-slate-500" />
+                      <span>Fecha estimada de llegada *</span>
+                    </Label>
+                    <DateInputAR
+                      value={newForm.fecha_estimada_llegada}
+                      onChange={(e) => setNewForm({ ...newForm, fecha_estimada_llegada: e.target.value })}
+                      className="h-9 text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-xs font-semibold text-slate-700 flex items-center gap-1">
+                      <Truck className="w-3.5 h-3.5 text-slate-500" />
+                      <span>Vía *</span>
+                    </Label>
+                    <Select
+                      value={newForm.tipo_via}
+                      onValueChange={(val) => setNewForm({ ...newForm, tipo_via: val as IngresoTipoVia })}
+                    >
+                      <SelectTrigger className="h-9 text-xs">
+                        <SelectValue placeholder="Seleccionar vía" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="Maritimo">Marítimo</SelectItem>
+                        <SelectItem value="Aereo">Aéreo</SelectItem>
+                        <SelectItem value="Local">Local</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+                {llegadaFaltante && <p className="text-[11px] text-red-600 font-medium">{LLEGADA_REQUERIDA}.</p>}
+                <p className="text-[11px] text-slate-500">
+                  El arribo se proyecta en la vista Total/TBAR del rundown en esa fecha (en Planta solo si el proveedor tiene depósito en planta).
+                </p>
+              </div>
+            )}
+
             <div className="space-y-1.5">
               <Label className="text-xs font-semibold text-slate-700">Observaciones Generales</Label>
               <Textarea
@@ -1007,7 +1077,7 @@ export function Remitos() {
             <Button
               size="sm"
               onClick={handleCreateIngresoSubmit}
-              disabled={isSubmittingNew}
+              disabled={isSubmittingNew || llegadaFaltante}
               className="bg-blue-600 hover:bg-blue-700 text-white gap-1.5"
             >
               {isSubmittingNew ? (
@@ -1060,6 +1130,10 @@ export function Remitos() {
                     {targetIngreso.deposito_en_planta ? "Planta" : "CL2 (Depósito)"}
                   </Badge>
                 </div>
+              </div>
+
+              <div className="p-2.5 bg-amber-50 border border-amber-200 rounded text-amber-900">
+                La recepción cierra el ingreso: lo que no llegue queda registrado como faltante y no se proyecta más en el rundown.
               </div>
 
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1242,7 +1316,16 @@ export function Remitos() {
                 </div>
                 <div>
                   <span className="text-slate-500 block">Estado:</span>
-                  <span className="font-semibold text-slate-900 capitalize">{selectedDetail.estado}</span>
+                  <span className="font-semibold text-slate-900">
+                    {(statusConfig[selectedDetail.estado] || statusConfig.pendiente).label}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Llegada estimada / Vía:</span>
+                  <span className="font-mono text-slate-700">
+                    {selectedDetail.fecha_estimada_llegada ? String(selectedDetail.fecha_estimada_llegada).split("T")[0] : "—"}
+                    {selectedDetail.tipo_via ? ` · ${VIA_LABEL[selectedDetail.tipo_via] ?? selectedDetail.tipo_via}` : ""}
+                  </span>
                 </div>
                 <div>
                   <span className="text-slate-500 block">Fecha Emisión:</span>
@@ -1271,8 +1354,9 @@ export function Remitos() {
                     <TableRow>
                       <TableHead className="text-xs font-semibold text-slate-700">Código SAP</TableHead>
                       <TableHead className="text-xs font-semibold text-slate-700">Descripción</TableHead>
-                      <TableHead className="w-28 text-xs font-semibold text-slate-700 text-center">Facturado</TableHead>
-                      <TableHead className="w-28 text-xs font-semibold text-slate-700 text-center">Recibido</TableHead>
+                      <TableHead className="w-28 text-xs font-semibold text-slate-700 text-center">Facturada</TableHead>
+                      <TableHead className="w-28 text-xs font-semibold text-slate-700 text-center">Recibida</TableHead>
+                      <TableHead className="w-28 text-xs font-semibold text-slate-700 text-center">Faltante</TableHead>
                       <TableHead className="w-20 text-xs font-semibold text-slate-700 text-center">Conforme</TableHead>
                     </TableRow>
                   </TableHeader>
@@ -1292,6 +1376,17 @@ export function Remitos() {
                           {it.cantidad_recibida !== null && it.cantidad_recibida !== undefined
                             ? `${it.cantidad_recibida.toLocaleString("es-AR")} ${it.unidad}`
                             : "—"}
+                        </TableCell>
+                        <TableCell
+                          className={`text-center font-mono text-xs font-bold ${
+                            (it.cantidad_faltante ?? 0) > 0 && selectedDetail.estado !== "pendiente"
+                              ? "text-orange-700"
+                              : "text-slate-400"
+                          }`}
+                        >
+                          {selectedDetail.estado === "pendiente"
+                            ? "—"
+                            : `${(it.cantidad_faltante ?? 0).toLocaleString("es-AR")} ${it.unidad}`}
                         </TableCell>
                         <TableCell className="text-center">
                           {it.conforme ? (

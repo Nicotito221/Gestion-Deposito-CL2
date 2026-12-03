@@ -1,6 +1,6 @@
 from datetime import date, datetime
-from typing import List, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from typing import List, Literal, Optional
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class IngresoDetalleCreate(BaseModel):
@@ -17,7 +17,15 @@ class IngresoCreate(BaseModel):
     observacion: Optional[str] = None
     confirmar_inmediato: bool = False
     fecha_recepcion: Optional[date] = None
+    fecha_estimada_llegada: Optional[date] = None
+    tipo_via: Optional[Literal["Maritimo", "Aereo", "Local"]] = None
     items: List[IngresoDetalleCreate] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def exigir_llegada_si_pendiente(self) -> "IngresoCreate":
+        if not self.confirmar_inmediato and (self.fecha_estimada_llegada is None or self.tipo_via is None):
+            raise ValueError("La fecha estimada de llegada y la vía son obligatorias para un ingreso pendiente")
+        return self
 
 
 class IngresoRecepcionItem(BaseModel):
@@ -44,6 +52,7 @@ class IngresoDetalleOut(BaseModel):
     cantidad_recibida: Optional[float] = None
     conforme: bool = True
     observacion: Optional[str] = None
+    cantidad_faltante: float = 0.0
 
 
 class IngresoOut(BaseModel):
@@ -64,6 +73,9 @@ class IngresoOut(BaseModel):
     id_usuario_recepcion: Optional[int] = None
     usuario_recepcion: Optional[str] = None
     observacion: Optional[str] = None
+    fecha_estimada_llegada: Optional[date] = None
+    tipo_via: Optional[str] = None
+    cantidad_faltante: float = 0.0
     total_items: int = 0
     items: List[IngresoDetalleOut] = []
 

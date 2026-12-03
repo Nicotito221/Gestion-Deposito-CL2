@@ -1,9 +1,10 @@
 from datetime import date, datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import pyodbc
 
 from app.core.config import get_db_connection
 from app.core.time import get_argentina_now, get_argentina_today
+from app.repositories.ingreso_calculo import cantidad_faltante, estado_final_recepcion
 from app.repositories.stock_movimientos import aplicar_ingreso_confirmado
 from app.schemas.ingreso import IngresoConfirmarRecepcion, IngresoCreate, IngresoRecepcionItem
 
@@ -54,7 +55,7 @@ class IngresoRepository:
                     u_crea.nombre AS usuario_creacion,
                     im.id_usuario_recepcion,
                     u_rec.nombre AS usuario_recepcion,
-                    im.observacion
+                    im.observacion, im.fecha_estimada_llegada, im.tipo_via
                 FROM dbo.ingreso_material im
                 INNER JOIN dbo.proveedor p ON im.id_proveedor = p.id_proveedor
                 LEFT JOIN dbo.usuario u_crea ON im.id_usuario = u_crea.id_usuario
@@ -88,6 +89,9 @@ class IngresoRepository:
                     "id_usuario_recepcion": int(r[12]) if r[12] is not None else None,
                     "usuario_recepcion": str(r[13]).strip() if r[13] else None,
                     "observacion": str(r[14]) if r[14] else None,
+                    "fecha_estimada_llegada": r[15],
+                    "tipo_via": str(r[16]) if r[16] else None,
+                    "cantidad_faltante": 0.0,
                     "total_items": 0,
                     "items": [],
                 })
@@ -117,11 +121,13 @@ class IngresoRepository:
                     "cantidad_recibida": float(ir[6]) if ir[6] is not None else None,
                     "conforme": bool(ir[7]),
                     "observacion": str(ir[8]) if ir[8] else None,
+                    "cantidad_faltante": cantidad_faltante(float(ir[5] or 0.0), float(ir[6]) if ir[6] is not None else None),
                 })
 
             for ing in ingresos:
                 ing["items"] = items_by_ingreso.get(ing["id_ingreso"], [])
                 ing["total_items"] = len(ing["items"])
+                ing["cantidad_faltante"] = sum(it["cantidad_faltante"] for it in ing["items"])
 
             return ingresos
         finally:
@@ -141,7 +147,7 @@ class IngresoRepository:
                        u_crea.nombre AS usuario_creacion,
                        im.id_usuario_recepcion,
                        u_rec.nombre AS usuario_recepcion,
-                       im.observacion
+                       im.observacion, im.fecha_estimada_llegada, im.tipo_via
                 FROM dbo.ingreso_material im
                 INNER JOIN dbo.proveedor p ON im.id_proveedor = p.id_proveedor
                 LEFT JOIN dbo.usuario u_crea ON im.id_usuario = u_crea.id_usuario
@@ -169,6 +175,9 @@ class IngresoRepository:
                 "id_usuario_recepcion": int(r[12]) if r[12] is not None else None,
                 "usuario_recepcion": str(r[13]).strip() if r[13] else None,
                 "observacion": str(r[14]) if r[14] else None,
+                "fecha_estimada_llegada": r[15],
+                "tipo_via": str(r[16]) if r[16] else None,
+                "cantidad_faltante": 0.0,
                 "total_items": 0,
                 "items": [],
             }
@@ -198,10 +207,12 @@ class IngresoRepository:
                     "cantidad_recibida": float(ir[5]) if ir[5] is not None else None,
                     "conforme": bool(ir[6]),
                     "observacion": str(ir[7]) if ir[7] else None,
+                    "cantidad_faltante": cantidad_faltante(float(ir[4] or 0.0), float(ir[5]) if ir[5] is not None else None),
                 })
 
             ingreso["items"] = items
             ingreso["total_items"] = len(items)
+            ingreso["cantidad_faltante"] = sum(it["cantidad_faltante"] for it in items)
             return ingreso
         finally:
             cursor.close()
@@ -235,10 +246,11 @@ class IngresoRepository:
                 """
                 INSERT INTO dbo.ingreso_material (
                     id_proveedor, nro_remito_proveedor, numero_factura, orden_compra,
-                    id_usuario, fecha_recibida, fecha_emision, completo, estado, observacion
+                    id_usuario, fecha_recibida, fecha_emision, completo, estado, observacion,
+                    fecha_estimada_llegada, tipo_via
                 )
                 OUTPUT INSERTED.id_ingreso
-                VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'pendiente', ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'pendiente', ?, ?, ?)
                 """,
                 (
                     data.id_proveedor,
@@ -249,9 +261,12 @@ class IngresoRepository:
                     data.fecha_emision or get_argentina_today(),
                     data.fecha_emision or get_argentina_today(),
                     data.observacion,
+                    data.fecha_estimada_llegada,
+                    data.tipo_via,
                 ),
             )
             id_ingreso = int(cursor.fetchone()[0])
+            po_numero = data.orden_compra.strip() if data.orden_compra else None
 
             for it in data.items:
                 cursor.execute(
@@ -263,6 +278,17 @@ class IngresoRepository:
                     """,
                     (id_ingreso, it.id_material.strip(), it.cantidad_facturada, it.observacion),
                 )
+                if not data.confirmar_inmediato and data.fecha_estimada_llegada and data.tipo_via:
+                    self._upsert_arribo_planificado(
+                        cursor,
+                        data.id_proveedor,
+                        it.id_material.strip(),
+                        clean_factura,
+                        po_numero,
+                        it.cantidad_facturada,
+                        data.fecha_estimada_llegada,
+                        data.tipo_via,
+                    )
 
             conn.commit()
 
@@ -290,6 +316,126 @@ class IngresoRepository:
             cursor.close()
             conn.close()
 
+    @staticmethod
+    def _arribo_en_clave(
+        cursor: pyodbc.Cursor, id_proveedor: int, id_material: str, fecha_eta: date, tipo_via: str,
+        excluir_id: Optional[int] = None,
+    ) -> Optional[Tuple[int, str]]:
+        cursor.execute(
+            """
+            SELECT TOP 1 id_transito, estado
+            FROM dbo.rundown_transito_arribo
+            WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND tipo_via = ? AND destino = 'total'
+              AND (? IS NULL OR id_transito <> ?)
+            """,
+            (id_proveedor, id_material, fecha_eta, tipo_via, excluir_id, excluir_id),
+        )
+        row = cursor.fetchone()
+        return (int(row[0]), str(row[1])) if row else None
+
+    def _upsert_arribo_planificado(
+        self, cursor: pyodbc.Cursor, id_proveedor: int, id_material: str,
+        factura: str, po: Optional[str], cantidad: float, fecha_eta: date, tipo_via: str,
+    ) -> None:
+        factura = factura.strip()
+        po = po.strip() if po else None
+        cursor.execute(
+            """
+            SELECT TOP 1 id_transito
+            FROM dbo.rundown_transito_arribo
+            WHERE id_material = ? AND destino = 'total' AND estado = 'planificado'
+              AND (
+                (factura_numero IS NOT NULL AND LTRIM(RTRIM(factura_numero)) = ?)
+                OR (po_numero IS NOT NULL AND ? IS NOT NULL AND LTRIM(RTRIM(po_numero)) = ?)
+              )
+            ORDER BY CASE WHEN LTRIM(RTRIM(ISNULL(factura_numero, ''))) = ? THEN 0 ELSE 1 END, id_transito DESC
+            """,
+            (id_material, factura, po, po, factura),
+        )
+        existente = cursor.fetchone()
+        id_existente = int(existente[0]) if existente else None
+
+        if self._arribo_en_clave(cursor, id_proveedor, id_material, fecha_eta, tipo_via, id_existente):
+            raise ValueError(
+                f"Ya existe un arribo del material {id_material} para el {fecha_eta.strftime('%d/%m/%Y')} "
+                f"por vía {tipo_via}. Ajustalo en el rundown o elegí otra fecha o vía."
+            )
+
+        if id_existente is not None:
+            cursor.execute(
+                """
+                UPDATE dbo.rundown_transito_arribo
+                SET cantidad = ?, fecha_eta = ?, tipo_via = ?, factura_numero = ?, po_numero = ?
+                WHERE id_transito = ?
+                """,
+                (cantidad, fecha_eta, tipo_via, factura, po, id_existente),
+            )
+            return
+
+        cursor.execute(
+            """
+            INSERT INTO dbo.rundown_transito_arribo (
+                id_proveedor, id_material, fecha_eta, tipo_via, po_numero, factura_numero,
+                cantidad, observacion, estado, destino
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'planificado', 'total')
+            """,
+            (
+                id_proveedor, id_material, fecha_eta, tipo_via, po, factura, cantidad,
+                f"Factura {factura} pendiente de recepción",
+            ),
+        )
+
+    def _sumar_arribo_confirmado(
+        self, cursor: pyodbc.Cursor, id_proveedor: int, id_material: str, fecha_eta: date,
+        tipo_via: str, po: Optional[str], factura: str, cantidad: float,
+    ) -> None:
+        cursor.execute(
+            """
+            SELECT TOP 1 id_transito
+            FROM dbo.rundown_transito_arribo
+            WHERE id_material = ? AND destino = 'total' AND estado = 'confirmado'
+              AND fecha_eta = ? AND LTRIM(RTRIM(factura_numero)) = ?
+            ORDER BY id_transito DESC
+            """,
+            (id_material, fecha_eta, factura),
+        )
+        propio = cursor.fetchone()
+        if propio:
+            cursor.execute(
+                "UPDATE dbo.rundown_transito_arribo SET cantidad = cantidad + ? WHERE id_transito = ?",
+                (cantidad, int(propio[0])),
+            )
+            return
+
+        en_clave = self._arribo_en_clave(cursor, id_proveedor, id_material, fecha_eta, tipo_via)
+        if en_clave:
+            id_clave, estado_clave = en_clave
+            if estado_clave != "confirmado":
+                raise ValueError(
+                    f"Ya existe un arribo planificado del material {id_material} para el "
+                    f"{fecha_eta.strftime('%d/%m/%Y')} por vía {tipo_via}. Ajustalo en el rundown antes de recibir."
+                )
+            cursor.execute(
+                "UPDATE dbo.rundown_transito_arribo SET cantidad = cantidad + ? WHERE id_transito = ?",
+                (cantidad, id_clave),
+            )
+            return
+
+        cursor.execute(
+            """
+            INSERT INTO dbo.rundown_transito_arribo (
+                id_proveedor, id_material, fecha_eta, tipo_via, po_numero, factura_numero,
+                cantidad, observacion, estado, destino
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'confirmado', 'total')
+            """,
+            (
+                id_proveedor, id_material, fecha_eta, tipo_via, po, factura, cantidad,
+                f"Recepción confirmada el {fecha_eta.strftime('%d/%m/%Y')} | Factura {factura}",
+            ),
+        )
+
     def confirmar_recepcion(
         self, id_ingreso: int, data: IngresoConfirmarRecepcion, id_usuario: Optional[int] = None
     ) -> Dict[str, Any]:
@@ -299,7 +445,7 @@ class IngresoRepository:
             cursor.execute(
                 """
                 SELECT im.id_proveedor, im.numero_factura, im.orden_compra, im.estado,
-                       ISNULL(p.deposito_en_planta, 0) AS deposito_en_planta
+                       ISNULL(p.deposito_en_planta, 0) AS deposito_en_planta, im.tipo_via
                 FROM dbo.ingreso_material im WITH (UPDLOCK, HOLDLOCK)
                 INNER JOIN dbo.proveedor p ON im.id_proveedor = p.id_proveedor
                 WHERE im.id_ingreso = ?
@@ -315,9 +461,10 @@ class IngresoRepository:
             po_numero = str(row[2]) if row[2] else None
             estado_actual = str(row[3] or "pendiente")
             dep_planta = bool(row[4])
+            tipo_via_ingreso = str(row[5]) if row[5] else "Local"
 
-            if estado_actual == "completo":
-                raise ValueError(f"El ingreso #{id_ingreso} ya se encuentra completado")
+            if estado_actual in ("completo", "incompleto"):
+                raise ValueError(f"El ingreso #{id_ingreso} ya fue recibido")
 
             user_id = id_usuario
             if user_id:
@@ -344,8 +491,7 @@ class IngresoRepository:
 
             rec_input_map = {it.id_material.strip(): it for it in data.items}
 
-            all_completed = True
-            any_received = False
+            cantidades_finales: List[Tuple[float, float]] = []
 
             for id_mat, det_info in detalles_map.items():
                 in_item = rec_input_map.get(id_mat)
@@ -362,11 +508,15 @@ class IngresoRepository:
                     """,
                     (cant_rec_ahora, 1 if conforme_val else 0, obs_val, id_ingreso, id_mat),
                 )
+                cantidades_finales.append((det_info["facturada"], cant_rec_ahora))
 
-                if cant_rec_ahora < det_info["facturada"]:
-                    all_completed = False
-                if cant_rec_ahora > 0:
-                    any_received = True
+                cursor.execute(
+                    """
+                    DELETE FROM dbo.rundown_transito_arribo
+                    WHERE id_material = ? AND estado = 'planificado' AND LTRIM(RTRIM(factura_numero)) = ?
+                    """,
+                    (id_mat, nro_factura.strip()),
+                )
 
                 if cant_delta > 0:
                     aplicar_ingreso_confirmado(
@@ -377,61 +527,12 @@ class IngresoRepository:
                         user_id,
                         f"Recepción factura {nro_factura} (#{id_ingreso}) en {'Planta' if dep_planta else 'CL2'}",
                     )
-
-                    cursor.execute(
-                        """
-                        SELECT TOP 1 id_transito, fecha_eta, cantidad
-                        FROM dbo.rundown_transito_arribo
-                        WHERE id_material = ?
-                          AND destino = 'total'
-                          AND (
-                            (factura_numero IS NOT NULL AND LTRIM(RTRIM(factura_numero)) = ?)
-                            OR (po_numero IS NOT NULL AND ? IS NOT NULL AND LTRIM(RTRIM(po_numero)) = ?)
-                          )
-                        ORDER BY id_transito DESC
-                        """,
-                        (id_mat, nro_factura.strip(), po_numero.strip() if po_numero else None, po_numero.strip() if po_numero else None),
+                    self._sumar_arribo_confirmado(
+                        cursor, id_prov, id_mat, fecha_recep_date, tipo_via_ingreso,
+                        po_numero, nro_factura.strip(), cant_delta,
                     )
-                    trans_row = cursor.fetchone()
-                    if trans_row:
-                        id_transito = int(trans_row[0])
-                        cursor.execute(
-                            """
-                            UPDATE dbo.rundown_transito_arribo
-                            SET fecha_eta = ?,
-                                cantidad = ?,
-                                observacion = ?,
-                                estado = 'confirmado'
-                            WHERE id_transito = ?
-                            """,
-                            (
-                                fecha_recep_date,
-                                cant_rec_ahora,
-                                f"Recepción confirmada en CL2 el {fecha_recep_date.strftime('%d/%m/%Y')} | Factura {nro_factura}",
-                                id_transito,
-                            ),
-                        )
-                    else:
-                        cursor.execute(
-                            """
-                            INSERT INTO dbo.rundown_transito_arribo (
-                                id_proveedor, id_material, fecha_eta, tipo_via,
-                                po_numero, factura_numero, cantidad, observacion, estado
-                            )
-                            VALUES (?, ?, ?, 'Local', ?, ?, ?, ?, 'confirmado')
-                            """,
-                            (
-                                id_prov,
-                                id_mat,
-                                fecha_recep_date,
-                                po_numero,
-                                nro_factura,
-                                cant_rec_ahora,
-                                f"Recepción confirmada en CL2 | Factura {nro_factura}",
-                            ),
-                        )
 
-            nuevo_estado = "completo" if all_completed else ("parcial" if any_received else "pendiente")
+            nuevo_estado = estado_final_recepcion(cantidades_finales)
 
             cursor.execute(
                 """
@@ -480,25 +581,16 @@ class IngresoRepository:
                 return False
 
             nro_factura = str(ing_row[1] or "")
-            estado = str(ing_row[2] or "pendiente")
             deposito_en_planta = bool(ing_row[3])
 
-            if estado in ("completo", "parcial"):
-                cursor.execute(
-                    """
-                    SELECT id_material, cantidad_recibida
-                    FROM dbo.ingreso_material_detalle
-                    WHERE id_ingreso = ? AND cantidad_recibida > 0
-                    """,
-                    (id_ingreso,),
-                )
-                items_recibidos = cursor.fetchall()
-                for r in items_recibidos:
-                    id_mat = str(r[0])
-                    cant_rec = float(r[1] or 0.0)
-                    if cant_rec <= 0:
-                        continue
-
+            cursor.execute(
+                "SELECT id_material, CAST(ISNULL(cantidad_recibida, 0.0) AS FLOAT) FROM dbo.ingreso_material_detalle WHERE id_ingreso = ?",
+                (id_ingreso,),
+            )
+            for r in cursor.fetchall():
+                id_mat = str(r[0])
+                cant_rec = float(r[1] or 0.0)
+                if cant_rec > 0:
                     aplicar_ingreso_confirmado(
                         cursor,
                         id_mat,
@@ -507,11 +599,10 @@ class IngresoRepository:
                         id_usuario or 1,
                         f"Reversión stock por eliminación remito #{nro_factura}",
                     )
-
-                    cursor.execute(
-                        "DELETE FROM dbo.rundown_transito_arribo WHERE id_material = ? AND factura_numero = ?",
-                        (id_mat, nro_factura),
-                    )
+                cursor.execute(
+                    "DELETE FROM dbo.rundown_transito_arribo WHERE id_material = ? AND LTRIM(RTRIM(factura_numero)) = ?",
+                    (id_mat, nro_factura.strip()),
+                )
 
             cursor.execute("UPDATE dbo.movimiento_stock SET id_ingreso = NULL WHERE id_ingreso = ?", (id_ingreso,))
             cursor.execute("DELETE FROM dbo.ingreso_material_detalle WHERE id_ingreso = ?", (id_ingreso,))

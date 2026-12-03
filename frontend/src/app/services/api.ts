@@ -3007,6 +3007,8 @@ export async function getDashboardResumen(): Promise<DashboardResumenResponse> {
   return res.json();
 }
 
+export type IngresoTipoVia = "Maritimo" | "Aereo" | "Local";
+
 export interface IngresoDetalleCreate {
   id_material: string;
   cantidad_facturada: number;
@@ -3021,6 +3023,8 @@ export interface IngresoCreate {
   observacion?: string;
   confirmar_inmediato?: boolean;
   fecha_recepcion?: string;
+  fecha_estimada_llegada?: string;
+  tipo_via?: IngresoTipoVia;
   items: IngresoDetalleCreate[];
 }
 
@@ -3046,6 +3050,7 @@ export interface IngresoDetalleOut {
   cantidad_recibida?: number | null;
   conforme: boolean;
   observacion?: string;
+  cantidad_faltante?: number;
 }
 
 export interface IngresoOut {
@@ -3056,8 +3061,11 @@ export interface IngresoOut {
   deposito_en_planta: boolean;
   numero_factura: string;
   orden_compra?: string;
-  estado: "pendiente" | "parcial" | "completo";
+  estado: "pendiente" | "parcial" | "incompleto" | "completo";
   fecha_emision?: string;
+  fecha_estimada_llegada?: string | null;
+  tipo_via?: string | null;
+  cantidad_faltante?: number;
   fecha_recepcion?: string | null;
   id_usuario_creacion?: number | null;
   usuario_creacion?: string | null;
