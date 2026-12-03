@@ -353,6 +353,7 @@ export function RundownVivo() {
     tipo_via: "Maritimo" | "Aereo" | "Local" | "AjusteScrap";
     cantidad: number;
     factura_numero?: string;
+    estado?: "planificado" | "confirmado";
   } | null>(null);
   const [dragOverCell, setDragOverCell] = useState<{
     id_material: string;
@@ -1005,7 +1006,7 @@ export function RundownVivo() {
       return;
     }
 
-    const { id_material, fecha_origen, tipo_via, cantidad, factura_numero } = draggedPedido;
+    const { id_material, fecha_origen, tipo_via, cantidad, factura_numero, estado } = draggedPedido;
     const currentScrollX = tableContainerRef.current?.scrollLeft || 0;
     const currentScrollY = window.scrollY;
 
@@ -1047,6 +1048,7 @@ export function RundownVivo() {
         cantidad,
         factura_numero,
         fecha_origen,
+        estado,
         destino: alcance,
       });
       toast.success(`Pedido desplazado del ${fecha_origen} al ${targetFecha}`);
@@ -2353,6 +2355,7 @@ export function RundownVivo() {
                                                 tipo_via: v.via,
                                                 cantidad: v.cantidad,
                                                 factura_numero: v.factura ?? undefined,
+                                                estado: v.estado ?? undefined,
                                               });
                                             }}
                                             onDragEnd={() => {
@@ -2471,6 +2474,7 @@ export function RundownVivo() {
                                             tipo_via: "Maritimo",
                                             cantidad: d.plan_maritimo,
                                             factura_numero: d.maritimo_factura ?? undefined,
+                                            estado: d.maritimo_estado ?? undefined,
                                           });
                                         }}
                                         onDragEnd={() => {
@@ -2594,6 +2598,7 @@ export function RundownVivo() {
                                             tipo_via: "Aereo",
                                             cantidad: d.pedidos_aereos,
                                             factura_numero: d.aereo_factura ?? undefined,
+                                            estado: d.aereo_estado ?? undefined,
                                           });
                                         }}
                                         onDragEnd={() => {

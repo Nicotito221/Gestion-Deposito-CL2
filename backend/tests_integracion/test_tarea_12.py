@@ -163,3 +163,77 @@ def test_arrastrar_a_un_dia_con_la_misma_factura_suma_cantidades(material_cl2: D
     )
     assert _arribos(id_material) == [(estado, 140.0, FACTURA_VIEJA, dia_b)]
     assert _stock(id_material) == stock_antes
+
+
+def _insertar(datos: Dict[str, Any], eta: date, estado: str, cantidad: float) -> None:
+    _run(
+        """
+        INSERT INTO dbo.rundown_transito_arribo
+        (id_proveedor, id_material, fecha_eta, tipo_via, factura_numero, cantidad, estado, destino)
+        VALUES (?, ?, ?, 'Maritimo', ?, ?, ?, 'total')
+        """,
+        (datos["id_proveedor"], datos["id_material"], eta, FACTURA_VIEJA, cantidad, estado),
+    )
+
+
+def _arrastrar(datos: Dict[str, Any], dia_a: date, dia_b: date, cantidad: float) -> None:
+    RundownRepository().upsert_ingreso_dia(
+        cantidad=cantidad, factura_numero=FACTURA_VIEJA, fecha_origen=dia_a, **_comunes(datos, dia_b)
+    )
+
+
+def test_arrastrar_confirmado_a_dia_vacio_lo_mantiene_confirmado_sin_tocar_stock(material_cl2: Dict[str, Any]):
+    id_material = material_cl2["id_material"]
+    dia_a = get_argentina_today() + timedelta(days=7)
+    dia_b = dia_a + timedelta(days=2)
+    _insertar(material_cl2, dia_a, "confirmado", 100.0)
+    stock_antes = _stock(id_material)
+
+    _arrastrar(material_cl2, dia_a, dia_b, 100.0)
+    assert _arribos(id_material) == [("confirmado", 100.0, FACTURA_VIEJA, dia_b)]
+    assert _stock(id_material) == stock_antes
+
+
+def test_arrastrar_confirmado_sobre_confirmado_suma_sin_tocar_stock(material_cl2: Dict[str, Any]):
+    id_material = material_cl2["id_material"]
+    dia_a = get_argentina_today() + timedelta(days=7)
+    dia_b = dia_a + timedelta(days=2)
+    _insertar(material_cl2, dia_a, "confirmado", 100.0)
+    _insertar(material_cl2, dia_b, "confirmado", 40.0)
+    stock_antes = _stock(id_material)
+
+    _arrastrar(material_cl2, dia_a, dia_b, 100.0)
+    assert _arribos(id_material) == [("confirmado", 140.0, FACTURA_VIEJA, dia_b)]
+    assert _stock(id_material) == stock_antes
+
+
+def test_arrastrar_planificado_sobre_dia_con_confirmado_no_lo_toca(material_cl2: Dict[str, Any]):
+    id_material = material_cl2["id_material"]
+    dia_a = get_argentina_today() + timedelta(days=7)
+    dia_b = dia_a + timedelta(days=2)
+    _insertar(material_cl2, dia_a, "planificado", 100.0)
+    _insertar(material_cl2, dia_b, "confirmado", 40.0)
+    stock_antes = _stock(id_material)
+
+    _arrastrar(material_cl2, dia_a, dia_b, 100.0)
+    assert sorted(_arribos(id_material)) == [
+        ("confirmado", 40.0, FACTURA_VIEJA, dia_b),
+        ("planificado", 100.0, FACTURA_VIEJA, dia_b),
+    ]
+    assert _stock(id_material) == stock_antes
+
+
+def test_arrastrar_origen_mixto_mueve_cada_fila_con_su_estado(material_cl2: Dict[str, Any]):
+    id_material = material_cl2["id_material"]
+    dia_a = get_argentina_today() + timedelta(days=7)
+    dia_b = dia_a + timedelta(days=2)
+    _insertar(material_cl2, dia_a, "planificado", 60.0)
+    _insertar(material_cl2, dia_a, "confirmado", 30.0)
+    stock_antes = _stock(id_material)
+
+    _arrastrar(material_cl2, dia_a, dia_b, 90.0)
+    assert sorted(_arribos(id_material)) == [
+        ("confirmado", 30.0, FACTURA_VIEJA, dia_b),
+        ("planificado", 60.0, FACTURA_VIEJA, dia_b),
+    ]
+    assert _stock(id_material) == stock_antes

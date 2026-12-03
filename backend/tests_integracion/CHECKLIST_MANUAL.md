@@ -41,6 +41,7 @@
 - [ ] Alternar "solo riesgo" refresca con el filtro actual; el modal de stock del dia de apertura (sin celda) en TBAR propone CL2 = stock inicial total - stock inicial planta.
 - [ ] Una celda con dos facturas el mismo dia y via no se arrastra (sin cursor de arrastre), el clic informa "Varias facturas: mover desde el ingreso" y no abre el modal.
 - [ ] Cambiar la factura de un arribo planificado desde el modal deja una sola fila con la factura nueva; si la factura nueva ya existia ese dia y via, las cantidades se suman.
+- [ ] Arrastrar un arribo "✓ Conf" a otro dia lo deja confirmado en el destino y el stock real (pantalla Stock) no cambia; arrastrar un planificado a un dia con un confirmado de la misma factura deja las dos filas.
 
 ## Tarea 12A: trazabilidad
 

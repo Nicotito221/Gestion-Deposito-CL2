@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import pyodbc
@@ -6,7 +7,12 @@ from app.core.config import get_db_connection
 from app.core.time import get_argentina_today, get_fecha_operativa_stock
 from app.core.auditoria_detalle import construir_detalle, eventos_upsert_arribo
 from app.repositories.auditoria_repository import AuditoriaRepository
-from app.repositories.stock_movimientos import aplicar_ingreso_confirmado, delta_confirmado, signo_stock
+from app.repositories.stock_movimientos import (
+    aplicar_ingreso_confirmado,
+    delta_confirmado,
+    efecto_stock_confirmado,
+    signo_stock,
+)
 from app.schemas.plan import PlanMes
 from app.schemas.rundown import (
     PlanSemanalItemConfirm,
@@ -59,6 +65,65 @@ def cantidad_en_destino(
     if sumar and fila_destino is not None and fila_destino[0] == estado:
         return cantidad + fila_destino[1]
     return cantidad
+
+
+@dataclass(frozen=True)
+class FilaArribo:
+    id: int
+    fecha: date
+    tipo_via: str
+    estado: str
+    cantidad: float
+
+
+@dataclass(frozen=True)
+class MovimientoArribos:
+    reubicados: Tuple[int, ...]
+    absorbidos: Tuple[Tuple[int, int], ...]
+    cantidades: Dict[int, float]
+
+
+def planificar_arrastre(origen: List[FilaArribo], destino: List[FilaArribo]) -> MovimientoArribos:
+    por_clave: Dict[Tuple[str, str], Tuple[int, float]] = {
+        (f.tipo_via, f.estado): (f.id, f.cantidad) for f in destino
+    }
+    reubicados: List[int] = []
+    absorbidos: List[Tuple[int, int]] = []
+    cantidades: Dict[int, float] = {}
+    for fila in origen:
+        clave = (fila.tipo_via, fila.estado)
+        if clave in por_clave:
+            id_destino, acumulado = por_clave[clave]
+            por_clave[clave] = (id_destino, acumulado + fila.cantidad)
+            cantidades[id_destino] = acumulado + fila.cantidad
+            absorbidos.append((fila.id, id_destino))
+        else:
+            por_clave[clave] = (fila.id, fila.cantidad)
+            reubicados.append(fila.id)
+    return MovimientoArribos(tuple(reubicados), tuple(absorbidos), cantidades)
+
+
+def filas_tras_arrastre(
+    origen: List[FilaArribo], destino: List[FilaArribo], movimiento: MovimientoArribos, fecha_destino: date
+) -> List[FilaArribo]:
+    eliminados = {id_origen for id_origen, _ in movimiento.absorbidos}
+    reubicados = set(movimiento.reubicados)
+    resultado: List[FilaArribo] = []
+    for fila in [*destino, *origen]:
+        if fila.id in eliminados:
+            continue
+        resultado.append(FilaArribo(
+            id=fila.id,
+            fecha=fecha_destino if fila.id in reubicados else fila.fecha,
+            tipo_via=fila.tipo_via,
+            estado=fila.estado,
+            cantidad=movimiento.cantidades.get(fila.id, fila.cantidad),
+        ))
+    return resultado
+
+
+def efecto_stock_filas(filas: List[FilaArribo]) -> float:
+    return sum(efecto_stock_confirmado(f.estado, f.cantidad, f.tipo_via) for f in filas)
 
 
 def total_base_con_planta(
@@ -1097,10 +1162,12 @@ class RundownRepository:
                 if borrar(" AND tipo_via = ?", (*base, tipo_via)) == 0:
                     borrar("", base)
 
-            if fecha_origen and fecha_origen != fecha_eta:
-                borrar_por_via_o_dia(fecha_origen)
-
-            if cantidad == 0:
+            if fecha_origen is not None and fecha_origen != fecha_eta:
+                delta = self._arrastrar_arribos(
+                    cursor, id_proveedor, id_material, fecha_origen, fecha_eta, tipo_via, destino,
+                    factura_busqueda, id_usuario,
+                )
+            elif cantidad == 0:
                 borrar_por_via_o_dia(fecha_eta)
                 for tipo_evento, id_entidad, campos in eventos_upsert_arribo(
                     id_material, fecha_eta, fecha_origen, tipo_via, 0.0, factura_clave or None,
@@ -1109,6 +1176,7 @@ class RundownRepository:
                     self._auditoria.registrar_evento(
                         "arribo", id_entidad, tipo_evento, id_usuario, construir_detalle(campos), cursor=cursor
                     )
+                delta = delta_confirmado(borrados, None, "planificado", 0.0, tipo_via)
             else:
                 def leer_existentes(factura: str) -> Dict[int, Tuple[str, float, str]]:
                     cursor.execute(
@@ -1148,12 +1216,8 @@ class RundownRepository:
                         "id": id_sobrante, "fecha": fecha_eta, "cantidad": existentes[id_sobrante][1],
                         "estado": existentes[id_sobrante][0], "factura": factura_clave or None,
                     })
-                es_movimiento = fecha_origen is not None and fecha_origen != fecha_eta
                 if id_destino is not None:
-                    cantidad = cantidad_en_destino(
-                        cantidad, existentes[id_destino], estado, bool(fusion_destino) or es_movimiento
-                    )
-                if id_destino is not None:
+                    cantidad = cantidad_en_destino(cantidad, existentes[id_destino], estado, bool(fusion_destino))
                     anterior = existentes[id_destino]
                     cursor.execute(
                         """
@@ -1186,8 +1250,8 @@ class RundownRepository:
                     self._auditoria.registrar_evento(
                         "arribo", id_entidad, tipo_evento, id_usuario, construir_detalle(campos), cursor=cursor
                     )
+                delta = delta_confirmado(borrados, anterior, estado, cantidad, tipo_via)
 
-            delta = delta_confirmado(borrados, anterior, estado if cantidad != 0 else "planificado", cantidad, tipo_via)
             if destino == "total" and delta != 0:
                 cursor.execute(
                     "SELECT ISNULL(deposito_en_planta, 0) FROM dbo.proveedor WHERE id_proveedor = ?",
@@ -1212,6 +1276,76 @@ class RundownRepository:
         finally:
             cursor.close()
             conn.close()
+
+    def _arrastrar_arribos(
+        self,
+        cursor: pyodbc.Cursor,
+        id_proveedor: int,
+        id_material: str,
+        fecha_origen: date,
+        fecha_eta: date,
+        tipo_via: str,
+        destino: str,
+        factura: str,
+        id_usuario: Optional[int],
+    ) -> float:
+        def leer(fecha: date, via: Optional[str]) -> List[FilaArribo]:
+            filtro_via = " AND tipo_via = ?" if via is not None else ""
+            params: Tuple[Any, ...] = (id_proveedor, id_material, fecha, destino, factura)
+            cursor.execute(
+                f"""
+                SELECT id_transito, fecha_eta, tipo_via, estado, CAST(cantidad AS FLOAT)
+                FROM dbo.rundown_transito_arribo WITH (UPDLOCK, HOLDLOCK)
+                WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND destino = ?
+                  AND {PREDICADO_FACTURA}{filtro_via}
+                ORDER BY id_transito
+                """,
+                (*params, via) if via is not None else params,
+            )
+            return [
+                FilaArribo(int(r[0]), r[1], str(r[2]), str(r[3]), float(r[4] or 0.0))
+                for r in cursor.fetchall()
+            ]
+
+        origen = leer(fecha_origen, tipo_via) or leer(fecha_origen, None)
+        if not origen:
+            raise ValueError("No se encontró el arribo a mover: actualizar la pantalla")
+        destino_filas = leer(fecha_eta, None)
+        movimiento = planificar_arrastre(origen, destino_filas)
+
+        for id_origen, _ in movimiento.absorbidos:
+            cursor.execute("DELETE FROM dbo.rundown_transito_arribo WHERE id_transito = ?", (id_origen,))
+        for id_reubicado in movimiento.reubicados:
+            cursor.execute(
+                "UPDATE dbo.rundown_transito_arribo SET fecha_eta = ? WHERE id_transito = ?",
+                (fecha_eta, id_reubicado),
+            )
+        for id_fila, cantidad_final in movimiento.cantidades.items():
+            cursor.execute(
+                "UPDATE dbo.rundown_transito_arribo SET cantidad = ? WHERE id_transito = ?",
+                (cantidad_final, id_fila),
+            )
+
+        resultado = filas_tras_arrastre(origen, destino_filas, movimiento, fecha_eta)
+        por_id = {f.id: f for f in resultado}
+        destinos_de: Dict[int, int] = {id_o: id_d for id_o, id_d in movimiento.absorbidos}
+        destinos_de.update({id_r: id_r for id_r in movimiento.reubicados})
+        for id_destino in dict.fromkeys(destinos_de[f.id] for f in origen):
+            fila_destino = por_id[id_destino]
+            movidas = [f for f in origen if destinos_de[f.id] == id_destino]
+            for tipo_evento, id_entidad, campos in eventos_upsert_arribo(
+                id_material, fecha_eta, fecha_origen, fila_destino.tipo_via, fila_destino.cantidad,
+                factura or None, fila_destino.estado, str(id_destino), None,
+                [
+                    {"id": f.id, "fecha": f.fecha, "cantidad": f.cantidad, "estado": f.estado, "factura": factura or None}
+                    for f in movidas
+                ],
+            ):
+                self._auditoria.registrar_evento(
+                    "arribo", id_entidad, tipo_evento, id_usuario, construir_detalle(campos), cursor=cursor
+                )
+
+        return efecto_stock_filas(resultado) - efecto_stock_filas([*origen, *destino_filas])
 
     def get_secciones_con_proveedores(self) -> List[Dict[str, Any]]:
         conn: pyodbc.Connection = self._get_connection()
