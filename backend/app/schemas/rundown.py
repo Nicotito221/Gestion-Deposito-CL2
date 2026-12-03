@@ -124,6 +124,7 @@ class RundownMaterialGrid(BaseModel):
     total_ingresos: float
     id_proveedor: Optional[int] = None
     nombre_proveedor: Optional[str] = None
+    deposito_en_planta: bool = False
 
 
 class RundownPeriodoItem(BaseModel):

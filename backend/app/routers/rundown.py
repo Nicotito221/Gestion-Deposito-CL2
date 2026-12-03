@@ -170,16 +170,14 @@ def update_lote_material(
 def get_supplier_rundown(
     identifier: str,
     fecha_desde: Optional[date] = Query(default=None),
-    fecha_hasta: Optional[date] = Query(default=None),
     alcance: str = Query(default="total", pattern=r"^(total|planta)$"),
-    periodo: Optional[str] = Query(default=None),
+    periodo: Optional[str] = Query(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
     id_seccion: Optional[int] = Query(default=None),
     service: RundownService = Depends(get_rundown_service),
 ) -> RundownSupplierReport:
     return service.get_supplier_rundown(
         identifier=identifier,
         fecha_desde=fecha_desde,
-        fecha_hasta=fecha_hasta,
         alcance=alcance,
         periodo=periodo,
         id_seccion=id_seccion,

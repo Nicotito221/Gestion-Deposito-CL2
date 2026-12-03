@@ -66,9 +66,6 @@ class RundownRepository:
             cursor.close()
             conn.close()
 
-    def get_parametros_proveedor(self, id_proveedor: int) -> List[Dict[str, Any]]:
-        return self.get_parametros_proveedores([id_proveedor])
-
     def get_ids_proveedores_con_parametros(self) -> List[int]:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
@@ -1584,33 +1581,6 @@ class RundownRepository:
 
             conn.commit()
             return True
-        finally:
-            cursor.close()
-            conn.close()
-
-    def get_produccion_mensual_productos(
-        self, product_ids: List[str], anio: int, mes: int
-    ) -> Dict[str, float]:
-        if not product_ids:
-            return {}
-        conn: pyodbc.Connection = self._get_connection()
-        cursor = conn.cursor()
-        try:
-            placeholders = ",".join("?" for _ in product_ids)
-            sql = f"""
-                SELECT id_producto, SUM(cantidad_planificada)
-                FROM dbo.produccion_planificada
-                WHERE id_producto IN ({placeholders}) AND {_RANGO_MES}
-                GROUP BY id_producto
-            """
-            cursor.execute(sql, list(product_ids) + list(_rango_mes(anio, mes)))
-            res = {str(r[0]): float(r[1] or 0.0) for r in cursor.fetchall()}
-            if res:
-                return res
-
-            root_anio, root_mes = self._resolve_root_production_period(cursor, anio, mes)
-            cursor.execute(sql, list(product_ids) + list(_rango_mes(root_anio, root_mes)))
-            return {str(r[0]): float(r[1] or 0.0) for r in cursor.fetchall()}
         finally:
             cursor.close()
             conn.close()

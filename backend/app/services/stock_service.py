@@ -60,7 +60,7 @@ class StockService:
         )
 
         rs = self._get_rundown_service()
-        cierre_ayer_stocks = rs.get_cierre_ayer_stocks_map()
+        cierre_ayer_stocks = rs.get_cierre_ayer_stocks_map(materiales={it["id_material"] for it in items_raw})
 
         for it in items_raw:
             mat_id = it["id_material"]

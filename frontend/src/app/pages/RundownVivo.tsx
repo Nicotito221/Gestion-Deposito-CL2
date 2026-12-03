@@ -449,7 +449,6 @@ export function RundownVivo() {
       const data = await getSupplierRundown(
         selectedSupplierCode,
         undefined,
-        undefined,
         alcance,
         selectedPeriodo || undefined,
         selectedSeccionId || undefined

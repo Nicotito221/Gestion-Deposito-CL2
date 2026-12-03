@@ -561,14 +561,12 @@ export interface RundownIngresoDiaInput {
 export async function getSupplierRundown(
   identifier: string,
   fechaDesde?: string,
-  fechaHasta?: string,
   alcance: "total" | "planta" = "total",
   periodo?: string,
   idSeccion?: number
 ): Promise<RundownSupplierReport> {
   const query = new URLSearchParams();
   if (fechaDesde) query.set("fecha_desde", fechaDesde);
-  if (fechaHasta) query.set("fecha_hasta", fechaHasta);
   query.set("alcance", alcance);
   if (periodo) query.set("periodo", periodo);
   if (idSeccion) query.set("id_seccion", String(idSeccion));
