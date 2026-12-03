@@ -816,15 +816,16 @@ class PedidoRepository:
                 cursor.execute("SELECT COUNT(*) FROM dbo.remito WITH (UPDLOCK, HOLDLOCK) WHERE id_pedido = ?", (id_pedido,))
                 n_rem = cursor.fetchone()[0]
                 seq = n_rem + 1
+                ahora = get_argentina_now_naive()
                 id_remito_generado = f"RP-{id_pedido:06d}-{seq:02d}"
 
                 obs_remito = f"Remito de entrega #{seq} por pedido #{id_pedido} para sector {sector_pedido}"
                 cursor.execute(
                     """
                     INSERT INTO dbo.remito (id_remito, id_pedido, fecha_emision, fecha_entrega, estado, id_usuario_emisor, observacion)
-                    VALUES (?, ?, GETDATE(), GETDATE(), 'emitido', ?, ?)
+                    VALUES (?, ?, ?, ?, 'emitido', ?, ?)
                     """,
-                    (id_remito_generado, id_pedido, user_id_final, obs_remito),
+                    (id_remito_generado, id_pedido, ahora, ahora, user_id_final, obs_remito),
                 )
                 cursor.execute(
                     """
@@ -875,12 +876,12 @@ class PedidoRepository:
                 cursor.execute(
                     """
                     UPDATE dbo.pedido
-                    SET estado = ?, fecha_despacho = GETDATE(),
+                    SET estado = ?, fecha_despacho = ?,
                         fecha_entrega = (CASE WHEN ? = 'completo' THEN ? ELSE fecha_entrega END),
                         comentario = COALESCE(?, comentario)
                     WHERE id_pedido = ?
                     """,
-                    (nuevo_estado, nuevo_estado, get_argentina_now_naive(), comentario, id_pedido),
+                    (nuevo_estado, ahora, nuevo_estado, ahora, comentario, id_pedido),
                 )
 
             conn.commit()

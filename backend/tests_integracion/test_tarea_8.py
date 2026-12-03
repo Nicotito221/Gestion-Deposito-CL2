@@ -1,6 +1,6 @@
 import os
 import re
-from datetime import date, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Tuple
 
@@ -8,6 +8,7 @@ import pytest
 
 from app.core import config
 from app.core.config import get_db_connection
+from app.core.time import get_argentina_today
 from app.repositories.rundown_repository import RundownRepository
 
 pytestmark = pytest.mark.skipif(os.getenv("RUNDOWN_DB_PRUEBA") != "1", reason="requiere GestionDeposito_prueba")
@@ -62,7 +63,7 @@ def test_entregas_coinciden_con_suma_manual_de_material_remito():
     if not filas:
         pytest.skip("sin remitos para materiales con parametro activo")
     id_proveedor, id_material = int(filas[0][0]), str(filas[0][1])
-    hasta = date.today()
+    hasta = get_argentina_today()
     desde = hasta - timedelta(days=60)
     manual = _fetchall(
         """

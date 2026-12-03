@@ -446,16 +446,17 @@ class Cl2SyncService:
             logger.warning("CL2 informó avance del pedido #%s, que está cancelado en planta. Se ignora.", id_pedido)
             return
 
+        ahora_local = get_argentina_now_naive()
         if estado_local != "completo":
             cursor.execute(
                 """
                 UPDATE dbo.pedido
                 SET estado = ?,
-                    fecha_despacho = CASE WHEN ? IN ('completo', 'parcial') THEN COALESCE(fecha_despacho, GETDATE()) ELSE fecha_despacho END,
-                    fecha_entrega = CASE WHEN ? = 'completo' THEN COALESCE(fecha_entrega, GETDATE()) ELSE fecha_entrega END
+                    fecha_despacho = CASE WHEN ? IN ('completo', 'parcial') THEN COALESCE(fecha_despacho, ?) ELSE fecha_despacho END,
+                    fecha_entrega = CASE WHEN ? = 'completo' THEN COALESCE(fecha_entrega, ?) ELSE fecha_entrega END
                 WHERE id_pedido = ?
                 """,
-                (estado_remoto, estado_remoto, estado_remoto, id_pedido),
+                (estado_remoto, estado_remoto, ahora_local, estado_remoto, ahora_local, id_pedido),
             )
             for d in p.get("pedidos_cl2_detalle") or []:
                 c_prep = float(d.get("cantidad_preparada") or 0.0)
@@ -483,9 +484,9 @@ class Cl2SyncService:
             cursor.execute(
                 """
                 INSERT INTO dbo.remito (id_remito, id_pedido, fecha_emision, fecha_entrega, estado, id_usuario_emisor, observacion)
-                VALUES (?, ?, GETDATE(), GETDATE(), ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (id_rem, id_pedido, _estado_remito_local(rem.get("estado")), default_user_id, rem.get("observacion")),
+                (id_rem, id_pedido, ahora_local, ahora_local, _estado_remito_local(rem.get("estado")), default_user_id, rem.get("observacion")),
             )
             for mr in rem.get("remitos_cl2_detalle") or []:
                 cant_mr = float(mr.get("cantidad") or 0.0)
