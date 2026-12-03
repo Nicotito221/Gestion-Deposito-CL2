@@ -473,6 +473,7 @@ export interface RundownDayCell {
   local_obs?: string | null;
   local_estado?: "planificado" | "confirmado" | null;
   local_varias_facturas?: boolean;
+  local_por_remito?: boolean;
   ajuste_scrap: number;
   stock_final: number;
   stock_planta?: number;

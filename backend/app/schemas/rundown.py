@@ -101,6 +101,7 @@ class RundownDayCell(BaseModel):
     local_obs: Optional[str] = None
     local_estado: Optional[str] = None
     local_varias_facturas: bool = False
+    local_por_remito: bool = False
     ajuste_scrap: float
     stock_final: float
     stock_planta: float = 0.0

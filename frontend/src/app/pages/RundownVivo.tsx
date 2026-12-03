@@ -113,9 +113,11 @@ interface ViaPedidoDia {
   obs?: string | null;
   estado?: "planificado" | "confirmado" | null;
   varias?: boolean;
+  porRemito?: boolean;
 }
 
 const MENSAJE_VARIAS_FACTURAS = "Varias facturas: mover desde el ingreso";
+const MENSAJE_ENTREGA_REMITO = "Entrega por remito: no se mueve desde el rundown";
 
 const CLASES_VIA_PEDIDO: Record<TipoViaPedido, string> = {
   Maritimo: "bg-blue-100 text-blue-800 hover:bg-blue-200",
@@ -132,7 +134,7 @@ function viasPedidoDia(d: RundownMaterialGrid["dias"][number], depositoEnPlanta:
     vias.push({ via: "Aereo", cantidad: d.pedidos_aereos, po: d.aereo_po, factura: d.aereo_factura, obs: d.aereo_obs, estado: d.aereo_estado, varias: d.aereo_varias_facturas });
   }
   if ((d.entregas_locales || 0) > 0) {
-    vias.push({ via: "Local", cantidad: d.entregas_locales, po: d.local_po, factura: d.local_factura, obs: d.local_obs, estado: d.local_estado, varias: d.local_varias_facturas });
+    vias.push({ via: "Local", cantidad: d.entregas_locales, po: d.local_po, factura: d.local_factura, obs: d.local_obs, estado: d.local_estado, varias: d.local_varias_facturas, porRemito: d.local_por_remito });
   }
   return vias;
 }
@@ -491,7 +493,6 @@ export function RundownVivo() {
   const rundownRequestRef = useRef(0);
   const provMaterialesRequestRef = useRef<number>(0);
   const catalogoRequestRef = useRef<number>(0);
-  const calendarioRequestRef = useRef<number>(0);
 
   const fetchRundown = useCallback(async (isSilent: boolean = false) => {
     if (!selectedSupplierCode) return;
@@ -2273,9 +2274,9 @@ export function RundownVivo() {
                               <Truck className="w-3.5 h-3.5 text-blue-600" />
                               <span>Pedido</span>
                             </td>
-{mat.dias.map((d) => {
+                            {mat.dias.map((d) => {
                               const vias = viasPedidoDia(d, mat.deposito_en_planta);
-                              const viaDefault: TipoViaPedido = vias[0]?.via ?? "Maritimo";
+                              const viaDefault: TipoViaPedido = vias[0]?.via ?? (mat.deposito_en_planta ? "Maritimo" : "Local");
                               const pedidoTotal = vias.reduce((acc, v) => acc + v.cantidad, 0);
                               const isDropTarget =
                                 dragOverCell?.id_material === mat.id_material &&
@@ -2327,10 +2328,11 @@ export function RundownVivo() {
                                           draggedPedido?.id_material === mat.id_material &&
                                           draggedPedido?.fecha_origen === d.fecha &&
                                           draggedPedido?.tipo_via === v.via;
+                                        const sinArrastre = Boolean(v.varias || v.porRemito);
                                         return (
                                           <span
                                             key={v.via}
-                                            draggable={!v.varias}
+                                            draggable={!sinArrastre}
                                             onClick={(e) => {
                                               e.stopPropagation();
                                               if (!draggedPedido) {
@@ -2338,7 +2340,7 @@ export function RundownVivo() {
                                               }
                                             }}
                                             onDragStart={(e) => {
-                                              if (v.varias) {
+                                              if (sinArrastre) {
                                                 e.preventDefault();
                                                 return;
                                               }
@@ -2357,11 +2359,11 @@ export function RundownVivo() {
                                               setDraggedPedido(null);
                                               setDragOverCell(null);
                                             }}
-                                            title={v.varias ? MENSAJE_VARIAS_FACTURAS : `${v.via}${v.factura || v.po ? ` | Factura: ${v.factura || "—"} | PO: ${v.po || "—"}` : ""}`}
-                                            className={`inline-flex items-center gap-0.5 ${CLASES_VIA_PEDIDO[v.via]} font-bold px-1.5 py-0.5 rounded text-[11px] cursor-grab active:cursor-grabbing select-none transition-all shadow-sm ${isBeingDragged ? "opacity-30 scale-95" : ""
+                                            title={v.varias ? MENSAJE_VARIAS_FACTURAS : v.porRemito ? MENSAJE_ENTREGA_REMITO : `${v.via}${v.factura || v.po ? ` | Factura: ${v.factura || "—"} | PO: ${v.po || "—"}` : ""}`}
+                                            className={`inline-flex items-center gap-0.5 ${CLASES_VIA_PEDIDO[v.via]} font-bold px-1.5 py-0.5 rounded text-[11px] ${sinArrastre ? "cursor-pointer" : "cursor-grab active:cursor-grabbing"} select-none transition-all shadow-sm ${isBeingDragged ? "opacity-30 scale-95" : ""
                                               }`}
                                           >
-                                            <GripVertical className="w-2.5 h-2.5 opacity-50 -ml-0.5" />
+                                            {!sinArrastre && <GripVertical className="w-2.5 h-2.5 opacity-50 -ml-0.5" />}
                                             {vias.length > 1 && <span className="text-[9px] font-semibold opacity-70">{v.via.charAt(0)}</span>}
                                             +{v.cantidad.toLocaleString()}
                                             {(v.factura || v.po) && (
@@ -2475,10 +2477,10 @@ export function RundownVivo() {
                                           setDraggedPedido(null);
                                           setDragOverCell(null);
                                         }}
-                                        className={`inline-flex items-center gap-0.5 bg-blue-100 text-blue-800 font-bold px-1.5 py-0.5 rounded text-[11px] hover:bg-blue-200 cursor-grab active:cursor-grabbing select-none transition-all shadow-sm ${isBeingDragged ? "opacity-30 scale-95" : ""
+                                        className={`inline-flex items-center gap-0.5 bg-blue-100 text-blue-800 font-bold px-1.5 py-0.5 rounded text-[11px] hover:bg-blue-200 ${d.maritimo_varias_facturas ? "cursor-pointer" : "cursor-grab active:cursor-grabbing"} select-none transition-all shadow-sm ${isBeingDragged ? "opacity-30 scale-95" : ""
                                           }`}
                                       >
-                                        <GripVertical className="w-2.5 h-2.5 opacity-50 -ml-0.5" />
+                                        {!d.maritimo_varias_facturas && <GripVertical className="w-2.5 h-2.5 opacity-50 -ml-0.5" />}
                                         +{d.plan_maritimo.toLocaleString()}
                                         {(d.maritimo_factura || d.maritimo_po) && (
                                           <span className="text-[9px] font-mono text-blue-950 font-normal ml-0.5 px-1 py-0 bg-blue-200/80 rounded">
@@ -2598,10 +2600,10 @@ export function RundownVivo() {
                                           setDraggedPedido(null);
                                           setDragOverCell(null);
                                         }}
-                                        className={`inline-flex items-center gap-0.5 bg-purple-100 text-purple-800 font-bold px-1.5 py-0.5 rounded text-[11px] hover:bg-purple-200 cursor-grab active:cursor-grabbing select-none transition-all shadow-sm ${isBeingDragged ? "opacity-30 scale-95" : ""
+                                        className={`inline-flex items-center gap-0.5 bg-purple-100 text-purple-800 font-bold px-1.5 py-0.5 rounded text-[11px] hover:bg-purple-200 ${d.aereo_varias_facturas ? "cursor-pointer" : "cursor-grab active:cursor-grabbing"} select-none transition-all shadow-sm ${isBeingDragged ? "opacity-30 scale-95" : ""
                                           }`}
                                       >
-                                        <GripVertical className="w-2.5 h-2.5 opacity-50 -ml-0.5" />
+                                        {!d.aereo_varias_facturas && <GripVertical className="w-2.5 h-2.5 opacity-50 -ml-0.5" />}
                                         +{d.pedidos_aereos.toLocaleString()}
                                         {(d.aereo_factura || d.aereo_po) && (
                                           <span className="text-[9px] font-mono text-purple-950 font-normal ml-0.5 px-1 py-0 bg-purple-200/80 rounded">

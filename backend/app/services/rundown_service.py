@@ -349,6 +349,7 @@ class RundownService:
             a_varias = len(ctx.transito_facturas.get((id_material, d, "Aereo"), ())) > 1
             l_varias = len(ctx.transito_facturas.get((id_material, d, "Local"), ())) > 1
 
+            local_por_remito = False
             if alcance == "planta" and not es_dep_en_planta and envio_planificado > 0:
                 envio_meta = ctx.envios_planta_meta.get((id_material, d), {})
                 local_po = envio_meta.get("po_numero")
@@ -363,6 +364,7 @@ class RundownService:
                 local_factura = ped_info.get("id_remito") if ped_info else None
                 local_obs = f"Remito {ped_info['id_remito']}" if (ped_info and ped_info.get("id_remito")) else None
                 local_estado = "confirmado" if e.entregas_planta > 0 else None
+                local_por_remito = ped_info is not None
                 maritimo_mostrar = 0.0
                 aereo_mostrar = 0.0
                 local_mostrar = e.entregas_planta
@@ -403,6 +405,7 @@ class RundownService:
                     local_factura=local_factura,
                     local_obs=local_obs,
                     local_estado=local_estado,
+                    local_por_remito=local_por_remito,
                     local_varias_facturas=l_varias and (alcance != "planta" or es_dep_en_planta),
                     ajuste_scrap=e.scrap,
                     stock_final=round(stock, 2),
@@ -501,20 +504,23 @@ class RundownService:
 
     def upsert_ingreso_dia(self, data: RundownIngresoDiaUpdate) -> bool:
         destino = self._resolver_destino(data.id_proveedor, data.destino)
-        return self._repo.upsert_ingreso_dia(
-            id_proveedor=data.id_proveedor,
-            id_material=data.id_material,
-            fecha_eta=data.fecha_eta,
-            tipo_via="Local" if destino == "planta" else data.tipo_via,
-            cantidad=data.cantidad,
-            po_numero=data.po_numero,
-            factura_numero=data.factura_numero,
-            observacion=data.observacion,
-            fecha_origen=data.fecha_origen,
-            estado=data.estado,
-            destino=destino,
-            factura_origen=data.factura_origen,
-        )
+        try:
+            return self._repo.upsert_ingreso_dia(
+                id_proveedor=data.id_proveedor,
+                id_material=data.id_material,
+                fecha_eta=data.fecha_eta,
+                tipo_via="Local" if destino == "planta" else data.tipo_via,
+                cantidad=data.cantidad,
+                po_numero=data.po_numero,
+                factura_numero=data.factura_numero,
+                observacion=data.observacion,
+                fecha_origen=data.fecha_origen,
+                estado=data.estado,
+                destino=destino,
+                factura_origen=data.factura_origen,
+            )
+        except ValueError as err:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(err))
 
     def upsert_consumo_dia(self, data: RundownConsumoDiaUpdate, id_usuario: Optional[int] = None) -> bool:
         return self._repo.upsert_consumo_diario_manual(

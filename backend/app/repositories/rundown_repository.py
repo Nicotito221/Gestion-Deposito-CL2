@@ -51,6 +51,14 @@ def clave_busqueda_factura(factura_numero: Optional[str], factura_origen: Option
     return clave_factura(factura_origen if factura_origen is not None else factura_numero)
 
 
+def cantidad_en_destino(
+    cantidad: float, fila_destino: Optional[Tuple[str, float, str]], estado: str, sumar: bool
+) -> float:
+    if sumar and fila_destino is not None and fila_destino[0] == estado:
+        return cantidad + fila_destino[1]
+    return cantidad
+
+
 def elegir_filas_arribo(filas: List[Tuple[int, str]], estado_objetivo: str) -> Tuple[Optional[int], List[int]]:
     if not filas:
         return None, []
@@ -976,6 +984,8 @@ class RundownRepository:
                 if factura_busqueda != factura_clave:
                     fusion_destino = leer_existentes(factura_clave)
                 if fusion_destino:
+                    if any(fila[0] != estado for fila in fusion_destino.values()):
+                        raise ValueError(f"No se puede unir con la factura {factura_clave or 'S/F'}: tiene otro estado")
                     for id_origen, fila_origen in existentes.items():
                         cursor.execute("DELETE FROM dbo.rundown_transito_arribo WHERE id_transito = ?", (id_origen,))
                         borrados.append(fila_origen)
@@ -988,8 +998,11 @@ class RundownRepository:
                         "DELETE FROM dbo.rundown_transito_arribo WHERE id_transito = ?", (id_sobrante,)
                     )
                     borrados.append(existentes[id_sobrante])
-                if fusion_destino and id_destino is not None:
-                    cantidad = cantidad + existentes[id_destino][1]
+                es_movimiento = fecha_origen is not None and fecha_origen != fecha_eta
+                if id_destino is not None:
+                    cantidad = cantidad_en_destino(
+                        cantidad, existentes[id_destino], estado, bool(fusion_destino) or es_movimiento
+                    )
                 if id_destino is not None:
                     anterior = existentes[id_destino]
                     cursor.execute(

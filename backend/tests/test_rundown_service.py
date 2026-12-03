@@ -3,7 +3,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
 
-from app.repositories.rundown_repository import clave_busqueda_factura
+from app.repositories.rundown_repository import cantidad_en_destino, clave_busqueda_factura
 from app.schemas.rundown import RundownTransitoOut
 from app.services.rundown_service import RundownService
 from app.services.rundown_simulacion import PlanMes
@@ -312,3 +312,11 @@ def test_clave_busqueda_factura_prefiere_el_origen():
     assert clave_busqueda_factura("NUEVA", "") == ""
     assert clave_busqueda_factura(" NUEVA ", None) == "NUEVA"
     assert clave_busqueda_factura(None, None) == ""
+
+
+def test_cantidad_en_destino_suma_solo_con_mismo_estado():
+    fila = ("planificado", 40.0, "Maritimo")
+    assert cantidad_en_destino(100.0, fila, "planificado", True) == 140.0
+    assert cantidad_en_destino(100.0, fila, "confirmado", True) == 100.0
+    assert cantidad_en_destino(100.0, fila, "planificado", False) == 100.0
+    assert cantidad_en_destino(100.0, None, "planificado", True) == 100.0
