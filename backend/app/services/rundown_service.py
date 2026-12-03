@@ -454,8 +454,8 @@ class RundownService:
             )
         return True
 
-    def update_stock_inicial(self, id_parametro: int, stock_inicial: float, tipo_stock: str = "total") -> bool:
-        updated = self._repo.update_stock_inicial(id_parametro, stock_inicial, tipo_stock)
+    def update_stock_inicial(self, id_parametro: int, stock_inicial: float, tipo_stock: str, fecha: date) -> bool:
+        updated = self._repo.update_stock_inicial(id_parametro, stock_inicial, tipo_stock, fecha)
         if not updated:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,

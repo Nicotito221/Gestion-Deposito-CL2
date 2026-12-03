@@ -3,7 +3,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import pyodbc
 
 from app.core.config import get_db_connection
-from app.core.time import get_argentina_today
+from app.core.time import get_argentina_today, get_fecha_operativa_stock
 from app.services.rundown_simulacion import PlanMes
 from app.schemas.rundown import (
     PlanSemanalItemConfirm,
@@ -17,6 +17,10 @@ _NO_SEMANAL = "ISNULL(ia.nombre_archivo, '') NOT LIKE 'Plan Semanal%'"
 
 def _rango_mes(anio: int, mes: int) -> Tuple[int, int, int, int]:
     return (anio, mes, anio, mes)
+
+
+def base_a_restaurar(tipo_borrado: str, restantes: Dict[str, float]) -> Dict[str, float]:
+    return {tipo: valor for tipo, valor in restantes.items() if tipo != tipo_borrado}
 
 
 class RundownRepository:
@@ -612,7 +616,9 @@ class RundownRepository:
             cursor.close()
             conn.close()
 
-    def update_stock_inicial(self, id_parametro: int, stock_inicial: float, tipo_stock: str = "total") -> bool:
+    def update_stock_inicial(
+        self, id_parametro: int, stock_inicial: float, tipo_stock: str, fecha: date
+    ) -> bool:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
@@ -632,23 +638,26 @@ class RundownRepository:
 
             if dep_en_planta:
                 cursor.execute(
-                    "UPDATE dbo.rundown_parametro_material SET stock_inicial_planta = ?, stock_inicial_total = ?, stock_inicial_referencia = ? WHERE id_parametro = ?",
-                    (stock_inicial, stock_inicial, stock_inicial, id_parametro),
+                    "UPDATE dbo.rundown_parametro_material SET stock_inicial_planta = ?, stock_inicial_total = ?, stock_inicial_referencia = ?, fecha_stock_inicial = ? WHERE id_parametro = ?",
+                    (stock_inicial, stock_inicial, stock_inicial, fecha, id_parametro),
                 )
             elif tipo_stock == "planta":
                 nuevo_total = stock_inicial + stock_cl2
                 cursor.execute(
-                    "UPDATE dbo.rundown_parametro_material SET stock_inicial_planta = ?, stock_inicial_total = ?, stock_inicial_referencia = ? WHERE id_parametro = ?",
-                    (stock_inicial, nuevo_total, nuevo_total, id_parametro),
+                    "UPDATE dbo.rundown_parametro_material SET stock_inicial_planta = ?, stock_inicial_total = ?, stock_inicial_referencia = ?, fecha_stock_inicial = ? WHERE id_parametro = ?",
+                    (stock_inicial, nuevo_total, nuevo_total, fecha, id_parametro),
                 )
             else:
                 cursor.execute(
-                    "UPDATE dbo.rundown_parametro_material SET stock_inicial_total = ?, stock_inicial_referencia = ? WHERE id_parametro = ?",
-                    (stock_inicial, stock_inicial, id_parametro),
+                    "UPDATE dbo.rundown_parametro_material SET stock_inicial_total = ?, stock_inicial_referencia = ?, fecha_stock_inicial = ? WHERE id_parametro = ?",
+                    (stock_inicial, stock_inicial, fecha, id_parametro),
                 )
             affected = cursor.rowcount
             conn.commit()
             return affected > 0
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             cursor.close()
             conn.close()
@@ -792,78 +801,83 @@ class RundownRepository:
                     ),
                 )
 
-            cursor.execute("SELECT TOP 1 id_usuario FROM dbo.usuario WHERE activo = 1 ORDER BY id_usuario ASC")
-            u_row = cursor.fetchone()
-            user_id = int(u_row[0]) if u_row else 1
+            es_stock_actual = fecha == get_fecha_operativa_stock()
+            if es_stock_actual:
+                cursor.execute("SELECT TOP 1 id_usuario FROM dbo.usuario WHERE activo = 1 ORDER BY id_usuario ASC")
+                u_row = cursor.fetchone()
+                user_id = int(u_row[0]) if u_row else 1
 
-            if target_cl2 is not None:
-                cursor.execute(
-                    """
-                    MERGE dbo.stock_deposito AS target
-                    USING (SELECT ? AS id_material, ? AS stock_actual) AS source
-                    ON (target.id_material = source.id_material)
-                    WHEN MATCHED THEN
-                        UPDATE SET stock_actual = source.stock_actual, fecha_actualizacion = SYSUTCDATETIME()
-                    WHEN NOT MATCHED THEN
-                        INSERT (id_material, stock_actual, stock_planta, stock_warehouse, fecha_actualizacion)
-                        VALUES (source.id_material, source.stock_actual, 0.0, 0.0, SYSUTCDATETIME());
-                    """,
-                    (id_material, target_cl2),
-                )
-                if abs(target_cl2 - ant_cl2) > 0.0001:
+                if target_cl2 is not None:
                     cursor.execute(
                         """
-                        INSERT INTO dbo.movimiento_stock (
-                            id_material, tipo, cantidad, stock_anterior, stock_posterior,
-                            id_usuario, fecha, observacion
-                        )
-                        VALUES (?, 'ajuste_manual', ?, ?, ?, ?, SYSUTCDATETIME(), ?);
+                        MERGE dbo.stock_deposito AS target
+                        USING (SELECT ? AS id_material, ? AS stock_actual) AS source
+                        ON (target.id_material = source.id_material)
+                        WHEN MATCHED THEN
+                            UPDATE SET stock_actual = source.stock_actual, fecha_actualizacion = SYSUTCDATETIME()
+                        WHEN NOT MATCHED THEN
+                            INSERT (id_material, stock_actual, stock_planta, stock_warehouse, fecha_actualizacion)
+                            VALUES (source.id_material, source.stock_actual, 0.0, 0.0, SYSUTCDATETIME());
                         """,
-                        (
-                            id_material,
-                            abs(target_cl2 - ant_cl2),
-                            ant_cl2,
-                            target_cl2,
-                            user_id,
-                            observacion or f"Ajuste manual CL2 desde Rundown TBAR ({fecha})",
-                        ),
+                        (id_material, target_cl2),
                     )
+                    if abs(target_cl2 - ant_cl2) > 0.0001:
+                        cursor.execute(
+                            """
+                            INSERT INTO dbo.movimiento_stock (
+                                id_material, tipo, cantidad, stock_anterior, stock_posterior,
+                                id_usuario, fecha, observacion
+                            )
+                            VALUES (?, 'ajuste_manual', ?, ?, ?, ?, SYSUTCDATETIME(), ?);
+                            """,
+                            (
+                                id_material,
+                                abs(target_cl2 - ant_cl2),
+                                ant_cl2,
+                                target_cl2,
+                                user_id,
+                                observacion or f"Ajuste manual CL2 desde Rundown TBAR ({fecha})",
+                            ),
+                        )
 
-            if target_planta is not None:
-                cursor.execute(
-                    """
-                    MERGE dbo.stock_deposito AS target
-                    USING (SELECT ? AS id_material, ? AS stock_planta) AS source
-                    ON (target.id_material = source.id_material)
-                    WHEN MATCHED THEN
-                        UPDATE SET stock_planta = source.stock_planta, fecha_actualizacion = SYSUTCDATETIME()
-                    WHEN NOT MATCHED THEN
-                        INSERT (id_material, stock_actual, stock_planta, stock_warehouse, fecha_actualizacion)
-                        VALUES (source.id_material, 0.0, source.stock_planta, 0.0, SYSUTCDATETIME());
-                    """,
-                    (id_material, target_planta),
-                )
-                if abs(target_planta - ant_planta) > 0.0001:
+                if target_planta is not None:
                     cursor.execute(
                         """
-                        INSERT INTO dbo.movimiento_stock (
-                            id_material, tipo, cantidad, stock_anterior, stock_posterior,
-                            id_usuario, fecha, observacion
-                        )
-                        VALUES (?, 'ajuste_manual', ?, ?, ?, ?, SYSUTCDATETIME(), ?);
+                        MERGE dbo.stock_deposito AS target
+                        USING (SELECT ? AS id_material, ? AS stock_planta) AS source
+                        ON (target.id_material = source.id_material)
+                        WHEN MATCHED THEN
+                            UPDATE SET stock_planta = source.stock_planta, fecha_actualizacion = SYSUTCDATETIME()
+                        WHEN NOT MATCHED THEN
+                            INSERT (id_material, stock_actual, stock_planta, stock_warehouse, fecha_actualizacion)
+                            VALUES (source.id_material, 0.0, source.stock_planta, 0.0, SYSUTCDATETIME());
                         """,
-                        (
-                            id_material,
-                            abs(target_planta - ant_planta),
-                            ant_planta,
-                            target_planta,
-                            user_id,
-                            observacion or f"Ajuste manual Planta desde Rundown ({fecha})",
-                        ),
+                        (id_material, target_planta),
                     )
+                    if abs(target_planta - ant_planta) > 0.0001:
+                        cursor.execute(
+                            """
+                            INSERT INTO dbo.movimiento_stock (
+                                id_material, tipo, cantidad, stock_anterior, stock_posterior,
+                                id_usuario, fecha, observacion
+                            )
+                            VALUES (?, 'ajuste_manual', ?, ?, ?, ?, SYSUTCDATETIME(), ?);
+                            """,
+                            (
+                                id_material,
+                                abs(target_planta - ant_planta),
+                                ant_planta,
+                                target_planta,
+                                user_id,
+                                observacion or f"Ajuste manual Planta desde Rundown ({fecha})",
+                            ),
+                        )
 
             conn.commit()
             return True
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             cursor.close()
             conn.close()
@@ -877,14 +891,44 @@ class RundownRepository:
             cursor.execute(
                 """
                 DELETE FROM dbo.rundown_stock_ajuste
-                WHERE id_parametro = ? AND fecha = ?
+                WHERE id_parametro = ? AND fecha = ? AND tipo_stock = ?
                 """,
-                (id_parametro, fecha),
+                (id_parametro, fecha, tipo_stock),
             )
             affected = cursor.rowcount
 
+            cursor.execute(
+                "SELECT fecha_stock_inicial FROM dbo.rundown_parametro_material WHERE id_parametro = ?",
+                (id_parametro,),
+            )
+            row = cursor.fetchone()
+            if row and row[0] is not None and row[0] == fecha:
+                cursor.execute(
+                    """
+                    SELECT tipo_stock, CAST(stock_ajustado AS FLOAT)
+                    FROM dbo.rundown_stock_ajuste
+                    WHERE id_parametro = ? AND fecha = ?
+                    """,
+                    (id_parametro, fecha),
+                )
+                restantes = {str(r[0]): float(r[1]) for r in cursor.fetchall()}
+                restaurar = base_a_restaurar(tipo_stock, restantes)
+                if "planta" in restaurar:
+                    cursor.execute(
+                        "UPDATE dbo.rundown_parametro_material SET stock_inicial_planta = ? WHERE id_parametro = ?",
+                        (restaurar["planta"], id_parametro),
+                    )
+                if "total" in restaurar:
+                    cursor.execute(
+                        "UPDATE dbo.rundown_parametro_material SET stock_inicial_total = ?, stock_inicial_referencia = ? WHERE id_parametro = ?",
+                        (restaurar["total"], restaurar["total"], id_parametro),
+                    )
+
             conn.commit()
             return affected > 0
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             cursor.close()
             conn.close()
@@ -2043,7 +2087,7 @@ class RundownRepository:
             material = cursor.fetchone()
 
             hay_stock = data.get("stock_inicial_planta") is not None or data.get("stock_inicial_total") is not None
-            horizon_date = self._get_fecha_inicio_firme_cursor(cursor)
+            horizon_date = get_fecha_operativa_stock()
 
             cursor.execute(
                 "SELECT ISNULL(stock_actual, 0.0), ISNULL(stock_planta, 0.0) FROM dbo.stock_deposito WHERE id_material = ?",

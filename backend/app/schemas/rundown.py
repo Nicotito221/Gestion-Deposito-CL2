@@ -1,5 +1,5 @@
 from datetime import date
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -35,7 +35,8 @@ class RundownTransitoOut(BaseModel):
 class RundownStockInicialUpdate(BaseModel):
     id_parametro: int
     stock_inicial: float = Field(ge=0)
-    tipo_stock: str = Field(default="total", pattern=r"^(total|planta)$")
+    fecha: date
+    tipo_stock: Literal["total", "planta"] = "total"
 
 
 class RundownStockAjusteUpdate(BaseModel):
@@ -43,7 +44,7 @@ class RundownStockAjusteUpdate(BaseModel):
     id_proveedor: int
     id_material: str = Field(min_length=1, max_length=50)
     fecha: date
-    tipo_stock: str = Field(default="total", pattern=r"^(total|planta)$")
+    tipo_stock: Literal["total", "planta"] = "total"
     stock_ajustado: float = Field(ge=0)
     stock_planta: Optional[float] = Field(default=None, ge=0)
     stock_cl2: Optional[float] = Field(default=None, ge=0)

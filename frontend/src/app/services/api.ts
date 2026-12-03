@@ -626,12 +626,13 @@ export async function deleteRundownTransito(
 export async function updateRundownStockInicial(
   idParametro: number,
   stockInicial: number,
+  fecha: string,
   tipoStock: "total" | "planta" = "total"
 ): Promise<{ mensaje: string }> {
   const res = await apiFetch(`${API_BASE_URL}/api/rundown/stock-inicial`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id_parametro: idParametro, stock_inicial: stockInicial, tipo_stock: tipoStock }),
+    body: JSON.stringify({ id_parametro: idParametro, stock_inicial: stockInicial, fecha, tipo_stock: tipoStock }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));

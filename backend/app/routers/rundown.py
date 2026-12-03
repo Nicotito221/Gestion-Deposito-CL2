@@ -1,5 +1,5 @@
 from datetime import date
-from typing import List, Optional
+from typing import List, Literal, Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 
 from app.core.auth_deps import ROLES_PLANTA, id_usuario_de, require_roles, require_user
@@ -275,7 +275,7 @@ def update_stock_inicial(
     data: RundownStockInicialUpdate,
     service: RundownService = Depends(get_rundown_service),
 ):
-    service.update_stock_inicial(data.id_parametro, data.stock_inicial, data.tipo_stock)
+    service.update_stock_inicial(data.id_parametro, data.stock_inicial, data.tipo_stock, data.fecha)
     return {"mensaje": f"Stock inicial ({data.tipo_stock}) actualizado correctamente"}
 
 
@@ -292,7 +292,7 @@ def update_stock_ajuste(
 def delete_stock_ajuste(
     id_parametro: int = Query(...),
     fecha: date = Query(...),
-    tipo_stock: str = Query(default="total"),
+    tipo_stock: Literal["total", "planta"] = Query("total"),
     service: RundownService = Depends(get_rundown_service),
 ):
     service.delete_stock_ajuste(id_parametro, fecha, tipo_stock)
