@@ -114,6 +114,28 @@ function fechaLocalISO(d: Date = new Date()): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
+function esCeldaCritica(d: { stock_final: number; dias_cobertura: number | null }, diasRojo: number): boolean {
+  return d.stock_final <= 0 || (d.dias_cobertura !== null && d.dias_cobertura < diasRojo);
+}
+
+function coberturaOrden(dias: { dias_cobertura: number | null }[]): number {
+  let min = Infinity;
+  for (const d of dias) {
+    if (d.dias_cobertura !== null && d.dias_cobertura < min) min = d.dias_cobertura;
+  }
+  return min;
+}
+
+function diaAnteriorISO(fecha: string): string {
+  const [a, m, d] = fecha.split("-").map(Number);
+  return fechaLocalISO(new Date(a, m - 1, d - 1));
+}
+
+function formatFechaCorta(fecha: string): string {
+  const [a, m, d] = fecha.split("-");
+  return `${d}/${m}/${a}`;
+}
+
 function mesActualISO(): string {
   return fechaLocalISO().slice(0, 7);
 }
@@ -138,6 +160,7 @@ export function RundownVivo() {
   const initAlcance = searchParams.get("alcance") === "planta" ? "planta" : "total";
   const [alcance, setAlcance] = useState<"total" | "planta">(initAlcance);
   const [selectedPeriodo, setSelectedPeriodo] = useState<string>("");
+  const [materialesRecalculando, setMaterialesRecalculando] = useState<Set<string>>(new Set());
 
   const [report, setReport] = useState<RundownSupplierReport | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -463,7 +486,7 @@ export function RundownVivo() {
       if (filterSoloRiesgo) {
         const diasRojoTarget = alcance === "planta" ? 1.0 : (data.dias_alerta_rojo ?? 5.0);
         const hasRisk = data.materiales.some((m) =>
-          m.dias.some((d) => d.alerta_quiebre || d.dias_cobertura < diasRojoTarget)
+          m.dias.some((d) => esCeldaCritica(d, diasRojoTarget))
         );
         if (!hasRisk) {
           toast.info(
@@ -474,10 +497,14 @@ export function RundownVivo() {
       }
 
       if (!selectedPeriodo || (data.meses_disponibles.length > 0 && !data.meses_disponibles.some((m) => m.periodo === selectedPeriodo))) {
-        if (data.periodo_actual !== selectedPeriodo) {
-          periodoAutoRef.current = data.periodo_actual;
+        const periodoDestino =
+          data.meses_disponibles.find((m) => m.es_firme)?.periodo ??
+          data.meses_disponibles[0]?.periodo ??
+          data.periodo_actual;
+        if (periodoDestino !== selectedPeriodo && periodoDestino === data.periodo_actual) {
+          periodoAutoRef.current = periodoDestino;
         }
-        setSelectedPeriodo(data.periodo_actual);
+        setSelectedPeriodo(periodoDestino);
       }
       if (data.materiales.length > 0 && transitoCantidadRef.current === 0) {
         setTransitoForm((prev) => ({
@@ -552,16 +579,31 @@ export function RundownVivo() {
     };
   }, [alcance, report]);
 
+  const fechaApertura = useMemo(
+    () => (report?.columnas_fechas[0] ? diaAnteriorISO(report.columnas_fechas[0]) : ""),
+    [report]
+  );
+
+  const fechasStock = useMemo(
+    () => (report ? (fechaApertura ? [fechaApertura, ...report.columnas_fechas] : report.columnas_fechas) : []),
+    [report, fechaApertura]
+  );
+
+  const hayDepositoEnPlanta = useMemo(
+    () => Boolean(report?.materiales.length) && (report?.materiales.every((m) => m.deposito_en_planta) ?? false),
+    [report]
+  );
+
   const riskPoints = useMemo(() => {
     if (!report) return [];
     const items: { materialId: string; fecha: string; diasCob: number; elementId: string }[] = [];
     for (const m of report.materiales) {
       for (const d of m.dias) {
-        if (d.alerta_quiebre || d.dias_cobertura < diasRojoActual) {
+        if (esCeldaCritica(d, diasRojoActual)) {
           items.push({
             materialId: m.id_material,
             fecha: d.fecha,
-            diasCob: d.dias_cobertura,
+            diasCob: d.dias_cobertura ?? 0,
             elementId: `cell-risk-${m.id_material}-${d.fecha}`,
           });
         }
@@ -573,7 +615,7 @@ export function RundownVivo() {
   const materialesEnRiesgoCount = useMemo(() => {
     if (!report) return 0;
     return report.materiales.filter((m) =>
-      m.dias.some((d) => d.alerta_quiebre || d.dias_cobertura < diasRojoActual)
+      m.dias.some((d) => esCeldaCritica(d, diasRojoActual))
     ).length;
   }, [report, diasRojoActual]);
 
@@ -581,16 +623,17 @@ export function RundownVivo() {
     if (!report) return [];
     let list = report.materiales;
     if (filterSoloRiesgo) {
-      list = list.filter((m) => m.dias.some((d) => d.alerta_quiebre || d.dias_cobertura < diasRojoActual));
+      list = list.filter((m) => m.dias.some((d) => esCeldaCritica(d, diasRojoActual)));
       list = [...list].sort((a, b) => {
-        const minA = a.dias.length > 0 ? Math.min(...a.dias.map((d) => d.dias_cobertura)) : 999;
-        const minB = b.dias.length > 0 ? Math.min(...b.dias.map((d) => d.dias_cobertura)) : 999;
-        return minA - minB;
+        const minA = coberturaOrden(a.dias);
+        const minB = coberturaOrden(b.dias);
+        if (minA === minB) return 0;
+        return minA < minB ? -1 : 1;
       });
     }
     if (activeMaterialTab === "todos") return list;
     return list.filter((m) => m.id_material === activeMaterialTab);
-  }, [report, activeMaterialTab, filterSoloRiesgo]);
+  }, [report, activeMaterialTab, filterSoloRiesgo, diasRojoActual]);
 
   const kpis = useMemo(() => {
     if (!report) {
@@ -725,7 +768,17 @@ export function RundownVivo() {
   } | null>(null);
   const [savingProdCell, setSavingProdCell] = useState(false);
 
-  const handleSaveProdCell = async (idMaterial: string, fecha: string, newValStr: string) => {
+  const prodCellCerradaRef = useRef(false);
+
+  const handleSaveProdCell = async (
+    idMaterial: string,
+    fecha: string,
+    newValStr: string,
+    usoActual: number,
+    esManual: boolean
+  ) => {
+    if (prodCellCerradaRef.current) return;
+    prodCellCerradaRef.current = true;
     setEditingProdCell(null);
     const trimmed = newValStr.trim();
     const numVal = trimmed === "" ? null : Number(trimmed);
@@ -733,6 +786,7 @@ export function RundownVivo() {
       toast.error("Ingrese una cantidad válida mayor o igual a 0");
       return;
     }
+    if (numVal === null ? !esManual : numVal === usoActual) return;
 
     setSavingProdCell(true);
     try {
@@ -743,12 +797,12 @@ export function RundownVivo() {
       });
       toast.success(
         numVal === null
-          ? `Producción restaurada al cálculo automático (${fecha})`
-          : `Producción manual actualizada para ${fecha}`
+          ? `Consumo restaurado al cálculo automático (${fecha})`
+          : `Consumo manual actualizado para ${fecha}`
       );
       await fetchRundown(true);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Error al actualizar producción del día");
+      toast.error(err instanceof Error ? err.message : "Error al actualizar el consumo del día");
     } finally {
       setSavingProdCell(false);
     }
@@ -911,74 +965,27 @@ export function RundownVivo() {
     setDraggedPedido(null);
     setDragOverCell(null);
 
-    // Optimistic UI update immediately in memory
+    setMaterialesRecalculando((prev) => new Set(prev).add(id_material));
     setReport((prevReport) => {
       if (!prevReport) return prevReport;
       return {
         ...prevReport,
         materiales: prevReport.materiales.map((m) => {
           if (m.id_material !== id_material) return m;
-          const newDias = m.dias.map((d) => {
-            let pMar = d.plan_maritimo;
-            let pAer = d.pedidos_aereos;
-            let pLoc = d.entregas_locales || 0;
-
-            if (d.fecha === fecha_origen) {
-              if (tipo_via === "Local") {
-                pLoc = Math.max(0, pLoc - cantidad);
-              } else {
-                const subMar = Math.min(pMar, cantidad);
-                pMar -= subMar;
-                const rem = cantidad - subMar;
-                if (rem > 0) pAer = Math.max(0, pAer - rem);
-              }
+          const dias = m.dias.map((d) => {
+            const esOrigen = d.fecha === fecha_origen;
+            const esDestino = d.fecha === targetFecha;
+            if (!esOrigen && !esDestino) return d;
+            const signo = esDestino ? cantidad : -cantidad;
+            if (tipo_via === "Local") {
+              return { ...d, entregas_locales: Math.max(0, (d.entregas_locales || 0) + signo) };
             }
-            if (d.fecha === targetFecha) {
-              if (tipo_via === "Aereo") {
-                pAer += cantidad;
-              } else if (tipo_via === "Local") {
-                pLoc += cantidad;
-              } else {
-                pMar += cantidad;
-              }
+            if (tipo_via === "Aereo") {
+              return { ...d, pedidos_aereos: Math.max(0, d.pedidos_aereos + signo) };
             }
-            return {
-              ...d,
-              plan_maritimo: pMar,
-              pedidos_aereos: pAer,
-              entregas_locales: pLoc,
-            };
+            return { ...d, plan_maritimo: Math.max(0, d.plan_maritimo + signo) };
           });
-
-          let runningStock = alcance === "planta" ? m.stock_inicial_planta : m.stock_inicial_total;
-          let lastDiasCob = 0;
-          const recalculatedDias = newDias.map((d) => {
-            if (d.tiene_ajuste) {
-              runningStock = d.stock_final;
-            } else {
-              runningStock = Math.round(
-                runningStock - d.uso + (d.plan_maritimo + d.pedidos_aereos + d.entregas_locales) - d.ajuste_scrap
-              );
-            }
-            let diasCob = 0;
-            if (d.uso > 0) {
-              diasCob = Math.round((runningStock / d.uso) * 100) / 100;
-              lastDiasCob = diasCob;
-            } else if (runningStock > 0) {
-              diasCob = lastDiasCob;
-            }
-            return {
-              ...d,
-              stock_final: runningStock,
-              dias_cobertura: diasCob,
-              alerta_quiebre: diasCob < 5 || runningStock <= 0,
-            };
-          });
-
-          return {
-            ...m,
-            dias: recalculatedDias,
-          };
+          return { ...m, dias };
         }),
       };
     });
@@ -1000,6 +1007,11 @@ export function RundownVivo() {
       toast.error(err instanceof Error ? err.message : "Error al desplazar pedido");
       await fetchRundown(true);
     } finally {
+      setMaterialesRecalculando((prev) => {
+        const next = new Set(prev);
+        next.delete(id_material);
+        return next;
+      });
       requestAnimationFrame(() => {
         if (tableContainerRef.current && currentScrollX > 0) {
           tableContainerRef.current.scrollLeft = currentScrollX;
@@ -1016,7 +1028,8 @@ export function RundownVivo() {
 
   const handleOpenStockModal = (mat: RundownMaterialGrid, targetFecha?: string) => {
     if (!report) return;
-    const fechaToUse = targetFecha || report.columnas_fechas[0] || "";
+    const primeraFecha = report.columnas_fechas[0];
+    const fechaToUse = targetFecha || (primeraFecha ? diaAnteriorISO(primeraFecha) : "");
     const dayCell = mat.dias.find((d) => d.fecha === fechaToUse);
     const initialVal = dayCell
       ? Math.round(dayCell.stock_final)
@@ -1024,7 +1037,7 @@ export function RundownVivo() {
         ? Math.round(mat.stock_inicial_planta)
         : Math.round(mat.stock_inicial_total);
 
-    const isDepPlanta = Boolean(activeSupplier?.deposito_en_planta);
+    const isDepPlanta = mat.deposito_en_planta;
     const provId = mat.id_proveedor || report.id_proveedor;
 
     let initPlanta = 0;
@@ -1590,14 +1603,14 @@ export function RundownVivo() {
                 <span>Rundown TBAR</span>
               </button>
             </div>
-            {activeSupplier?.deposito_en_planta && (
+            {hayDepositoEnPlanta && (
               <Badge className="bg-blue-50 text-blue-700 border-blue-200 text-[11px] font-medium py-0.5">
                 Depósito en Planta (Stock Unificado)
               </Badge>
             )}
           </div>
           <p className="text-xs text-slate-500">
-            {activeSupplier?.deposito_en_planta
+            {hayDepositoEnPlanta
               ? "Depósito unificado en Planta: el inventario y consumos aplican directamente en planta sin stock intermedio CL2."
               : alcance === "planta"
                 ? "Rundown Warehouse / CL2: Planificación para abastecimiento y seguimiento de inventario operativo en planta y reposición desde CL2."
@@ -2024,7 +2037,11 @@ export function RundownVivo() {
                 </div>
               ) : (
                 filteredMaterials.map((mat, idx) => (
-                  <div key={mat.id_material} className={`p-0 ${idx > 0 ? "border-t-4 border-[oklch(0.59_0_0)]" : ""}`}>
+                  <div
+                    key={mat.id_material}
+                    className={`p-0 transition-opacity ${idx > 0 ? "border-t-4 border-[oklch(0.59_0_0)]" : ""} ${materialesRecalculando.has(mat.id_material) ? "opacity-60 pointer-events-none" : ""}`}
+                    aria-busy={materialesRecalculando.has(mat.id_material)}
+                  >
                     <div className="bg-[oklch(0.59_0_0)] border-b border-[oklch(0.50_0_0)]">
                       <div className="sticky left-0 z-20 px-4 py-2 flex items-center gap-3 w-fit bg-[oklch(0.59_0_0)] border-r border-[oklch(0.50_0_0)] shadow-xs">
                         <span className="font-mono text-base font-bold text-white tracking-wide">
@@ -2051,7 +2068,7 @@ export function RundownVivo() {
                           size="sm"
                           onClick={() => handleOpenStockModal(mat)}
                           className="h-7 text-xs flex items-center gap-1 text-slate-800 border border-slate-300 bg-white/95 hover:bg-white shadow-xs font-medium"
-                          title="Ajustar stock inicial"
+                          title="Ajustar stock inicial (cierre del día anterior al primer día)"
                         >
                           <Edit3 className="w-3 h-3 text-slate-500" />
                           <span>Editar Stock</span>
@@ -2095,7 +2112,7 @@ export function RundownVivo() {
                         <tr className="hover:bg-slate-50/50">
                           <td className="sticky left-0 z-10 bg-white font-medium text-slate-600 px-3 py-1.5 border-r border-slate-200 flex items-center gap-1.5">
                             <span className="w-2 h-2 rounded-full bg-slate-300" />
-                            <span>Producción</span>
+                            <span>Consumo (material)</span>
                           </td>
                           {mat.dias.map((d) => {
                             const isEditingProd =
@@ -2105,21 +2122,22 @@ export function RundownVivo() {
                               <td
                                 key={d.fecha}
                                 className={`px-1 py-1 text-center font-mono border-r border-slate-100 cursor-pointer transition-colors ${
-                                  d.tiene_consumo_manual
+                                  Boolean(d.tiene_consumo_manual)
                                     ? "bg-amber-50/70 hover:bg-amber-100/70 text-amber-900 font-bold"
                                     : "text-slate-700 hover:bg-indigo-50/60"
                                 }`}
                                 title={
-                                  d.tiene_consumo_manual
-                                    ? "Producción/consumo editado manualmente (sin scrap). Clic para editar o vaciar para restaurar automático."
-                                    : "Clic para editar producción/consumo real del día"
+                                  Boolean(d.tiene_consumo_manual)
+                                    ? "Consumo editado manualmente. Clic para editar o vaciar para restaurar automático."
+                                    : "Clic para editar el consumo del material del día"
                                 }
                                 onClick={() => {
                                   if (!isEditingProd && !savingProdCell) {
+                                    prodCellCerradaRef.current = false;
                                     setEditingProdCell({
                                       idMaterial: mat.id_material,
                                       fecha: d.fecha,
-                                      value: String(d.produccion_vehiculos || 0),
+                                      value: String(d.uso),
                                     });
                                   }
                                 }}
@@ -2141,7 +2159,9 @@ export function RundownVivo() {
                                       handleSaveProdCell(
                                         mat.id_material,
                                         d.fecha,
-                                        editingProdCell.value
+                                        editingProdCell.value,
+                                        d.uso,
+                                        Boolean(d.tiene_consumo_manual)
                                       )
                                     }
                                     onKeyDown={(e) => {
@@ -2149,16 +2169,19 @@ export function RundownVivo() {
                                         handleSaveProdCell(
                                           mat.id_material,
                                           d.fecha,
-                                          editingProdCell.value
+                                          editingProdCell.value,
+                                          d.uso,
+                                          Boolean(d.tiene_consumo_manual)
                                         );
                                       } else if (e.key === "Escape") {
+                                        prodCellCerradaRef.current = true;
                                         setEditingProdCell(null);
                                       }
                                     }}
                                     className="w-16 text-center text-xs font-mono font-bold border border-indigo-400 rounded px-1 py-0.5 bg-white text-indigo-900 focus:outline-none focus:ring-1 focus:ring-indigo-500"
                                   />
-                                ) : d.produccion_vehiculos > 0 || d.tiene_consumo_manual ? (
-                                  d.produccion_vehiculos.toLocaleString()
+                                ) : d.uso > 0 || d.tiene_consumo_manual ? (
+                                  d.uso.toLocaleString(undefined, { maximumFractionDigits: 1 })
                                 ) : (
                                   "—"
                                 )}
@@ -2196,7 +2219,7 @@ export function RundownVivo() {
                               <span>Pedido</span>
                             </td>
                             {mat.dias.map((d) => {
-                              const isPlantaOnly = report.deposito_en_planta;
+                              const isPlantaOnly = mat.deposito_en_planta;
                               const pedidoVal = isPlantaOnly
                                 ? ((d.plan_maritimo || 0) + (d.pedidos_aereos || 0) + (d.entregas_locales || 0))
                                 : (d.entregas_locales || 0);
@@ -2611,15 +2634,29 @@ export function RundownVivo() {
                           })}
                         </tr>
 
+                        <tr className="hover:bg-slate-50/50">
+                          <td className="sticky left-0 z-10 bg-white font-medium text-slate-600 px-3 py-1.5 border-r border-slate-200">
+                            Stock inicial
+                          </td>
+                          {mat.dias.map((d, i) => (
+                            <td
+                              key={d.fecha}
+                              className="px-2 py-1.5 text-center font-mono text-xs text-slate-600 border-r border-slate-100"
+                            >
+                              {Math.round(i === 0 ? mat.stock_inicial : mat.dias[i - 1].stock_final).toLocaleString("es-AR")}
+                            </td>
+                          ))}
+                        </tr>
+
                         <tr className="bg-slate-100/60 font-semibold border-t border-b border-slate-200">
                           <td className="sticky left-0 z-10 bg-slate-100 font-bold text-slate-900 px-3 py-2 border-r border-slate-200">
-                            Stock Proyectado
+                            Stock final
                           </td>
                           {mat.dias.map((d) => (
                             <td
                               key={d.fecha}
                               onClick={() => handleOpenStockModal(mat, d.fecha)}
-                              title={`Clic para editar o cargar conteo físico en ${d.fecha}`}
+                              title={`Stock al cierre del ${formatFechaCorta(d.fecha)}. Clic para editar o cargar conteo físico`}
                               className={`px-2 py-2 text-center font-mono text-xs border-r border-slate-200 cursor-pointer transition-colors hover:ring-2 hover:ring-blue-500/50 ${d.tiene_ajuste
                                   ? "ring-1 ring-blue-500 bg-blue-50/60 font-black text-blue-900"
                                   : d.stock_final <= 0
@@ -2648,12 +2685,12 @@ export function RundownVivo() {
                           {mat.dias.map((d) => {
                             const cellId = `cell-risk-${mat.id_material}-${d.fecha}`;
                             const isHighlighted = highlightedRiskId === cellId;
-                            const isCritical = d.alerta_quiebre || d.dias_cobertura < diasRojoActual;
+                            const isCritical = esCeldaCritica(d, diasRojoActual);
 
                             let badgeClass = "bg-emerald-100 text-emerald-800 border-emerald-300";
                             if (isCritical) {
                               badgeClass = "bg-red-600 text-white font-bold animate-pulse";
-                            } else if (d.dias_cobertura <= diasAmarilloActual) {
+                            } else if (d.dias_cobertura !== null && d.dias_cobertura <= diasAmarilloActual) {
                               badgeClass = "bg-amber-100 text-amber-800 border-amber-300 font-semibold";
                             }
                             return (
@@ -2666,7 +2703,7 @@ export function RundownVivo() {
                                   }`}
                               >
                                 <span className={`inline-block px-1.5 py-0.5 rounded text-[11px] font-mono border ${badgeClass}`}>
-                                  {d.dias_cobertura >= 900 ? "—" : `${d.dias_cobertura.toFixed(1)}d`}
+                                  {d.dias_cobertura === null || d.dias_cobertura >= 900 ? "—" : `${d.dias_cobertura.toFixed(1)}d`}
                                 </span>
                               </td>
                             );
@@ -3588,7 +3625,7 @@ export function RundownVivo() {
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <Edit3 className="w-5 h-5 text-blue-600" />
-              <span>Ajustar Stock / Conteo Físico</span>
+              <span>Stock al cierre del {formatFechaCorta(stockForm.fecha)}</span>
             </DialogTitle>
           </DialogHeader>
 
@@ -3615,12 +3652,17 @@ export function RundownVivo() {
                     onValueChange={(val) => {
                       const mat = report?.materiales.find((m) => m.id_parametro === stockForm.id_parametro);
                       const dayCell = mat?.dias.find((d) => d.fecha === val);
+                      const esApertura = !dayCell && mat !== undefined && val === fechaApertura;
                       const curPlanta = dayCell?.stock_planta !== undefined
                         ? Math.round(dayCell.stock_planta)
-                        : Math.round(stockForm.stock_planta);
+                        : esApertura
+                          ? Math.round(mat.stock_inicial_planta)
+                          : Math.round(stockForm.stock_planta);
                       const curCl2 = dayCell?.stock_cl2 !== undefined
                         ? Math.round(dayCell.stock_cl2)
-                        : Math.round(stockForm.stock_cl2);
+                        : esApertura
+                          ? Math.max(0, Math.round(mat.stock_inicial_total - mat.stock_inicial_planta))
+                          : Math.round(stockForm.stock_cl2);
                       const valForDay = Math.round(curPlanta + curCl2);
                       setStockForm({
                         ...stockForm,
@@ -3635,13 +3677,13 @@ export function RundownVivo() {
                       <SelectValue placeholder="Seleccione fecha" />
                     </SelectTrigger>
                     <SelectContent className="max-h-56">
-                      {report?.columnas_fechas.map((f) => {
+                      {fechasStock.map((f) => {
                         const mat = report?.materiales.find((m) => m.id_parametro === stockForm.id_parametro);
                         const dayCell = mat?.dias.find((d) => d.fecha === f);
                         const fechaFmt = f.split("-").reverse().join("/");
                         return (
                           <SelectItem key={f} value={f} className="text-xs font-mono">
-                            {fechaFmt} ({dayCell?.dia_nombre || ""})
+                            {fechaFmt} ({dayCell?.dia_nombre || "cierre previo"})
                           </SelectItem>
                         );
                       })}
@@ -3704,9 +3746,16 @@ export function RundownVivo() {
                     onValueChange={(val) => {
                       const mat = report?.materiales.find((m) => m.id_parametro === stockForm.id_parametro);
                       const dayCell = mat?.dias.find((d) => d.fecha === val);
+                      const aperturaVal = mat
+                        ? Math.round(alcance === "planta" ? mat.stock_inicial_planta : mat.stock_inicial_total)
+                        : Math.round(stockForm.stock_inicial);
                       const curPlanta = dayCell?.stock_planta !== undefined
                         ? Math.round(dayCell.stock_planta)
-                        : (dayCell ? Math.round(dayCell.stock_final) : Math.round(stockForm.stock_inicial));
+                        : dayCell
+                          ? Math.round(dayCell.stock_final)
+                          : val === fechaApertura
+                            ? aperturaVal
+                            : Math.round(stockForm.stock_inicial);
                       setStockForm({
                         ...stockForm,
                         fecha: val,
@@ -3719,13 +3768,13 @@ export function RundownVivo() {
                       <SelectValue placeholder="Seleccione fecha" />
                     </SelectTrigger>
                     <SelectContent className="max-h-56">
-                      {report?.columnas_fechas.map((f) => {
+                      {fechasStock.map((f) => {
                         const mat = report?.materiales.find((m) => m.id_parametro === stockForm.id_parametro);
                         const dayCell = mat?.dias.find((d) => d.fecha === f);
                         const fechaFmt = f.split("-").reverse().join("/");
                         return (
                           <SelectItem key={f} value={f} className="text-xs font-mono">
-                            {fechaFmt} ({dayCell?.dia_nombre || ""})
+                            {fechaFmt} ({dayCell?.dia_nombre || "cierre previo"})
                           </SelectItem>
                         );
                       })}
@@ -3760,7 +3809,7 @@ export function RundownVivo() {
             </div>
 
             <p className="text-[11px] bg-blue-50/80 p-2.5 rounded-lg border border-blue-100 text-blue-900 leading-relaxed">
-              El valor ingresado se toma como el <strong>stock real definitivo</strong> para la fecha <strong>{stockForm.fecha}</strong> (fijando el valor final de ese día y calculando el desvío contra el teórico). A partir del día siguiente se reanuda el encadenamiento restando consumos y sumando ingresos.
+              El valor ingresado se toma como el <strong>stock real al cierre</strong> del <strong>{formatFechaCorta(stockForm.fecha)}</strong> (fijando el valor final de ese día y calculando el desvío contra el teórico). A partir del día siguiente se reanuda el encadenamiento restando consumos y sumando ingresos.
             </p>
           </div>
 

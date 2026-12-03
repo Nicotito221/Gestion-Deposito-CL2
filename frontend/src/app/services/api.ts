@@ -474,7 +474,7 @@ export interface RundownDayCell {
   stock_final: number;
   stock_planta?: number;
   stock_cl2?: number;
-  dias_cobertura: number;
+  dias_cobertura: number | null;
   alerta_quiebre: boolean;
   tiene_ajuste?: boolean;
   desvio_ajuste?: number;
@@ -489,6 +489,7 @@ export interface RundownMaterialGrid {
   lote_mts: number | null;
   tipo_empaque?: string;
   scrap_porcentaje: number;
+  deposito_en_planta: boolean;
   stock_inicial: number;
   stock_inicial_planta: number;
   stock_inicial_total: number;

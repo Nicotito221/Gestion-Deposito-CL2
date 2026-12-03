@@ -16,3 +16,16 @@
 - [ ] El listado muestra fecha estimada y vía; el detalle muestra Facturada / Recibida / Faltante.
 - [ ] Recibir 98 de 100: el modal aclara que la recepción cierra el ingreso; el estado queda "Recibido incompleto", faltante 2 y el rundown muestra 98 confirmados en la fecha de llegada, sin planificado.
 - [ ] Eliminar el ingreso: desaparecen los arribos de `TEST-9A` y el stock vuelve al valor inicial.
+
+## Tarea 11: grilla, stock y semaforo
+
+- [ ] Un mes sin volumen muestra "—" en Días de Cobertura y ninguna alerta ni pulso rojo.
+- [ ] En vista Planta, un DOH de 2 no sale rojo; solo stock final <= 0 o DOH < 1.
+- [ ] Entrar y salir de la celda de consumo sin cambiar el valor no genera un PUT (pestaña Network); Escape tampoco.
+- [ ] La celda de consumo se precarga con el uso del día; cambiar el valor y salir guarda; vaciar una celda manual la restaura.
+- [ ] "Editar Stock" propone la fecha del día anterior al primer día del mes, con título "Stock al cierre del dd/mm/aaaa" y el stock inicial del mes.
+- [ ] Editar el stock de un día mantiene esa fecha y el mismo título; la fila "Stock inicial" del día siguiente muestra el stock final cargado.
+- [ ] La fila "Stock inicial" muestra en el día 1 el stock inicial del mes y luego el stock final del día anterior.
+- [ ] En modo TODOS, un material con depósito en planta no muestra desglose CL2 y otro sin esa marca sí.
+- [ ] Mover un pedido arrastrando mantiene la misma vía en origen y destino, y el material queda atenuado hasta que llega el recálculo del servidor.
+- [ ] Con un período inexistente en la URL/estado, se selecciona el mes firme (o el primero) en lugar del mes calendario.
