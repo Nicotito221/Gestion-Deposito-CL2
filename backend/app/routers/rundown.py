@@ -193,12 +193,13 @@ def get_calendario(
     return service.get_calendario_mes(anio, mes)
 
 
-@router.put("/calendario", dependencies=[Depends(require_planta)])
+@router.put("/calendario")
 def save_calendario(
     data: RundownCalendarioMesSave,
+    token_data: dict = Depends(require_planta),
     service: RundownService = Depends(get_rundown_service),
 ):
-    service.save_calendario_mes(data)
+    service.save_calendario_mes(data, id_usuario=id_usuario_de(token_data))
     return {"mensaje": f"Calendario productivo para {data.anio}-{data.mes:02d} guardado exitosamente"}
 
 
@@ -234,68 +235,77 @@ def delete_periodo_proyeccion(
     return {"mensaje": "Mes de proyección eliminado del horizonte extendido"}
 
 
-@router.post("/transito", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_planta)])
+@router.post("/transito", status_code=status.HTTP_201_CREATED)
 def add_transito(
     data: RundownTransitoCreate,
+    token_data: dict = Depends(require_planta),
     service: RundownService = Depends(get_rundown_service),
 ):
-    new_id = service.add_transito(data)
+    new_id = service.add_transito(data, id_usuario=id_usuario_de(token_data))
     return {"id_transito": new_id, "mensaje": "Arribo en tránsito registrado exitosamente"}
 
 
-@router.put("/ingreso-dia", dependencies=[Depends(require_planta)])
+@router.put("/ingreso-dia")
 def upsert_ingreso_dia(
     data: RundownIngresoDiaUpdate,
+    token_data: dict = Depends(require_planta),
     service: RundownService = Depends(get_rundown_service),
 ):
-    service.upsert_ingreso_dia(data)
+    service.upsert_ingreso_dia(data, id_usuario=id_usuario_de(token_data))
     return {"mensaje": "Ingreso actualizado exitosamente"}
 
 
-@router.put("/consumo-dia", dependencies=[Depends(require_planta)])
+@router.put("/consumo-dia")
 def upsert_consumo_dia(
     data: RundownConsumoDiaUpdate,
+    token_data: dict = Depends(require_planta),
     service: RundownService = Depends(get_rundown_service),
 ):
-    service.upsert_consumo_dia(data)
+    service.upsert_consumo_dia(data, id_usuario=id_usuario_de(token_data))
     return {"mensaje": f"Producción/consumo de {data.id_material} para {data.fecha} actualizado correctamente"}
 
 
-@router.delete("/transito/{id_transito}", dependencies=[Depends(require_planta)])
+@router.delete("/transito/{id_transito}")
 def delete_transito(
     id_transito: int,
+    token_data: dict = Depends(require_planta),
     service: RundownService = Depends(get_rundown_service),
 ):
-    service.delete_transito(id_transito)
+    service.delete_transito(id_transito, id_usuario=id_usuario_de(token_data))
     return {"mensaje": f"Tránsito {id_transito} eliminado"}
 
 
-@router.put("/stock-inicial", dependencies=[Depends(require_planta)])
+@router.put("/stock-inicial")
 def update_stock_inicial(
     data: RundownStockInicialUpdate,
+    token_data: dict = Depends(require_planta),
     service: RundownService = Depends(get_rundown_service),
 ):
-    service.update_stock_inicial(data.id_parametro, data.stock_inicial, data.tipo_stock, data.fecha)
+    service.update_stock_inicial(
+        data.id_parametro, data.stock_inicial, data.tipo_stock, data.fecha, id_usuario=id_usuario_de(token_data)
+    )
     return {"mensaje": f"Stock inicial ({data.tipo_stock}) actualizado correctamente"}
 
 
-@router.put("/stock-ajuste", dependencies=[Depends(require_planta)])
+@router.put("/stock-ajuste")
 def update_stock_ajuste(
     data: RundownStockAjusteUpdate,
+    token_data: dict = Depends(require_planta),
     service: RundownService = Depends(get_rundown_service),
 ):
-    service.upsert_stock_ajuste(data)
+    service.upsert_stock_ajuste(data, id_usuario=id_usuario_de(token_data))
     return {"mensaje": f"Stock ({data.tipo_stock}) para la fecha {data.fecha} actualizado correctamente"}
 
 
-@router.delete("/stock-ajuste", dependencies=[Depends(require_planta)])
+@router.delete("/stock-ajuste")
 def delete_stock_ajuste(
     id_parametro: int = Query(...),
     fecha: date = Query(...),
     tipo_stock: Literal["total", "planta"] = Query("total"),
+    token_data: dict = Depends(require_planta),
     service: RundownService = Depends(get_rundown_service),
 ):
-    service.delete_stock_ajuste(id_parametro, fecha, tipo_stock)
+    service.delete_stock_ajuste(id_parametro, fecha, tipo_stock, id_usuario=id_usuario_de(token_data))
     return {"mensaje": f"Ajuste de stock ({tipo_stock}) para la fecha {fecha} eliminado correctamente"}
 
 

@@ -5,11 +5,14 @@ import pyodbc
 
 from app.core.config import get_db_connection
 from app.core.time import get_argentina_now, get_argentina_today
+from app.repositories.auditoria_repository import AuditoriaRepository
+from app.services.auditoria_detalle import construir_detalle
 
 
 class StockRepository:
     def __init__(self, connection_factory=get_db_connection) -> None:
         self._get_connection = connection_factory
+        self._auditoria = AuditoriaRepository()
 
     def get_stock_deposito_paginated(
         self,
@@ -280,6 +283,8 @@ class StockRepository:
 
             dep_en_planta = mat_info["deposito_en_planta"]
             ant_total = mat_info["stock_total"]
+            planta_anterior = mat_info["stock_planta"]
+            cl2_anterior = mat_info["stock_cl2"]
             user_id = id_usuario
             if not user_id:
                 cursor.execute("SELECT TOP 1 id_usuario FROM dbo.usuario WHERE activo = 1 ORDER BY id_usuario ASC")
@@ -455,6 +460,20 @@ class StockRepository:
                             (cur_planta, cur_total, cur_total, rpm_id),
                         )
 
+            self._auditoria.registrar_evento(
+                "stock",
+                id_material,
+                "ajuste",
+                user_id,
+                construir_detalle({
+                    "planta_anterior": planta_anterior,
+                    "planta_nueva": mat_info["stock_planta"],
+                    "cl2_anterior": cl2_anterior,
+                    "cl2_nuevo": mat_info["stock_cl2"],
+                    "observacion": observacion,
+                }),
+                cursor=cursor,
+            )
             conn.commit()
             return {
                 "id_material": id_material,

@@ -3486,6 +3486,50 @@ export async function getAuditoriaPedidos(params?: {
   return res.json();
 }
 
+export interface EventoAuditoria {
+  id_evento: number;
+  fecha: string | null;
+  entidad: string;
+  id_entidad: string | null;
+  tipo_evento: string;
+  usuario: string;
+  detalle: string;
+}
+
+export interface EventosAuditoriaResponse {
+  items: EventoAuditoria[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export async function getAuditoriaEventos(params: {
+  entidad?: string;
+  id_entidad?: string;
+  desde?: string;
+  hasta?: string;
+  page?: number;
+  page_size?: number;
+}): Promise<EventosAuditoriaResponse> {
+  const query = new URLSearchParams();
+  if (params.entidad) query.append("entidad", params.entidad);
+  if (params.id_entidad) query.append("id_entidad", params.id_entidad);
+  if (params.desde) query.append("desde", params.desde);
+  if (params.hasta) query.append("hasta", params.hasta);
+  if (params.page) query.append("page", String(params.page));
+  if (params.page_size) query.append("page_size", String(params.page_size));
+
+  const qs = query.toString();
+  const res = await apiFetch(`${API_BASE_URL}/api/auditoria/eventos${qs ? `?${qs}` : ""}`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Error al obtener los movimientos");
+  }
+  return res.json();
+}
+
 
 
 

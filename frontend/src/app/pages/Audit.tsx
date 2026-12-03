@@ -32,7 +32,13 @@ import {
   Loader2,
   RefreshCw,
 } from "lucide-react";
-import { getAuditoriaPedidos, TraceOrder, TraceEvent } from "../services/api";
+import {
+  getAuditoriaEventos,
+  getAuditoriaPedidos,
+  EventoAuditoria,
+  TraceOrder,
+  TraceEvent,
+} from "../services/api";
 
 const typeConfig: Record<TraceEvent["type"], { icon: React.ReactNode; color: string; bg: string }> = {
   solicitud: { icon: <FileText className="w-4 h-4" />, color: "text-slate-600", bg: "bg-slate-100" },
@@ -52,6 +58,173 @@ const statusConfig: Record<string, { label: string; color: string }> = {
 };
 
 const LIMITE_AUDITORIA = 500;
+const TAMANIO_PAGINA_MOVIMIENTOS = 50;
+
+const ENTIDADES_MOVIMIENTOS: { value: string; label: string }[] = [
+  { value: "all", label: "Todas las entidades" },
+  { value: "ingreso", label: "Ingresos" },
+  { value: "arribo", label: "Arribos" },
+  { value: "stock", label: "Stock" },
+  { value: "rundown", label: "Rundown" },
+  { value: "calendario", label: "Calendario" },
+  { value: "produccion", label: "Plan de producción" },
+  { value: "conteo", label: "Conteos" },
+  { value: "pedido", label: "Pedidos" },
+];
+
+function formatearFechaEvento(fecha: string | null): string {
+  if (!fecha) return "";
+  const d = new Date(fecha);
+  return Number.isNaN(d.getTime()) ? fecha : d.toLocaleString("es-AR");
+}
+
+function Movimientos() {
+  const [entidad, setEntidad] = useState("all");
+  const [idEntidad, setIdEntidad] = useState("");
+  const [desde, setDesde] = useState("");
+  const [hasta, setHasta] = useState("");
+  const [page, setPage] = useState(1);
+  const [items, setItems] = useState<EventoAuditoria[]>([]);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const totalPaginas = Math.max(1, Math.ceil(total / TAMANIO_PAGINA_MOVIMIENTOS));
+
+  const cargar = useCallback(async () => {
+    try {
+      setLoading(true);
+      setError(null);
+      const res = await getAuditoriaEventos({
+        entidad: entidad === "all" ? undefined : entidad,
+        id_entidad: idEntidad.trim() || undefined,
+        desde: desde || undefined,
+        hasta: hasta || undefined,
+        page,
+        page_size: TAMANIO_PAGINA_MOVIMIENTOS,
+      });
+      setItems(res.items);
+      setTotal(res.total);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Error al cargar los movimientos");
+    } finally {
+      setLoading(false);
+    }
+  }, [entidad, idEntidad, desde, hasta, page]);
+
+  useEffect(() => {
+    cargar();
+  }, [cargar]);
+
+  const cambiarFiltro = (aplicar: () => void) => {
+    aplicar();
+    setPage(1);
+  };
+
+  return (
+    <>
+      <Card className="mb-4">
+        <CardContent className="pt-6">
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+            <Select value={entidad} onValueChange={(v) => cambiarFiltro(() => setEntidad(v))}>
+              <SelectTrigger>
+                <SelectValue placeholder="Entidad" />
+              </SelectTrigger>
+              <SelectContent>
+                {ENTIDADES_MOVIMIENTOS.map((e) => (
+                  <SelectItem key={e.value} value={e.value}>
+                    {e.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Input
+              placeholder="ID (material, ingreso, mes...)"
+              value={idEntidad}
+              onChange={(e) => cambiarFiltro(() => setIdEntidad(e.target.value))}
+            />
+            <Input type="date" value={desde} onChange={(e) => cambiarFiltro(() => setDesde(e.target.value))} />
+            <Input type="date" value={hasta} onChange={(e) => cambiarFiltro(() => setHasta(e.target.value))} />
+          </div>
+        </CardContent>
+      </Card>
+
+      {error && (
+        <Card className="mb-4 border-red-200 bg-red-50 text-red-700">
+          <CardContent className="pt-4 pb-4 flex items-center gap-3">
+            <AlertCircle className="w-5 h-5 flex-shrink-0" />
+            <p className="text-sm font-medium">{error}</p>
+          </CardContent>
+        </Card>
+      )}
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-slate-900 flex items-center gap-2">
+            Movimientos ({total} registros)
+            {loading && <Loader2 className="w-4 h-4 animate-spin text-slate-400" />}
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          {items.length === 0 && !loading ? (
+            <div className="py-8 text-center text-slate-500">
+              <p className="text-sm">No hay movimientos que coincidan con los filtros.</p>
+            </div>
+          ) : (
+            <div className="border rounded-lg overflow-hidden">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Fecha y hora</TableHead>
+                    <TableHead>Usuario</TableHead>
+                    <TableHead>Entidad</TableHead>
+                    <TableHead>ID</TableHead>
+                    <TableHead>Evento</TableHead>
+                    <TableHead>Detalle</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {items.map((ev) => (
+                    <TableRow key={ev.id_evento}>
+                      <TableCell className="font-mono text-xs text-slate-600 whitespace-nowrap">
+                        {formatearFechaEvento(ev.fecha)}
+                      </TableCell>
+                      <TableCell className="text-slate-700 text-xs whitespace-nowrap">{ev.usuario}</TableCell>
+                      <TableCell className="text-xs text-slate-600 whitespace-nowrap">{ev.entidad}</TableCell>
+                      <TableCell className="font-mono text-xs whitespace-nowrap">{ev.id_entidad}</TableCell>
+                      <TableCell>
+                        <Badge variant="outline" className="text-xs whitespace-nowrap">
+                          {ev.tipo_evento}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="text-slate-500 text-xs max-w-md break-words">{ev.detalle}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          )}
+          <div className="flex items-center justify-end gap-3 mt-4">
+            <span className="text-xs text-slate-500">
+              Página {page} de {totalPaginas}
+            </span>
+            <Button variant="outline" size="sm" disabled={page <= 1 || loading} onClick={() => setPage((p) => p - 1)}>
+              Anterior
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={page >= totalPaginas || loading}
+              onClick={() => setPage((p) => p + 1)}
+            >
+              Siguiente
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+    </>
+  );
+}
 
 export function Audit() {
   const [orders, setOrders] = useState<TraceOrder[]>([]);
@@ -62,7 +235,7 @@ export function Audit() {
   const [sectorFilter, setSectorFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
   const [expandedOrder, setExpandedOrder] = useState<string | null>(null);
-  const [view, setView] = useState<"trace" | "log">("trace");
+  const [view, setView] = useState<"trace" | "log" | "movimientos">("trace");
 
   const [logSearch, setLogSearch] = useState("");
   const [logFilter, setLogFilter] = useState("all");
@@ -166,6 +339,12 @@ export function Audit() {
         >
           Log de auditoría
         </Button>
+        <Button
+          variant={view === "movimientos" ? "default" : "outline"}
+          onClick={() => setView("movimientos")}
+        >
+          Movimientos
+        </Button>
       </div>
 
       {error && (
@@ -177,7 +356,9 @@ export function Audit() {
         </Card>
       )}
 
-      {loading && orders.length === 0 ? (
+      {view === "movimientos" ? (
+        <Movimientos />
+      ) : loading && orders.length === 0 ? (
         <div className="flex flex-col items-center justify-center p-12 text-slate-500">
           <Loader2 className="w-8 h-8 animate-spin mb-3 text-slate-400" />
           <p className="text-sm">Cargando registros de trazabilidad...</p>

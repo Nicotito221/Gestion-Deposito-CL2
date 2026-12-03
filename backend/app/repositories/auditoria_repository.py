@@ -1,5 +1,5 @@
-from datetime import datetime
-from typing import Any, Dict, List, Optional
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional, Tuple
 import pyodbc
 
 from app.core.config import get_db_connection
@@ -28,6 +28,10 @@ class AuditoriaRepository:
 
         try:
             now = get_argentina_now()
+            if id_usuario is None:
+                cursor.execute("SELECT TOP 1 id_usuario FROM dbo.usuario WHERE activo = 1 ORDER BY id_usuario ASC")
+                fila = cursor.fetchone()
+                id_usuario = int(fila[0]) if fila else 1
             cursor.execute(
                 """
                 INSERT INTO dbo.auditoria (entidad, id_entidad, tipo_evento, id_usuario, fecha, detalle)
@@ -45,6 +49,66 @@ class AuditoriaRepository:
             if own_conn and conn:
                 cursor.close()
                 conn.close()
+
+    def get_eventos(
+        self,
+        entidad: Optional[str],
+        id_entidad: Optional[str],
+        desde: Optional[date],
+        hasta: Optional[date],
+        page: int,
+        page_size: int,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            condiciones = ["1=1"]
+            params: List[Any] = []
+            if entidad:
+                condiciones.append("a.entidad = ?")
+                params.append(entidad)
+            if id_entidad:
+                condiciones.append("a.id_entidad = ?")
+                params.append(id_entidad)
+            if desde:
+                condiciones.append("a.fecha >= ?")
+                params.append(datetime.combine(desde, datetime.min.time()))
+            if hasta:
+                condiciones.append("a.fecha < ?")
+                params.append(datetime.combine(hasta + timedelta(days=1), datetime.min.time()))
+            where_sql = " AND ".join(condiciones)
+
+            cursor.execute(f"SELECT COUNT(*) FROM dbo.auditoria a WHERE {where_sql}", params)
+            total = int(cursor.fetchone()[0])
+
+            cursor.execute(
+                f"""
+                SELECT a.id_evento, a.fecha, a.entidad, a.id_entidad, a.tipo_evento, a.detalle,
+                       u.nombre, u.apellido
+                FROM dbo.auditoria a
+                LEFT JOIN dbo.usuario u ON a.id_usuario = u.id_usuario
+                WHERE {where_sql}
+                ORDER BY a.fecha DESC, a.id_evento DESC
+                OFFSET ? ROWS FETCH NEXT ? ROWS ONLY
+                """,
+                [*params, (page - 1) * page_size, page_size],
+            )
+            items = [
+                {
+                    "id_evento": int(r[0]),
+                    "fecha": r[1],
+                    "entidad": str(r[2]),
+                    "id_entidad": str(r[3]) if r[3] is not None else None,
+                    "tipo_evento": str(r[4]),
+                    "detalle": str(r[5] or ""),
+                    "usuario": f"{r[6] or ''} {r[7] or ''}".strip() or "Sistema",
+                }
+                for r in cursor.fetchall()
+            ]
+            return items, total
+        finally:
+            cursor.close()
+            conn.close()
 
     def get_pedidos_trazabilidad(
         self,

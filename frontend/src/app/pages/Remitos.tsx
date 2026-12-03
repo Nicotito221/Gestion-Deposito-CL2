@@ -55,6 +55,7 @@ import { useAuth } from "../context/AuthContext";
 import {
   getIngresos,
   getIngresoById,
+  getAuditoriaEventos,
   createIngreso,
   confirmarRecepcionIngreso,
   deleteIngreso,
@@ -62,6 +63,7 @@ import {
   searchMaterialesCatalogo,
   parseInvoicePdf,
   type IngresoOut,
+  type EventoAuditoria,
   type IngresoCreate,
   type IngresoConfirmarRecepcion,
   type IngresoTipoVia,
@@ -185,6 +187,7 @@ export function Remitos() {
 
   const [detailModalOpen, setDetailModalOpen] = useState<boolean>(false);
   const [selectedDetail, setSelectedDetail] = useState<IngresoOut | null>(null);
+  const [eventosDetalle, setEventosDetalle] = useState<EventoAuditoria[]>([]);
 
   const proveedoresList = useMemo(() => {
     const list: { id_proveedor: number; nombre: string; deposito_en_planta?: boolean }[] = [];
@@ -442,7 +445,11 @@ export function Remitos() {
     try {
       const res = await getIngresoById(idIngreso);
       setSelectedDetail(res);
+      setEventosDetalle([]);
       setDetailModalOpen(true);
+      getAuditoriaEventos({ entidad: "ingreso", id_entidad: String(idIngreso), page_size: 50 })
+        .then((r) => setEventosDetalle([...r.items].reverse()))
+        .catch(() => setEventosDetalle([]));
     } catch {
       toast.error("Error al cargar detalle del comprobante");
     }
@@ -1400,6 +1407,28 @@ export function Remitos() {
                   </TableBody>
                 </Table>
               </div>
+
+              {eventosDetalle.length > 0 && (
+                <div className="space-y-2">
+                  <h4 className="text-xs font-semibold text-slate-700">Trazabilidad</h4>
+                  <ul className="space-y-1.5">
+                    {eventosDetalle.map((ev) => (
+                      <li key={ev.id_evento} className="p-2 rounded border border-slate-200 bg-slate-50">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-800 capitalize">
+                            {ev.tipo_evento.replace(/_/g, " ")}
+                          </span>
+                          <span className="font-mono text-slate-400">
+                            {ev.fecha ? new Date(ev.fecha).toLocaleString("es-AR") : ""}
+                          </span>
+                        </div>
+                        <p className="text-slate-500">{ev.usuario}</p>
+                        {ev.detalle && <p className="text-slate-600 break-words">{ev.detalle}</p>}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
           )}
 

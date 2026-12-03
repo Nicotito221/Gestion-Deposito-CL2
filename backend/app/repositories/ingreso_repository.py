@@ -4,14 +4,17 @@ import pyodbc
 
 from app.core.config import get_db_connection
 from app.core.time import get_argentina_now, get_argentina_today
+from app.repositories.auditoria_repository import AuditoriaRepository
 from app.repositories.ingreso_calculo import cantidad_faltante, estado_final_recepcion
 from app.repositories.stock_movimientos import aplicar_ingreso_confirmado
 from app.schemas.ingreso import IngresoConfirmarRecepcion, IngresoCreate, IngresoRecepcionItem
+from app.services.auditoria_detalle import construir_detalle, items_cantidades
 
 
 class IngresoRepository:
     def __init__(self, connection_factory=get_db_connection) -> None:
         self._get_connection = connection_factory
+        self._auditoria = AuditoriaRepository()
 
     def get_ingresos(
         self,
@@ -271,6 +274,8 @@ class IngresoRepository:
             )
             id_ingreso = int(cursor.fetchone()[0])
             po_numero = data.orden_compra.strip() if data.orden_compra else None
+            cursor.execute("SELECT nombre FROM dbo.proveedor WHERE id_proveedor = ?", (data.id_proveedor,))
+            fila_proveedor = cursor.fetchone()
 
             for it in data.items:
                 cursor.execute(
@@ -294,6 +299,21 @@ class IngresoRepository:
                         data.tipo_via,
                     )
 
+            self._auditoria.registrar_evento(
+                "ingreso",
+                str(id_ingreso),
+                "alta",
+                user_id,
+                construir_detalle({
+                    "factura": clean_factura,
+                    "oc": po_numero,
+                    "proveedor": str(fila_proveedor[0]) if fila_proveedor else None,
+                    "via": data.tipo_via,
+                    "fecha_estimada": data.fecha_estimada_llegada,
+                    "items": items_cantidades((it.id_material.strip(), it.cantidad_facturada) for it in data.items),
+                }),
+                cursor=cursor,
+            )
             conn.commit()
 
             if data.confirmar_inmediato:
@@ -463,6 +483,8 @@ class IngresoRepository:
             rec_input_map = {it.id_material.strip(): it for it in data.items}
 
             cantidades_finales: List[Tuple[float, float]] = []
+            recibidos: List[Tuple[str, float]] = []
+            faltantes: List[Tuple[str, float]] = []
 
             for id_mat, det_info in detalles_map.items():
                 in_item = rec_input_map.get(id_mat)
@@ -480,6 +502,10 @@ class IngresoRepository:
                     (cant_rec_ahora, 1 if conforme_val else 0, obs_val, id_ingreso, id_mat),
                 )
                 cantidades_finales.append((det_info["facturada"], cant_rec_ahora))
+                recibidos.append((id_mat, cant_rec_ahora))
+                faltante_item = cantidad_faltante(det_info["facturada"], cant_rec_ahora)
+                if faltante_item > 0:
+                    faltantes.append((id_mat, faltante_item))
 
                 cursor.execute(
                     """
@@ -526,6 +552,20 @@ class IngresoRepository:
                 ),
             )
 
+            self._auditoria.registrar_evento(
+                "ingreso",
+                str(id_ingreso),
+                "recepcion_incompleta" if faltantes else "recepcion",
+                user_id,
+                construir_detalle({
+                    "factura": nro_factura.strip(),
+                    "fecha_recepcion": fecha_recep_date,
+                    "recibidos": items_cantidades(recibidos),
+                    "faltantes": items_cantidades(faltantes) if faltantes else None,
+                }),
+                cursor=cursor,
+            )
+
             conn.commit()
             return self.get_ingreso_by_id(id_ingreso) or {}
         except Exception:
@@ -555,6 +595,8 @@ class IngresoRepository:
             nro_factura = str(ing_row[1] or "")
             id_proveedor = int(ing_row[3])
             deposito_en_planta = bool(ing_row[4])
+            estado_previo = str(ing_row[2] or "")
+            revertidos: List[Tuple[str, float]] = []
 
             cursor.execute(
                 "SELECT id_material, CAST(ISNULL(cantidad_recibida, 0.0) AS FLOAT) FROM dbo.ingreso_material_detalle WHERE id_ingreso = ?",
@@ -564,6 +606,7 @@ class IngresoRepository:
                 id_mat = str(r[0])
                 cant_rec = float(r[1] or 0.0)
                 if cant_rec > 0:
+                    revertidos.append((id_mat, cant_rec))
                     aplicar_ingreso_confirmado(
                         cursor,
                         id_mat,
@@ -577,6 +620,18 @@ class IngresoRepository:
                     (id_proveedor, id_mat, nro_factura.strip()),
                 )
 
+            self._auditoria.registrar_evento(
+                "ingreso",
+                str(id_ingreso),
+                "eliminacion",
+                id_usuario,
+                construir_detalle({
+                    "factura": nro_factura.strip(),
+                    "estado_previo": estado_previo,
+                    "revertido": items_cantidades(revertidos) if revertidos else None,
+                }),
+                cursor=cursor,
+            )
             cursor.execute("UPDATE dbo.movimiento_stock SET id_ingreso = NULL WHERE id_ingreso = ?", (id_ingreso,))
             cursor.execute("DELETE FROM dbo.ingreso_material_detalle WHERE id_ingreso = ?", (id_ingreso,))
             cursor.execute("DELETE FROM dbo.ingreso_material WHERE id_ingreso = ?", (id_ingreso,))

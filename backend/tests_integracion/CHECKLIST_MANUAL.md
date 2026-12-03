@@ -41,3 +41,9 @@
 - [ ] Alternar "solo riesgo" refresca con el filtro actual; el modal de stock del dia de apertura (sin celda) en TBAR propone CL2 = stock inicial total - stock inicial planta.
 - [ ] Una celda con dos facturas el mismo dia y via no se arrastra (sin cursor de arrastre), el clic informa "Varias facturas: mover desde el ingreso" y no abre el modal.
 - [ ] Cambiar la factura de un arribo planificado desde el modal deja una sola fila con la factura nueva; si la factura nueva ya existia ese dia y via, las cantidades se suman.
+
+## Tarea 12A: trazabilidad
+
+- [ ] En /trazabilidad, la pestana "Movimientos" lista eventos paginados y filtra por entidad, ID y rango de fechas; la pestana de pedidos no cambia.
+- [ ] En el detalle de un ingreso (Remitos) aparece la seccion "Trazabilidad" con alta, recepcion (con faltantes si corresponde) y, tras eliminar, el evento queda en Movimientos con entidad ingreso.
+- [ ] Un ajuste de stock desde el rundown, un arrastre de arribo y un cambio de calendario laboral generan su evento con el usuario que opero.

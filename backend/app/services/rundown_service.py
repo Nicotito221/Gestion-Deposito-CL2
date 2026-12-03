@@ -447,15 +447,15 @@ class RundownService:
             return "total"
         return destino
 
-    def add_transito(self, data: RundownTransitoCreate) -> int:
+    def add_transito(self, data: RundownTransitoCreate, id_usuario: Optional[int] = None) -> int:
         destino = self._resolver_destino(data.id_proveedor, data.destino)
         cambios: Dict[str, Any] = {"destino": destino}
         if destino == "planta":
             cambios["tipo_via"] = "Local"
-        return self._repo.create_transito(data.model_copy(update=cambios))
+        return self._repo.create_transito(data.model_copy(update=cambios), id_usuario=id_usuario)
 
-    def delete_transito(self, id_transito: int) -> bool:
-        deleted = self._repo.delete_transito(id_transito)
+    def delete_transito(self, id_transito: int, id_usuario: Optional[int] = None) -> bool:
+        deleted = self._repo.delete_transito(id_transito, id_usuario=id_usuario)
         if not deleted:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -463,8 +463,10 @@ class RundownService:
             )
         return True
 
-    def update_stock_inicial(self, id_parametro: int, stock_inicial: float, tipo_stock: str, fecha: date) -> bool:
-        updated = self._repo.update_stock_inicial(id_parametro, stock_inicial, tipo_stock, fecha)
+    def update_stock_inicial(
+        self, id_parametro: int, stock_inicial: float, tipo_stock: str, fecha: date, id_usuario: Optional[int] = None
+    ) -> bool:
+        updated = self._repo.update_stock_inicial(id_parametro, stock_inicial, tipo_stock, fecha, id_usuario=id_usuario)
         if not updated:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -472,7 +474,7 @@ class RundownService:
             )
         return True
 
-    def upsert_stock_ajuste(self, data: RundownStockAjusteUpdate) -> bool:
+    def upsert_stock_ajuste(self, data: RundownStockAjusteUpdate, id_usuario: Optional[int] = None) -> bool:
         return self._repo.upsert_stock_ajuste(
             id_parametro=data.id_parametro,
             id_proveedor=data.id_proveedor,
@@ -483,10 +485,13 @@ class RundownService:
             stock_planta=data.stock_planta,
             stock_cl2=data.stock_cl2,
             observacion=data.observacion,
+            id_usuario=id_usuario,
         )
 
-    def delete_stock_ajuste(self, id_parametro: int, fecha: date, tipo_stock: str = "total") -> bool:
-        return self._repo.delete_stock_ajuste(id_parametro, fecha, tipo_stock)
+    def delete_stock_ajuste(
+        self, id_parametro: int, fecha: date, tipo_stock: str = "total", id_usuario: Optional[int] = None
+    ) -> bool:
+        return self._repo.delete_stock_ajuste(id_parametro, fecha, tipo_stock, id_usuario=id_usuario)
 
     def update_scrap_porcentaje(self, id_parametro: int, scrap_porcentaje: float) -> bool:
         if scrap_porcentaje < 0:
@@ -502,7 +507,7 @@ class RundownService:
             )
         return True
 
-    def upsert_ingreso_dia(self, data: RundownIngresoDiaUpdate) -> bool:
+    def upsert_ingreso_dia(self, data: RundownIngresoDiaUpdate, id_usuario: Optional[int] = None) -> bool:
         destino = self._resolver_destino(data.id_proveedor, data.destino)
         try:
             return self._repo.upsert_ingreso_dia(
@@ -518,6 +523,7 @@ class RundownService:
                 estado=data.estado,
                 destino=destino,
                 factura_origen=data.factura_origen,
+                id_usuario=id_usuario,
             )
         except ValueError as err:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(err))
@@ -770,12 +776,12 @@ class RundownService:
             dias=dias,
         )
 
-    def save_calendario_mes(self, data: RundownCalendarioMesSave) -> bool:
+    def save_calendario_mes(self, data: RundownCalendarioMesSave, id_usuario: Optional[int] = None) -> bool:
         tuplas = [
             (date.fromisoformat(d.fecha), d.es_laboral, d.observacion, getattr(d, "factor", 1.0) or 1.0)
             for d in data.dias
         ]
-        return self._repo.save_calendario_dias_con_suministro(data.anio, data.mes, tuplas)
+        return self._repo.save_calendario_dias_con_suministro(data.anio, data.mes, tuplas, id_usuario=id_usuario)
 
     def get_periodos_proyeccion(self) -> List[RundownPeriodoProyeccionItem]:
         MESES_NOMBRES = (

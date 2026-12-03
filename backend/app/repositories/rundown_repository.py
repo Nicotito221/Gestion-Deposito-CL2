@@ -4,7 +4,9 @@ import pyodbc
 
 from app.core.config import get_db_connection
 from app.core.time import get_argentina_today, get_fecha_operativa_stock
+from app.repositories.auditoria_repository import AuditoriaRepository
 from app.repositories.stock_movimientos import aplicar_ingreso_confirmado, delta_confirmado, signo_stock
+from app.services.auditoria_detalle import construir_detalle
 from app.services.rundown_simulacion import PlanMes
 from app.schemas.rundown import (
     PlanSemanalItemConfirm,
@@ -69,6 +71,7 @@ def elegir_filas_arribo(filas: List[Tuple[int, str]], estado_objetivo: str) -> T
 class RundownRepository:
     def __init__(self, connection_factory=get_db_connection) -> None:
         self._get_connection = connection_factory
+        self._auditoria = AuditoriaRepository()
 
     def get_proveedor(self, identifier: str) -> Optional[Dict[str, Any]]:
         conn: pyodbc.Connection = self._get_connection()
@@ -277,6 +280,13 @@ class RundownRepository:
                     u_row = cursor.fetchone()
                     user_id = int(u_row[0]) if u_row else 1
 
+            cursor.execute(
+                "SELECT CAST(consumo_real AS FLOAT) FROM dbo.rundown_diario WHERE id_material = ? AND fecha = ?",
+                (id_material, fecha),
+            )
+            fila_previa = cursor.fetchone()
+            consumo_anterior = float(fila_previa[0]) if fila_previa and fila_previa[0] is not None else None
+
             if cantidad is None:
                 cursor.execute(
                     """
@@ -315,8 +325,23 @@ class RundownRepository:
                     """,
                     (id_material, fecha, val, user_id),
                 )
+            self._auditoria.registrar_evento(
+                "rundown",
+                id_material,
+                "modificacion",
+                user_id,
+                construir_detalle({
+                    "fecha": fecha,
+                    "consumo_anterior": consumo_anterior,
+                    "consumo_nuevo": None if cantidad is None else float(cantidad),
+                }),
+                cursor=cursor,
+            )
             conn.commit()
             return True
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             cursor.close()
             conn.close()
@@ -483,7 +508,7 @@ class RundownRepository:
             cursor.close()
             conn.close()
 
-    def create_transito(self, data: RundownTransitoCreate) -> int:
+    def create_transito(self, data: RundownTransitoCreate, id_usuario: Optional[int] = None) -> int:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
@@ -529,6 +554,21 @@ class RundownRepository:
                     f"Ingreso confirmado desde Rundown #{new_id} | PO {data.po_numero or 'S/P'} | Factura {data.factura_numero or 'S/F'}",
                 )
 
+            self._auditoria.registrar_evento(
+                "arribo",
+                str(new_id),
+                "alta",
+                id_usuario,
+                construir_detalle({
+                    "material": data.id_material,
+                    "fecha_eta": data.fecha_eta,
+                    "via": data.tipo_via,
+                    "cantidad": float(data.cantidad),
+                    "factura": data.factura_numero,
+                    "estado": data.estado,
+                }),
+                cursor=cursor,
+            )
             conn.commit()
             return new_id
         except Exception:
@@ -538,14 +578,14 @@ class RundownRepository:
             cursor.close()
             conn.close()
 
-    def delete_transito(self, id_transito: int) -> bool:
+    def delete_transito(self, id_transito: int, id_usuario: Optional[int] = None) -> bool:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
             cursor.execute(
                 """
                 SELECT t.id_material, t.id_proveedor, CAST(t.cantidad AS FLOAT), t.estado,
-                       ISNULL(p.deposito_en_planta, 0), t.destino, t.tipo_via
+                       ISNULL(p.deposito_en_planta, 0), t.destino, t.tipo_via, t.fecha_eta
                 FROM dbo.rundown_transito_arribo t
                 JOIN dbo.proveedor p ON t.id_proveedor = p.id_proveedor
                 WHERE t.id_transito = ?
@@ -579,6 +619,20 @@ class RundownRepository:
                 (id_transito,),
             )
             affected = cursor.rowcount
+            if affected > 0:
+                self._auditoria.registrar_evento(
+                    "arribo",
+                    str(id_transito),
+                    "eliminacion",
+                    id_usuario,
+                    construir_detalle({
+                        "material": id_mat,
+                        "fecha_eta": t_row[7],
+                        "cantidad": cant,
+                        "estado": est,
+                    }),
+                    cursor=cursor,
+                )
             conn.commit()
             return affected > 0
         except Exception:
@@ -589,14 +643,16 @@ class RundownRepository:
             conn.close()
 
     def update_stock_inicial(
-        self, id_parametro: int, stock_inicial: float, tipo_stock: str, fecha: date
+        self, id_parametro: int, stock_inicial: float, tipo_stock: str, fecha: date,
+        id_usuario: Optional[int] = None,
     ) -> bool:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
             cursor.execute(
                 """
-                SELECT ISNULL(p.deposito_en_planta, 0), ISNULL(sd.stock_actual, 0.0)
+                SELECT ISNULL(p.deposito_en_planta, 0), ISNULL(sd.stock_actual, 0.0), m.id_material,
+                       CAST(m.stock_inicial_planta AS FLOAT), CAST(m.stock_inicial_total AS FLOAT)
                 FROM dbo.rundown_parametro_material m
                 JOIN dbo.proveedor p ON m.id_proveedor = p.id_proveedor
                 LEFT JOIN dbo.stock_deposito sd ON m.id_material = sd.id_material
@@ -607,6 +663,9 @@ class RundownRepository:
             row = cursor.fetchone()
             dep_en_planta = bool(row[0]) if row else False
             stock_cl2 = float(row[1]) if row and row[1] is not None else 0.0
+            id_material_param = str(row[2]) if row else None
+            usa_planta = dep_en_planta or tipo_stock == "planta"
+            valor_anterior = (row[3] if usa_planta else row[4]) if row else None
 
             if dep_en_planta:
                 cursor.execute(
@@ -625,6 +684,20 @@ class RundownRepository:
                     (stock_inicial, stock_inicial, fecha, id_parametro),
                 )
             affected = cursor.rowcount
+            if affected > 0 and id_material_param:
+                self._auditoria.registrar_evento(
+                    "stock",
+                    id_material_param,
+                    "stock_inicial",
+                    id_usuario,
+                    construir_detalle({
+                        "fecha": fecha,
+                        "tipo_stock": "planta" if usa_planta else "total",
+                        "valor_anterior": None if valor_anterior is None else float(valor_anterior),
+                        "valor_nuevo": float(stock_inicial),
+                    }),
+                    cursor=cursor,
+                )
             conn.commit()
             return affected > 0
         except Exception:
@@ -672,6 +745,7 @@ class RundownRepository:
         stock_planta: Optional[float] = None,
         stock_cl2: Optional[float] = None,
         observacion: Optional[str] = None,
+        id_usuario: Optional[int] = None,
     ) -> bool:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
@@ -753,6 +827,14 @@ class RundownRepository:
                         "UPDATE dbo.rundown_parametro_material SET stock_inicial_total = ?, stock_inicial_referencia = ? WHERE id_parametro = ?",
                         (target_total, target_total, id_parametro),
                     )
+
+            tipo_evento_stock = tipo_stock if tipo_stock in dict(valores_a_guardar) else valores_a_guardar[0][0]
+            cursor.execute(
+                "SELECT CAST(stock_ajustado AS FLOAT) FROM dbo.rundown_stock_ajuste WHERE id_parametro = ? AND fecha = ? AND tipo_stock = ?",
+                (id_parametro, fecha, tipo_evento_stock),
+            )
+            previo = cursor.fetchone()
+            valor_anterior_ajuste = float(previo[0]) if previo and previo[0] is not None else None
 
             for t_stock, val in valores_a_guardar:
                 cursor.execute(
@@ -845,6 +927,20 @@ class RundownRepository:
                             ),
                         )
 
+            self._auditoria.registrar_evento(
+                "stock",
+                id_material,
+                "ajuste",
+                id_usuario,
+                construir_detalle({
+                    "fecha": fecha,
+                    "tipo_stock": tipo_evento_stock,
+                    "valor_anterior": valor_anterior_ajuste,
+                    "valor_nuevo": dict(valores_a_guardar)[tipo_evento_stock],
+                    "observacion": observacion,
+                }),
+                cursor=cursor,
+            )
             conn.commit()
             return True
         except Exception:
@@ -855,7 +951,8 @@ class RundownRepository:
             conn.close()
 
     def delete_stock_ajuste(
-        self, id_parametro: int, fecha: date, tipo_stock: str = "total"
+        self, id_parametro: int, fecha: date, tipo_stock: str = "total",
+        id_usuario: Optional[int] = None,
     ) -> bool:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
@@ -863,11 +960,13 @@ class RundownRepository:
             cursor.execute(
                 """
                 DELETE FROM dbo.rundown_stock_ajuste
+                OUTPUT DELETED.id_material, CAST(DELETED.stock_ajustado AS FLOAT)
                 WHERE id_parametro = ? AND fecha = ? AND tipo_stock = ?
                 """,
                 (id_parametro, fecha, tipo_stock),
             )
-            affected = cursor.rowcount
+            borrado = cursor.fetchall()
+            affected = len(borrado)
 
             cursor.execute(
                 "SELECT fecha_stock_inicial FROM dbo.rundown_parametro_material WHERE id_parametro = ?",
@@ -896,6 +995,19 @@ class RundownRepository:
                         (restaurar["total"], restaurar["total"], id_parametro),
                     )
 
+            for fila_borrada in borrado:
+                self._auditoria.registrar_evento(
+                    "stock",
+                    str(fila_borrada[0]),
+                    "anulacion",
+                    id_usuario,
+                    construir_detalle({
+                        "fecha": fecha,
+                        "tipo_stock": tipo_stock,
+                        "valor": float(fila_borrada[1]) if fila_borrada[1] is not None else None,
+                    }),
+                    cursor=cursor,
+                )
             conn.commit()
             return affected > 0
         except Exception:
@@ -934,11 +1046,13 @@ class RundownRepository:
         estado: str = "planificado",
         destino: str = "total",
         factura_origen: Optional[str] = None,
+        id_usuario: Optional[int] = None,
     ) -> bool:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
             borrados: List[Tuple[str, float, str]] = []
+            ids_borrados: List[int] = []
             anterior: Optional[Tuple[str, float, str]] = None
             factura_clave = clave_factura(factura_numero)
             factura_busqueda = clave_busqueda_factura(factura_numero, factura_origen)
@@ -947,7 +1061,7 @@ class RundownRepository:
                 cursor.execute(
                     f"""
                     DELETE FROM dbo.rundown_transito_arribo
-                    OUTPUT DELETED.estado, CAST(DELETED.cantidad AS FLOAT), DELETED.tipo_via
+                    OUTPUT DELETED.estado, CAST(DELETED.cantidad AS FLOAT), DELETED.tipo_via, DELETED.id_transito
                     WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND destino = ?
                       AND {PREDICADO_FACTURA}{where}
                     """,
@@ -955,6 +1069,7 @@ class RundownRepository:
                 )
                 filas = cursor.fetchall()
                 borrados.extend((str(f[0]), float(f[1] or 0.0), str(f[2])) for f in filas)
+                ids_borrados.extend(int(f[3]) for f in filas)
                 return len(filas)
 
             def borrar_por_via_o_dia(fecha: date) -> None:
@@ -967,6 +1082,21 @@ class RundownRepository:
 
             if cantidad == 0:
                 borrar_por_via_o_dia(fecha_eta)
+                for id_borrado, fila_borrada in zip(ids_borrados, borrados):
+                    self._auditoria.registrar_evento(
+                        "arribo",
+                        str(id_borrado),
+                        "eliminacion",
+                        id_usuario,
+                        construir_detalle({
+                            "material": id_material,
+                            "fecha_origen": fecha_origen if fecha_origen != fecha_eta else None,
+                            "fecha_eta": fecha_eta,
+                            "cantidad": fila_borrada[1],
+                            "estado": fila_borrada[0],
+                        }),
+                        cursor=cursor,
+                    )
             else:
                 def leer_existentes(factura: str) -> Dict[int, Tuple[str, float, str]]:
                     cursor.execute(
@@ -989,6 +1119,7 @@ class RundownRepository:
                     for id_origen, fila_origen in existentes.items():
                         cursor.execute("DELETE FROM dbo.rundown_transito_arribo WHERE id_transito = ?", (id_origen,))
                         borrados.append(fila_origen)
+                        ids_borrados.append(id_origen)
                     existentes = fusion_destino
                 id_destino, ids_sobrantes = elegir_filas_arribo(
                     [(i, v[0]) for i, v in existentes.items()], estado
@@ -998,6 +1129,7 @@ class RundownRepository:
                         "DELETE FROM dbo.rundown_transito_arribo WHERE id_transito = ?", (id_sobrante,)
                     )
                     borrados.append(existentes[id_sobrante])
+                    ids_borrados.append(id_sobrante)
                 es_movimiento = fecha_origen is not None and fecha_origen != fecha_eta
                 if id_destino is not None:
                     cantidad = cantidad_en_destino(
@@ -1017,15 +1149,36 @@ class RundownRepository:
                         """,
                         (cantidad, po_numero, factura_clave or None, observacion, estado, id_destino),
                     )
+                    evento_arribo = (str(id_destino), "modificacion", {
+                        "material": id_material,
+                        "fecha_origen": fecha_origen if es_movimiento else None,
+                        "fecha_eta": fecha_eta,
+                        "cantidad_anterior": anterior[1],
+                        "cantidad": cantidad,
+                    })
                 else:
                     cursor.execute(
                         """
                         INSERT INTO dbo.rundown_transito_arribo
                         (id_proveedor, id_material, fecha_eta, tipo_via, po_numero, factura_numero, cantidad, observacion, estado, destino)
+                        OUTPUT INSERTED.id_transito
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (id_proveedor, id_material, fecha_eta, tipo_via, po_numero, factura_clave or None, cantidad, observacion, estado, destino),
                     )
+                    evento_arribo = (str(int(cursor.fetchone()[0])), "alta", {
+                        "material": id_material,
+                        "fecha_origen": fecha_origen if es_movimiento else None,
+                        "fecha_eta": fecha_eta,
+                        "via": tipo_via,
+                        "cantidad": cantidad,
+                        "factura": factura_clave or None,
+                        "estado": estado,
+                    })
+                self._auditoria.registrar_evento(
+                    "arribo", evento_arribo[0], evento_arribo[1], id_usuario,
+                    construir_detalle(evento_arribo[2]), cursor=cursor,
+                )
 
             delta = delta_confirmado(borrados, anterior, estado if cantidad != 0 else "planificado", cantidad, tipo_via)
             if destino == "total" and delta != 0:
@@ -1531,12 +1684,24 @@ class RundownRepository:
         anio: int,
         mes: int,
         dias: List[Tuple[date, bool, Optional[str], float]],
+        id_usuario: Optional[int] = None,
     ) -> bool:
         if not dias:
             return True
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
+            cursor.execute(
+                "SELECT fecha, es_laboral FROM dbo.rundown_calendario_laboral WHERE fecha >= ? AND fecha <= ?",
+                (min(d[0] for d in dias), max(d[0] for d in dias)),
+            )
+            previos = {r[0]: bool(r[1]) for r in cursor.fetchall()}
+            cambios = [
+                f"{f.isoformat()}:{'laboral' if es_lab else 'no_laboral'}"
+                for f, es_lab, _, _ in dias
+                if previos.get(f, f.weekday() < 5) != es_lab
+            ]
+
             for f, es_lab, obs, _ in dias:
                 cursor.execute(
                     """
@@ -1549,6 +1714,16 @@ class RundownRepository:
                         INSERT (fecha, es_laboral, observacion) VALUES (?, ?, ?);
                     """,
                     (f, 1 if es_lab else 0, obs, f, 1 if es_lab else 0, obs),
+                )
+
+            if cambios:
+                self._auditoria.registrar_evento(
+                    "calendario",
+                    f"{anio}-{mes:02d}",
+                    "calendario",
+                    id_usuario,
+                    construir_detalle({"dias": ",".join(cambios)}),
+                    cursor=cursor,
                 )
 
             if (anio, mes) not in self._meses_con_detalle_diario_cursor(cursor):
@@ -2588,6 +2763,20 @@ class RundownRepository:
                 )
                 registros_plan += 1
 
+            fechas_plan = [f for _, f, _ in sumas]
+            self._auditoria.registrar_evento(
+                "produccion",
+                str(id_seccion),
+                "plan_semanal",
+                user_id,
+                construir_detalle({
+                    "desde": min(fechas_plan) if fechas_plan else None,
+                    "hasta": max(fechas_plan) if fechas_plan else None,
+                    "registros": registros_linea,
+                    "total": sum(float(c) for _, _, c in sumas),
+                }),
+                cursor=cursor,
+            )
             conn.commit()
             return registros_linea, registros_plan
         except Exception:

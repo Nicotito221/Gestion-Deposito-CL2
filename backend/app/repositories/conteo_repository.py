@@ -4,9 +4,14 @@ import pyodbc
 
 from app.core.config import get_db_connection
 from app.core.time import get_argentina_now
+from app.repositories.auditoria_repository import AuditoriaRepository
+from app.services.auditoria_detalle import construir_detalle
 
 
 class ConteoRepository:
+    def __init__(self) -> None:
+        self._auditoria = AuditoriaRepository()
+
     def _get_connection(self) -> pyodbc.Connection:
         return get_db_connection()
 
@@ -426,6 +431,19 @@ class ConteoRepository:
                             now_ba,
                             f"Conteo de planta #{id_conteo} fecha {target_date.strftime('%Y-%m-%d')} (desvío: {desvio:+0.1f})",
                         ),
+                    )
+                    self._auditoria.registrar_evento(
+                        "conteo",
+                        str(id_conteo),
+                        "ajuste",
+                        final_user_id,
+                        construir_detalle({
+                            "material": mat_id,
+                            "teorico": stock_teorico,
+                            "contado": stock_contado,
+                            "desvio": desvio,
+                        }),
+                        cursor=cursor,
                     )
 
                 detalle_result.append(
