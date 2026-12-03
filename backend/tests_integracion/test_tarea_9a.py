@@ -197,6 +197,48 @@ def test_arribo_cargado_a_mano_no_se_duplica(material_cl2: Dict[str, Any]):
     assert arribos[0][1] == 100.0
 
 
+def test_dos_facturas_mismo_material_fecha_y_via_no_se_mezclan(material_cl2: Dict[str, Any]):
+    repo = IngresoRepository()
+    id_material = material_cl2["id_material"]
+    otra = "TEST-9A-B"
+    eta = get_argentina_today() + timedelta(days=5)
+    id_a = _crear_pendiente(material_cl2, eta, cantidad=100.0)
+    id_b = repo.create_ingreso(
+        IngresoCreate(
+            id_proveedor=material_cl2["id_proveedor"],
+            numero_factura=otra,
+            fecha_estimada_llegada=eta,
+            tipo_via="Maritimo",
+            items=[{"id_material": id_material, "cantidad_facturada": 30}],
+        )
+    )
+    try:
+        filas = _fetchall(
+            "SELECT estado, factura_numero, CAST(cantidad AS FLOAT) FROM dbo.rundown_transito_arribo "
+            "WHERE id_material = ? AND factura_numero IN (?, ?) ORDER BY factura_numero",
+            (id_material, FACTURA, otra),
+        )
+        assert filas == [("planificado", FACTURA, 100.0), ("planificado", otra, 30.0)]
+
+        repo.confirmar_recepcion(
+            id_a,
+            IngresoConfirmarRecepcion(
+                fecha_recepcion=get_argentina_today(),
+                items=[IngresoRecepcionItem(id_material=id_material, cantidad_recibida=100)],
+            ),
+        )
+        filas = _fetchall(
+            "SELECT estado, factura_numero, CAST(cantidad AS FLOAT) FROM dbo.rundown_transito_arribo "
+            "WHERE id_material = ? AND factura_numero IN (?, ?) ORDER BY factura_numero",
+            (id_material, FACTURA, otra),
+        )
+        assert filas == [("confirmado", FACTURA, 100.0), ("planificado", otra, 30.0)]
+    finally:
+        repo.delete_ingreso(id_a)
+        repo.delete_ingreso(id_b)
+        _exec("DELETE FROM dbo.rundown_transito_arribo WHERE id_material = ? AND factura_numero = ?", (id_material, otra))
+
+
 def test_migracion_24_es_idempotente_y_registra_version_una_vez():
     execute_sql_file(MIGRACION)
     ingresos_antes = _fetchall("SELECT COUNT(*) FROM dbo.rundown_transito_arribo WHERE estado = 'planificado'")
@@ -206,3 +248,5 @@ def test_migracion_24_es_idempotente_y_registra_version_una_vez():
     assert _fetchall("SELECT COUNT(*) FROM dbo.schema_migration WHERE version = '24'") == [(1,)]
     assert _fetch("SELECT COL_LENGTH('dbo.ingreso_material', 'fecha_estimada_llegada')")[0] is not None
     assert _fetch("SELECT COL_LENGTH('dbo.ingreso_material', 'tipo_via')")[0] is not None
+    assert _fetch("SELECT 1 FROM sys.indexes WHERE name = 'UX_rta_clave_factura'") is not None
+    assert _fetch("SELECT 1 FROM sys.indexes WHERE name = 'UX_rta_clave'") is None

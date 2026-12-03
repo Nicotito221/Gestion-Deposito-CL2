@@ -316,23 +316,6 @@ class IngresoRepository:
             cursor.close()
             conn.close()
 
-    @staticmethod
-    def _arribo_en_clave(
-        cursor: pyodbc.Cursor, id_proveedor: int, id_material: str, fecha_eta: date, tipo_via: str,
-        excluir_id: Optional[int] = None,
-    ) -> Optional[Tuple[int, str]]:
-        cursor.execute(
-            """
-            SELECT TOP 1 id_transito, estado
-            FROM dbo.rundown_transito_arribo
-            WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND tipo_via = ? AND destino = 'total'
-              AND (? IS NULL OR id_transito <> ?)
-            """,
-            (id_proveedor, id_material, fecha_eta, tipo_via, excluir_id, excluir_id),
-        )
-        row = cursor.fetchone()
-        return (int(row[0]), str(row[1])) if row else None
-
     def _upsert_arribo_planificado(
         self, cursor: pyodbc.Cursor, id_proveedor: int, id_material: str,
         factura: str, po: Optional[str], cantidad: float, fecha_eta: date, tipo_via: str,
@@ -354,12 +337,6 @@ class IngresoRepository:
         )
         existente = cursor.fetchone()
         id_existente = int(existente[0]) if existente else None
-
-        if self._arribo_en_clave(cursor, id_proveedor, id_material, fecha_eta, tipo_via, id_existente):
-            raise ValueError(
-                f"Ya existe un arribo del material {id_material} para el {fecha_eta.strftime('%d/%m/%Y')} "
-                f"por vía {tipo_via}. Ajustalo en el rundown o elegí otra fecha o vía."
-            )
 
         if id_existente is not None:
             cursor.execute(
@@ -395,30 +372,16 @@ class IngresoRepository:
             SELECT TOP 1 id_transito
             FROM dbo.rundown_transito_arribo
             WHERE id_material = ? AND destino = 'total' AND estado = 'confirmado'
-              AND fecha_eta = ? AND LTRIM(RTRIM(factura_numero)) = ?
+              AND fecha_eta = ? AND tipo_via = ? AND LTRIM(RTRIM(factura_numero)) = ?
             ORDER BY id_transito DESC
             """,
-            (id_material, fecha_eta, factura),
+            (id_material, fecha_eta, tipo_via, factura),
         )
         propio = cursor.fetchone()
         if propio:
             cursor.execute(
                 "UPDATE dbo.rundown_transito_arribo SET cantidad = cantidad + ? WHERE id_transito = ?",
                 (cantidad, int(propio[0])),
-            )
-            return
-
-        en_clave = self._arribo_en_clave(cursor, id_proveedor, id_material, fecha_eta, tipo_via)
-        if en_clave:
-            id_clave, estado_clave = en_clave
-            if estado_clave != "confirmado":
-                raise ValueError(
-                    f"Ya existe un arribo planificado del material {id_material} para el "
-                    f"{fecha_eta.strftime('%d/%m/%Y')} por vía {tipo_via}. Ajustalo en el rundown antes de recibir."
-                )
-            cursor.execute(
-                "UPDATE dbo.rundown_transito_arribo SET cantidad = cantidad + ? WHERE id_transito = ?",
-                (cantidad, id_clave),
             )
             return
 
