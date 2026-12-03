@@ -1,15 +1,18 @@
 import os
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 
 from app.core import config
 from app.core.config import get_db_connection
+from app.core.time import get_argentina_today
 from database.init_db import execute_sql_file
 
 pytestmark = pytest.mark.skipif(os.getenv("RUNDOWN_DB_PRUEBA") != "1", reason="requiere GestionDeposito_prueba")
 
 MIGRACION = Path(__file__).resolve().parents[1] / "database" / "23_correccion_rundown.sql"
+SNAPSHOT = "SELECT id_parametro, fecha_stock_inicial FROM dbo.rundown_parametro_material ORDER BY id_parametro"
 
 
 @pytest.fixture(autouse=True)
@@ -29,22 +32,34 @@ def _consultar(sql: str) -> list[tuple]:
         conn.close()
 
 
-def test_migracion_23_es_idempotente_y_corre_el_corrimiento_una_sola_vez():
-    execute_sql_file(MIGRACION)
-    despues_de_primera = _consultar(
-        "SELECT TOP 5 id_parametro, fecha_stock_inicial FROM dbo.rundown_parametro_material ORDER BY id_parametro"
-    )
+def _migracion_23_registrada() -> bool:
+    existe = _consultar("SELECT OBJECT_ID(N'dbo.schema_migration', N'U')")[0][0] is not None
+    return existe and _consultar("SELECT COUNT(*) FROM dbo.schema_migration WHERE version = '23'")[0][0] > 0
+
+
+def test_migracion_23_corre_el_corrimiento_una_sola_vez():
+    if _migracion_23_registrada():
+        pytest.skip("migración 23 ya aplicada en esta base")
+
+    original = dict(_consultar(SNAPSHOT))
+    primer_dia_del_mes = get_argentina_today().replace(day=1)
 
     execute_sql_file(MIGRACION)
-    despues_de_segunda = _consultar(
-        "SELECT TOP 5 id_parametro, fecha_stock_inicial FROM dbo.rundown_parametro_material ORDER BY id_parametro"
-    )
+    despues_de_primera = dict(_consultar(SNAPSHOT))
 
-    assert despues_de_segunda == despues_de_primera
+    assert despues_de_primera.keys() == original.keys()
+    for id_parametro, fecha_original in original.items():
+        esperada = (
+            fecha_original - timedelta(days=1)
+            if fecha_original is not None
+            else primer_dia_del_mes - timedelta(days=1)
+        )
+        assert despues_de_primera[id_parametro] == esperada
+
+    execute_sql_file(MIGRACION)
+
+    assert dict(_consultar(SNAPSHOT)) == despues_de_primera
     assert _consultar("SELECT COUNT(*) FROM dbo.schema_migration WHERE version = '23'") == [(1,)]
-    assert _consultar(
-        "SELECT COUNT(*) FROM dbo.rundown_parametro_material WHERE fecha_stock_inicial IS NULL"
-    ) == [(0,)]
 
 
 def test_migracion_23_deja_los_tipos_decimal():

@@ -147,6 +147,7 @@ END
 GO
 
 -- Tipos: FLOAT pasa a DECIMAL(9,2) conservando nulabilidad y el default (se recrea con el mismo nombre y valor)
+SET XACT_ABORT ON;
 DECLARE @cols TABLE (n INT IDENTITY(1,1), tabla SYSNAME, columna SYSNAME);
 INSERT INTO @cols (tabla, columna) VALUES
     ('proveedor', 'dias_alerta_rojo'),
@@ -171,6 +172,7 @@ BEGIN
 
     IF @nulo IS NOT NULL
     BEGIN
+        BEGIN TRAN;
         IF @df IS NOT NULL
         BEGIN
             SET @sql = N'ALTER TABLE dbo.' + QUOTENAME(@tabla) + N' DROP CONSTRAINT ' + QUOTENAME(@df);
@@ -187,6 +189,7 @@ BEGIN
                      + N' DEFAULT ' + @def + N' FOR ' + QUOTENAME(@col);
             EXEC (@sql);
         END
+        COMMIT TRAN;
     END
 
     SET @i += 1;
@@ -194,8 +197,11 @@ END
 GO
 
 -- Datos que solo pueden correr una vez
+SET XACT_ABORT ON;
 IF NOT EXISTS (SELECT 1 FROM dbo.schema_migration WHERE version = '23')
 BEGIN
+    BEGIN TRAN;
+
     -- fecha_stock_inicial era una apertura y pasa a ser un cierre
     UPDATE dbo.rundown_parametro_material
     SET fecha_stock_inicial = DATEADD(day, -1, fecha_stock_inicial)
@@ -221,6 +227,8 @@ BEGIN
 
     INSERT INTO dbo.schema_migration (version, descripcion)
     VALUES ('23', 'Rundown: estructura, DECIMAL(9,2), fecha_stock_inicial como cierre y backfill de plan_mes_diario');
+
+    COMMIT TRAN;
 END
 GO
 
