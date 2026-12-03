@@ -61,3 +61,36 @@ def test_cantidad_negativa_se_clampa_a_cero_y_es_ajuste_manual():
     mov = cur.ejecutados[2][1]
     assert mov[1] == "ajuste_manual"
     assert mov[2] == -300.0 and mov[3] == 30.0 and mov[4] == 0.0
+
+
+from app.repositories.stock_movimientos import delta_confirmado, signo_stock
+
+
+def test_signo_stock_invierte_solo_scrap():
+    assert signo_stock("AjusteScrap") == -1.0
+    assert signo_stock("Maritimo") == 1.0
+
+
+def test_planificado_a_confirmado_aplica_cantidad_completa():
+    assert delta_confirmado([], ("planificado", 100.0, "Local"), "confirmado", 100.0, "Local") == 100.0
+
+
+def test_confirmado_con_cambio_de_cantidad_aplica_diferencia():
+    assert delta_confirmado([], ("confirmado", 100.0, "Local"), "confirmado", 130.0, "Local") == 30.0
+
+
+def test_confirmado_a_planificado_revierte():
+    assert delta_confirmado([], ("confirmado", 100.0, "Local"), "planificado", 100.0, "Local") == -100.0
+
+
+def test_mover_fila_confirmada_por_fecha_origen_netea_cero():
+    assert delta_confirmado([("confirmado", 100.0, "Local")], None, "confirmado", 100.0, "Local") == 0.0
+
+
+def test_borrar_confirmado_con_cantidad_cero_revierte():
+    assert delta_confirmado([("confirmado", 40.0, "Local")], None, "planificado", 0.0, "Local") == -40.0
+
+
+def test_scrap_confirmado_descuenta_y_su_borrado_repone():
+    assert delta_confirmado([], None, "confirmado", 25.0, "AjusteScrap") == -25.0
+    assert delta_confirmado([("confirmado", 25.0, "AjusteScrap")], None, "planificado", 0.0, "AjusteScrap") == 25.0

@@ -4,7 +4,7 @@ import pyodbc
 
 from app.core.config import get_db_connection
 from app.core.time import get_argentina_today, get_fecha_operativa_stock
-from app.repositories.stock_movimientos import aplicar_ingreso_confirmado
+from app.repositories.stock_movimientos import aplicar_ingreso_confirmado, delta_confirmado, signo_stock
 from app.services.rundown_simulacion import PlanMes
 from app.schemas.rundown import (
     PlanSemanalItemConfirm,
@@ -481,7 +481,7 @@ class RundownRepository:
                 aplicar_ingreso_confirmado(
                     cursor,
                     data.id_material,
-                    data.cantidad,
+                    data.cantidad * signo_stock(data.tipo_via),
                     dep_planta,
                     default_uid,
                     f"Ingreso confirmado desde Rundown #{new_id} | PO {data.po_numero or 'S/P'} | Factura {data.factura_numero or 'S/F'}",
@@ -503,7 +503,7 @@ class RundownRepository:
             cursor.execute(
                 """
                 SELECT t.id_material, t.id_proveedor, CAST(t.cantidad AS FLOAT), t.estado,
-                       ISNULL(p.deposito_en_planta, 0), t.destino
+                       ISNULL(p.deposito_en_planta, 0), t.destino, t.tipo_via
                 FROM dbo.rundown_transito_arribo t
                 JOIN dbo.proveedor p ON t.id_proveedor = p.id_proveedor
                 WHERE t.id_transito = ?
@@ -516,6 +516,8 @@ class RundownRepository:
 
             id_mat, id_prov, cant, est, dep_planta = str(t_row[0]), int(t_row[1]), float(t_row[2] or 0.0), str(t_row[3]), bool(t_row[4])
 
+            via = str(t_row[6])
+
             if est == "confirmado" and cant > 0 and str(t_row[5]) == "total":
                 cursor.execute("SELECT TOP 1 id_usuario FROM dbo.usuario WHERE activo = 1 ORDER BY id_usuario ASC")
                 u_row = cursor.fetchone()
@@ -524,7 +526,7 @@ class RundownRepository:
                 aplicar_ingreso_confirmado(
                     cursor,
                     id_mat,
-                    -cant,
+                    -cant * signo_stock(via),
                     dep_planta,
                     default_uid,
                     f"Reversión por eliminación de arribo confirmado #{id_transito}",
@@ -893,21 +895,20 @@ class RundownRepository:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
-            delta_confirmado = 0.0
+            borrados: List[Tuple[str, float, str]] = []
+            anterior: Optional[Tuple[str, float, str]] = None
 
             def borrar(where: str, params: Tuple[Any, ...]) -> int:
                 cursor.execute(
                     f"""
                     DELETE FROM dbo.rundown_transito_arribo
-                    OUTPUT DELETED.estado, CAST(DELETED.cantidad AS FLOAT)
+                    OUTPUT DELETED.estado, CAST(DELETED.cantidad AS FLOAT), DELETED.tipo_via
                     WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND destino = ?{where}
                     """,
                     params,
                 )
                 filas = cursor.fetchall()
-                suma = sum(float(f[1] or 0.0) for f in filas if str(f[0]) == "confirmado")
-                nonlocal delta_confirmado
-                delta_confirmado -= suma
+                borrados.extend((str(f[0]), float(f[1] or 0.0), str(f[2])) for f in filas)
                 return len(filas)
 
             def borrar_por_via_o_dia(fecha: date) -> None:
@@ -922,16 +923,14 @@ class RundownRepository:
             else:
                 cursor.execute(
                     """
-                    SELECT id_transito, estado, CAST(cantidad AS FLOAT) FROM dbo.rundown_transito_arribo
+                    SELECT id_transito, estado, CAST(cantidad AS FLOAT), tipo_via FROM dbo.rundown_transito_arribo
                     WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND tipo_via = ? AND destino = ?
                     """,
                     (id_proveedor, id_material, fecha_eta, tipo_via, destino),
                 )
                 row = cursor.fetchone()
-                nuevo_confirmado = cantidad if estado == "confirmado" else 0.0
                 if row:
-                    previo_confirmado = float(row[2] or 0.0) if str(row[1]) == "confirmado" else 0.0
-                    delta_confirmado += nuevo_confirmado - previo_confirmado
+                    anterior = (str(row[1]), float(row[2] or 0.0), str(row[3]))
                     cursor.execute(
                         """
                         UPDATE dbo.rundown_transito_arribo
@@ -945,7 +944,6 @@ class RundownRepository:
                         (cantidad, po_numero, factura_numero, observacion, estado, row[0]),
                     )
                 else:
-                    delta_confirmado += nuevo_confirmado
                     cursor.execute(
                         """
                         INSERT INTO dbo.rundown_transito_arribo
@@ -955,7 +953,8 @@ class RundownRepository:
                         (id_proveedor, id_material, fecha_eta, tipo_via, po_numero, factura_numero, cantidad, observacion, estado, destino),
                     )
 
-            if destino == "total" and delta_confirmado != 0:
+            delta = delta_confirmado(borrados, anterior, estado if cantidad != 0 else "planificado", cantidad, tipo_via)
+            if destino == "total" and delta != 0:
                 cursor.execute(
                     "SELECT ISNULL(deposito_en_planta, 0) FROM dbo.proveedor WHERE id_proveedor = ?",
                     (id_proveedor,),
@@ -966,7 +965,7 @@ class RundownRepository:
                 aplicar_ingreso_confirmado(
                     cursor,
                     id_material,
-                    delta_confirmado,
+                    delta,
                     bool(p_row[0]) if p_row else False,
                     int(u_row[0]) if u_row else 1,
                     f"Arribo confirmado desde Rundown | {fecha_eta.isoformat()} | PO {po_numero or 'S/P'} | Factura {factura_numero or 'S/F'}",

@@ -1,3 +1,5 @@
+from typing import List, Optional, Tuple
+
 import pyodbc
 
 from app.core.time import get_argentina_now_naive
@@ -57,3 +59,24 @@ def aplicar_ingreso_confirmado(
             observacion,
         ),
     )
+
+
+def signo_stock(tipo_via: str) -> float:
+    return -1.0 if tipo_via == "AjusteScrap" else 1.0
+
+
+def efecto_stock_confirmado(estado: str, cantidad: float, tipo_via: str) -> float:
+    return cantidad * signo_stock(tipo_via) if estado == "confirmado" else 0.0
+
+
+def delta_confirmado(
+    borrados: List[Tuple[str, float, str]],
+    anterior: Optional[Tuple[str, float, str]],
+    nuevo_estado: str,
+    nueva_cantidad: float,
+    tipo_via: str,
+) -> float:
+    delta = -sum(efecto_stock_confirmado(e, c, v) for e, c, v in borrados)
+    if anterior is not None:
+        delta -= efecto_stock_confirmado(*anterior)
+    return delta + efecto_stock_confirmado(nuevo_estado, nueva_cantidad, tipo_via)
