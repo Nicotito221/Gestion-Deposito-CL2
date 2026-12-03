@@ -221,12 +221,10 @@ class SupplyService:
                 k = (fecha_dt.year, fecha_dt.month)
                 month_dates.setdefault(k, set()).add(fecha_dt)
 
-        daily_month_keys: set = set()
-        if month_dates:
-            mes_inicial = min(month_dates.keys())
-            daily_month_keys = {mes_inicial} | {
-                ym for ym in self.repository.get_meses_diarios() if ym in month_dates and ym > mes_inicial
-            }
+        meses_diarios = self.repository.get_meses_diarios()
+        daily_month_keys: set = {
+            ym for ym, fechas in month_dates.items() if ym in meses_diarios or len(fechas) > 1
+        }
         if month_dates:
             consolidator.plan_year = min(month_dates.keys())[0]
 

@@ -73,33 +73,7 @@ class SupplyRepository:
         cursor = conn.cursor()
         try:
             today_ar = get_argentina_today()
-
-            cursor.execute(
-                """
-                SELECT COUNT(*) FROM dbo.produccion_planificada
-                WHERE YEAR(fecha) = ? AND MONTH(fecha) = ?
-                """,
-                (today_ar.year, today_ar.month),
-            )
-            r = cursor.fetchone()
-            if r and int(r[0]) > 0:
-                firm_year = today_ar.year
-                firm_month = today_ar.month
-            else:
-                cursor.execute(
-                    """
-                    SELECT TOP 1 YEAR(fecha) AS anio, MONTH(fecha) AS mes
-                    FROM dbo.produccion_planificada
-                    GROUP BY YEAR(fecha), MONTH(fecha)
-                    ORDER BY YEAR(fecha) DESC, MONTH(fecha) DESC
-                    """
-                )
-                f_row = cursor.fetchone()
-                if f_row:
-                    firm_year, firm_month = int(f_row[0]), int(f_row[1])
-                else:
-                    firm_year, firm_month = today_ar.year, today_ar.month
-
+            firm_year, firm_month = today_ar.year, today_ar.month
             firm_start_date = datetime.date(firm_year, firm_month, 1)
 
             cursor.execute(
@@ -127,8 +101,13 @@ class SupplyRepository:
             rows = cursor.fetchall()
 
             if rows:
-                daily_months_set = {(firm_year, firm_month)} | {
-                    ym for ym in self._leer_meses_diarios(cursor) if ym >= (firm_year, firm_month)
+                fechas_por_mes: Dict[Tuple[int, int], set] = {}
+                for r in rows:
+                    if float(r[2] or 0.0) > 0:
+                        fechas_por_mes.setdefault((r[1].year, r[1].month), set()).add(r[1])
+                meses_diarios = self._leer_meses_diarios(cursor)
+                daily_months_set = {
+                    ym for ym, fechas in fechas_por_mes.items() if ym in meses_diarios or len(fechas) > 1
                 }
 
                 daily_dates: Dict[datetime.date, str] = {}
@@ -255,31 +234,7 @@ class SupplyRepository:
         cursor = conn.cursor()
         try:
             today_ar = get_argentina_today()
-            cursor.execute(
-                """
-                SELECT COUNT(*) FROM dbo.produccion_planificada
-                WHERE YEAR(fecha) = ? AND MONTH(fecha) = ?
-                """,
-                (today_ar.year, today_ar.month),
-            )
-            r = cursor.fetchone()
-            if r and int(r[0]) > 0:
-                firm_year = today_ar.year
-                firm_month = today_ar.month
-            else:
-                cursor.execute(
-                    """
-                    SELECT TOP 1 YEAR(fecha) AS anio, MONTH(fecha) AS mes
-                    FROM dbo.produccion_planificada
-                    GROUP BY YEAR(fecha), MONTH(fecha)
-                    ORDER BY YEAR(fecha) DESC, MONTH(fecha) DESC
-                    """
-                )
-                f_row = cursor.fetchone()
-                firm_year = int(f_row[0]) if f_row else today_ar.year
-                firm_month = int(f_row[1]) if f_row else today_ar.month
-
-            firm_start_date = datetime.date(firm_year, firm_month, 1)
+            firm_start_date = datetime.date(today_ar.year, today_ar.month, 1)
 
             cursor.execute(
                 """
@@ -582,24 +537,20 @@ class SupplyRepository:
                     staging_rows,
                 )
 
-                for anio_t, mes_t in meses_tentativos - daily_months:
+                for anio_c, mes_c in sorted(daily_months | meses_tentativos):
                     cursor.execute(
                         """
                         DELETE pp
                         FROM dbo.produccion_planificada pp
+                        INNER JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
                         WHERE pp.fecha >= ? AND pp.fecha < ?
-                          AND EXISTS (
-                              SELECT 1 FROM #staging_plan s
-                              WHERE s.id_producto = pp.id_producto
-                                AND s.fecha >= ? AND s.fecha < ?
-                                AND s.fecha <> pp.fecha
-                          )
+                          AND pp.id_importacion <> ?
+                          AND ia.nombre_archivo NOT LIKE 'Plan Semanal%'
                         """,
                         (
-                            datetime.date(anio_t, mes_t, 1),
-                            datetime.date(anio_t + (mes_t // 12), mes_t % 12 + 1, 1),
-                            datetime.date(anio_t, mes_t, 1),
-                            datetime.date(anio_t + (mes_t // 12), mes_t % 12 + 1, 1),
+                            datetime.date(anio_c, mes_c, 1),
+                            datetime.date(anio_c + (mes_c // 12), mes_c % 12 + 1, 1),
+                            id_importacion,
                         ),
                     )
 
@@ -619,22 +570,6 @@ class SupplyRepository:
                         VALUES (source.id_producto, source.fecha, source.cantidad_planificada, source.id_importacion, source.id_usuario, SYSDATETIME());
                     """
                 )
-                meses_cubiertos = sorted(daily_months | meses_tentativos)
-                for anio_c, mes_c in meses_cubiertos:
-                    inicio_mes = datetime.date(anio_c, mes_c, 1)
-                    fin_mes = datetime.date(anio_c + (mes_c // 12), mes_c % 12 + 1, 1)
-                    cursor.execute(
-                        """
-                        DELETE pp
-                        FROM dbo.produccion_planificada pp
-                        INNER JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
-                        WHERE pp.fecha >= ? AND pp.fecha < ?
-                          AND ia.nombre_archivo NOT LIKE 'Plan Semanal%'
-                          AND NOT EXISTS (SELECT 1 FROM #staging_plan s WHERE s.id_producto = pp.id_producto)
-                        """,
-                        (inicio_mes, fin_mes),
-                    )
-
                 cursor.execute("DROP TABLE #staging_plan")
 
             if pn_reemplazados and planned_dict:
