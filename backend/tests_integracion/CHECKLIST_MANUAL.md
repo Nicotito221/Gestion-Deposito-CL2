@@ -7,4 +7,4 @@
 - [ ] En vista TBAR (total): el stock inicial de cada mes coincide con el stock final del último día del mes anterior.
 - [ ] En vista Planta: el stock inicial de planta de cada mes coincide con el stock de planta del último día del mes anterior.
 - [ ] En modo TODOS, la respuesta de `/api/rundown/proveedor/TODOS` trae `deposito_en_planta` por material.
-- [ ] `/rundown/proveedor/X?periodo=abc` responde 422, no 500.
+- [ ] `/api/rundown/proveedor/X?periodo=abc` responde 422, no 500.

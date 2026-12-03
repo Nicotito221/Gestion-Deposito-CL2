@@ -19,6 +19,21 @@ def test_detalle_diario_rellena_promedio_en_laborales_sin_plan():
     assert r["P"][D(6)] == 75.0 and r["P"][D(8)] == 75.0 and r["P"][D(4)] == 100.0
 
 
+def test_dia_con_plan_de_otro_producto_no_se_rellena():
+    fechas = [D(i) for i in range(4, 9)]
+    plan = PlanMes(
+        diario={"P": {D(4): 100.0}, "Q": {D(5): 60.0}},
+        volumen={"P": 0.0, "Q": 0.0},
+        tiene_detalle_diario=True,
+        dias_con_plan=frozenset({D(4), D(5)}),
+    )
+    solo_p = plan_vehiculos_mes(fechas, set(fechas), plan, ["P"])
+    ambos = plan_vehiculos_mes(fechas, set(fechas), plan, ["P", "Q"])
+    assert solo_p["P"][D(5)] == 0.0
+    assert solo_p["P"][D(6)] == 50.0
+    assert solo_p["P"] == ambos["P"]
+
+
 def test_detalle_diario_sin_dias_con_plan_usa_volumen():
     fechas = [D(4), D(5), D(9)]
     plan = PlanMes(diario={}, volumen={"P": 300.0}, tiene_detalle_diario=True)

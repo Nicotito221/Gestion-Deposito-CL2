@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, FrozenSet, List, Optional, Set, Tuple
 
 
 @dataclass(frozen=True)
@@ -10,14 +10,18 @@ class PlanMes:
     diario: Dict[str, Dict[date, float]]
     volumen: Dict[str, float]
     tiene_detalle_diario: bool
+    dias_con_plan: Optional[FrozenSet[date]] = None
 
 
 def plan_vehiculos_mes(
     fechas: List[date], laborales: Set[date], plan: PlanMes, productos: List[str]
 ) -> Dict[str, Dict[date, float]]:
-    dias_con_plan = {
-        f for f in fechas if sum(plan.diario.get(p, {}).get(f, 0.0) for p in productos) > 0
-    }
+    if plan.dias_con_plan is not None:
+        dias_con_plan = plan.dias_con_plan.intersection(fechas)
+    else:
+        dias_con_plan = {
+            f for f in fechas if sum(plan.diario.get(p, {}).get(f, 0.0) for p in productos) > 0
+        }
     restantes = sorted(laborales - dias_con_plan)
     laborales_con_plan = [f for f in sorted(dias_con_plan) if f in laborales]
 

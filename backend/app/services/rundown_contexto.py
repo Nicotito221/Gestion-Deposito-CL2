@@ -78,8 +78,9 @@ def cargar_contexto(
         meses: Dict[Tuple[int, int], List[date]] = {}
         for f in fechas_cal:
             meses.setdefault((f.year, f.month), []).append(f)
+        planes = repo.get_plan_rango(productos, fechas_cal[0], fechas_cal[-1])
         for (anio, mes), fechas_mes in meses.items():
-            plan = repo.get_plan_mes(productos, anio, mes)
+            plan = planes[(anio, mes)]
             laborales_mes = laborales.intersection(fechas_mes)
             for p, dias in plan_vehiculos_mes(fechas_mes, laborales_mes, plan, productos).items():
                 plan_vehiculos[p].update(dias)

@@ -114,8 +114,9 @@ class RepoFalso:
     def get_calendario_overrides(self, desde: date, hasta: date) -> Dict[date, Tuple[bool, Optional[str]]]:
         return {f: v for f, v in self.overrides.items() if desde <= f <= hasta}
 
-    def get_plan_mes(self, productos: List[str], anio: int, mes: int) -> PlanMes:
-        return self.planes.get((anio, mes), PlanMes(diario={}, volumen={}, tiene_detalle_diario=False))
+    def get_plan_rango(self, productos: List[str], desde: date, hasta: date) -> Dict[Tuple[int, int], PlanMes]:
+        meses = {(f.year, f.month) for f in (desde + timedelta(days=i) for i in range((hasta - desde).days + 1))}
+        return {m: self.planes.get(m, PlanMes(diario={}, volumen={}, tiene_detalle_diario=False)) for m in meses}
 
     def get_stock_ajustes(self, ids: Any, desde: date, hasta: date) -> Dict[Tuple[int, date, str], float]:
         return {k: v for k, v in self.ajustes.items() if desde <= k[1] <= hasta}
@@ -203,10 +204,13 @@ def svc_ajuste_viejo() -> RundownService:
     plan_dic = PlanMes(diario={}, volumen={"P1": 400.0}, tiene_detalle_diario=False)
     plan_ene = PlanMes(diario={}, volumen={"P1": 400.0}, tiene_detalle_diario=False)
     repo = RepoFalso(
-        parametros=[_param(1, "MAT1", date(2026, 12, 31), 1000.0, 1000.0, [{"id_producto": "P1", "factor_uso": 1.0}])],
+        parametros=[
+            _param(1, "MAT1", date(2026, 12, 31), 1000.0, 1000.0, [{"id_producto": "P1", "factor_uso": 1.0}]),
+            _param(2, "MAT2", date(2026, 11, 30), 500.0, 500.0, [{"id_producto": "P1", "factor_uso": 1.0}]),
+        ],
         planes={(2026, 12): plan_dic, (2027, 1): plan_ene},
         meses=[_mes(2026, 12, True), _mes(2027, 1, False)],
-        ajustes={(1, date(2026, 12, 20), "total"): 200.0},
+        ajustes={(1, date(2026, 12, 20), "total"): 200.0, (1, date(2026, 12, 20), "planta"): 200.0},
     )
     return RundownService(repository=repo, despacho_repository=DespachoFalso())
 
@@ -243,7 +247,17 @@ def test_base_dentro_del_mes_cierra_exacto(svc_base_2_dic):
 
 
 def test_ajuste_previo_a_base_se_ignora(svc_ajuste_viejo):
+    repo = svc_ajuste_viejo._repo
+    llamadas: List[Tuple[date, date]] = []
+    original = repo.get_stock_ajustes
+
+    def registrar(ids: Any, desde: date, hasta: date) -> Dict[Tuple[int, date, str], float]:
+        llamadas.append((desde, hasta))
+        return original(ids, desde, hasta)
+
+    repo.get_stock_ajustes = registrar
     r = svc_ajuste_viejo.get_supplier_rundown("PROV1", periodo="2027-01", alcance="total")
+    assert llamadas and llamadas[0][0] <= date(2026, 12, 20)
     assert r.materiales[0].stock_inicial_total == 1000.0
 
 

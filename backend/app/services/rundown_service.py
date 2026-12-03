@@ -11,7 +11,6 @@ from app.schemas.rundown import (
     RundownMaterialGrid,
     RundownSupplierReport,
     RundownTransitoCreate,
-    RundownTransitoOut,
     RundownSeccionItem,
     RundownSeccionCreate,
     RundownProveedorItem,

@@ -12,7 +12,6 @@ from app.schemas.rundown import (
 )
 
 _RANGO_MES = "fecha >= DATEFROMPARTS(?, ?, 1) AND fecha < DATEADD(month, 1, DATEFROMPARTS(?, ?, 1))"
-_RANGO_MES_PP = "pp.fecha >= DATEFROMPARTS(?, ?, 1) AND pp.fecha < DATEADD(month, 1, DATEFROMPARTS(?, ?, 1))"
 _NO_SEMANAL = "ISNULL(ia.nombre_archivo, '') NOT LIKE 'Plan Semanal%'"
 
 
@@ -153,34 +152,6 @@ class RundownRepository:
                         "factor_uso": float(r[14]),
                     })
             return list(params_dict.values())
-        finally:
-            cursor.close()
-            conn.close()
-
-    def get_produccion_planificada(
-        self, product_ids: List[str], fecha_desde: date, fecha_hasta: date
-    ) -> Dict[str, Dict[date, float]]:
-        if not product_ids:
-            return {}
-        conn: pyodbc.Connection = self._get_connection()
-        cursor = conn.cursor()
-        try:
-            placeholders = ",".join("?" for _ in product_ids)
-            sql = f"""
-                SELECT id_producto, fecha, CAST(cantidad_planificada AS FLOAT)
-                FROM dbo.produccion_planificada
-                WHERE id_producto IN ({placeholders})
-                  AND fecha >= ? AND fecha <= ?
-                ORDER BY fecha
-            """
-            params: List[Any] = list(product_ids) + [fecha_desde, fecha_hasta]
-            cursor.execute(sql, params)
-            rows = cursor.fetchall()
-            result: Dict[str, Dict[date, float]] = {pid: {} for pid in product_ids}
-            for pid, f_val, cant in rows:
-                if pid in result:
-                    result[pid][f_val] = float(cant)
-            return result
         finally:
             cursor.close()
             conn.close()
@@ -1312,10 +1283,6 @@ class RundownRepository:
         hoy = get_argentina_today()
         return date(hoy.year, hoy.month, 1)
 
-    def get_fecha_inicio_firme(self) -> date:
-        hoy = get_argentina_today()
-        return date(hoy.year, hoy.month, 1)
-
     def get_meses_con_detalle_diario(self) -> Set[Tuple[int, int]]:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
@@ -1585,41 +1552,101 @@ class RundownRepository:
             cursor.close()
             conn.close()
 
-    def _resolve_root_production_period(
-        self, cursor: pyodbc.Cursor, anio: int, mes: int, max_depth: int = 10
-    ) -> Tuple[int, int]:
-        visited: set = set()
-        curr_anio, curr_mes = anio, mes
+    @staticmethod
+    def _rangos_sql(meses: List[Tuple[int, int]], columna: str) -> Tuple[str, List[Any]]:
+        condiciones = " OR ".join(
+            f"({columna} >= DATEFROMPARTS(?, ?, 1) AND {columna} < DATEADD(month, 1, DATEFROMPARTS(?, ?, 1)))"
+            for _ in meses
+        )
+        params: List[Any] = [v for anio, mes in meses for v in _rango_mes(anio, mes)]
+        return f"({condiciones})", params
+
+    def _filas_plan(
+        self, cursor: pyodbc.Cursor, product_ids: List[str], meses: List[Tuple[int, int]]
+    ) -> List[Tuple[str, date, float, bool]]:
+        placeholders = ",".join("?" for _ in product_ids)
+        rangos, params_rangos = self._rangos_sql(meses, "pp.fecha")
+        cursor.execute(
+            f"""
+            SELECT pp.id_producto, pp.fecha,
+                   SUM(CAST(pp.cantidad_planificada AS FLOAT)) AS cantidad,
+                   CASE WHEN {_NO_SEMANAL} THEN 0 ELSE 1 END AS es_semanal
+            FROM dbo.produccion_planificada pp
+            LEFT JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
+            WHERE pp.id_producto IN ({placeholders}) AND {rangos}
+            GROUP BY pp.id_producto, pp.fecha, CASE WHEN {_NO_SEMANAL} THEN 0 ELSE 1 END
+            """,
+            list(product_ids) + params_rangos,
+        )
+        return [(str(r[0]), r[1], float(r[2] or 0.0), bool(r[3])) for r in cursor.fetchall()]
+
+    @staticmethod
+    def _copia_como_mes(copia: str) -> Optional[Tuple[int, int]]:
+        try:
+            anio_str, mes_str = copia.split("-")
+            return int(anio_str), int(mes_str)
+        except ValueError:
+            return None
+
+    @classmethod
+    def resolver_mes_raiz(
+        cls,
+        mes: Tuple[int, int],
+        meses_con_datos: Set[Tuple[int, int]],
+        proyecciones: Dict[Tuple[int, int], str],
+        max_depth: int = 10,
+    ) -> Optional[Tuple[int, int]]:
+        visitados: Set[str] = set()
+        actual: Optional[Tuple[int, int]] = mes
         for _ in range(max_depth):
-            cursor.execute(
-                f"""
-                SELECT COUNT(1)
-                FROM dbo.produccion_planificada pp
-                LEFT JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
-                WHERE {_RANGO_MES_PP} AND {_NO_SEMANAL}
-                """,
-                _rango_mes(curr_anio, curr_mes),
-            )
-            row = cursor.fetchone()
-            if row and row[0] > 0:
-                return curr_anio, curr_mes
+            if actual is None:
+                return None
+            if actual in meses_con_datos:
+                return actual
+            copia = proyecciones.get(actual)
+            if not copia or copia in visitados:
+                return None
+            visitados.add(copia)
+            actual = cls._copia_como_mes(copia)
+        return None
 
-            cursor.execute(
-                "SELECT periodo_copia FROM dbo.rundown_periodo_proyeccion WHERE anio = ? AND mes = ? AND activo = 1",
-                (curr_anio, curr_mes),
-            )
-            p_row = cursor.fetchone()
-            if not p_row or not p_row[0]:
-                break
+    def _meses_raiz(
+        self, cursor: pyodbc.Cursor, meses: List[Tuple[int, int]], hoy: date, max_depth: int = 10
+    ) -> Dict[Tuple[int, int], Tuple[int, int]]:
+        cursor.execute("SELECT anio, mes, periodo_copia FROM dbo.rundown_periodo_proyeccion WHERE activo = 1")
+        proyecciones = {
+            (int(r[0]), int(r[1])): str(r[2]).strip() for r in cursor.fetchall() if r[2]
+        }
 
-            copia_str = str(p_row[0]).strip()
-            if copia_str in visited:
-                break
-            visited.add(copia_str)
-            try:
-                curr_anio, curr_mes = [int(x) for x in copia_str.split("-")]
-            except Exception:
-                break
+        candidatos: Set[Tuple[int, int]] = set()
+        for mes in meses:
+            visitados: Set[str] = set()
+            actual: Optional[Tuple[int, int]] = mes
+            for _ in range(max_depth):
+                if actual is None:
+                    break
+                candidatos.add(actual)
+                copia = proyecciones.get(actual)
+                if not copia or copia in visitados:
+                    break
+                visitados.add(copia)
+                actual = self._copia_como_mes(copia)
+
+        rangos, params_rangos = self._rangos_sql(sorted(candidatos), "pp.fecha")
+        cursor.execute(
+            f"""
+            SELECT DISTINCT YEAR(pp.fecha), MONTH(pp.fecha)
+            FROM dbo.produccion_planificada pp
+            LEFT JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
+            WHERE {_NO_SEMANAL} AND {rangos}
+            """,
+            params_rangos,
+        )
+        meses_con_datos = {(int(r[0]), int(r[1])) for r in cursor.fetchall()}
+
+        resueltos = {m: self.resolver_mes_raiz(m, meses_con_datos, proyecciones, max_depth) for m in meses}
+        if all(r is not None for r in resueltos.values()):
+            return {m: r for m, r in resueltos.items() if r is not None}
 
         cursor.execute(
             f"""
@@ -1630,59 +1657,83 @@ class RundownRepository:
             ORDER BY pp.fecha DESC
             """
         )
-        latest = cursor.fetchone()
-        if latest:
-            return int(latest[0]), int(latest[1])
-        hoy = get_argentina_today()
-        return hoy.year, hoy.month
+        row = cursor.fetchone()
+        respaldo = (int(row[0]), int(row[1])) if row else (hoy.year, hoy.month)
+        return {m: r if r is not None else respaldo for m, r in resueltos.items()}
 
-    def get_plan_mes(self, product_ids: List[str], anio: int, mes: int) -> PlanMes:
+    def get_plan_rango(
+        self, product_ids: List[str], desde: date, hasta: date
+    ) -> Dict[Tuple[int, int], PlanMes]:
+        meses: List[Tuple[int, int]] = []
+        anio, mes = desde.year, desde.month
+        while (anio, mes) <= (hasta.year, hasta.month):
+            meses.append((anio, mes))
+            anio, mes = (anio + 1, 1) if mes == 12 else (anio, mes + 1)
+
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
             hoy = get_argentina_today()
-            tiene_detalle = (anio, mes) <= (hoy.year, hoy.month) or (anio, mes) in self._meses_con_detalle_diario_cursor(cursor)
-            if not product_ids:
-                return PlanMes(diario={}, volumen={}, tiene_detalle_diario=tiene_detalle)
+            con_detalle = self._meses_con_detalle_diario_cursor(cursor)
+            detalle = {m: m <= (hoy.year, hoy.month) or m in con_detalle for m in meses}
 
-            placeholders = ",".join("?" for _ in product_ids)
-            sql = f"""
-                SELECT pp.id_producto, pp.fecha,
-                       SUM(CAST(pp.cantidad_planificada AS FLOAT)) AS cantidad,
-                       CASE WHEN {_NO_SEMANAL} THEN 0 ELSE 1 END AS es_semanal
+            rangos, params_rangos = self._rangos_sql(meses, "pp.fecha")
+            cursor.execute(
+                f"""
+                SELECT pp.fecha, CASE WHEN {_NO_SEMANAL} THEN 0 ELSE 1 END AS es_semanal
                 FROM dbo.produccion_planificada pp
                 LEFT JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
-                WHERE pp.id_producto IN ({placeholders}) AND {_RANGO_MES_PP}
-                GROUP BY pp.id_producto, pp.fecha, CASE WHEN {_NO_SEMANAL} THEN 0 ELSE 1 END
-            """
-            cursor.execute(sql, list(product_ids) + list(_rango_mes(anio, mes)))
-            diario: Dict[str, Dict[date, float]] = {}
-            volumen: Dict[str, float] = {}
-            hay_no_semanal = False
-            for r in cursor.fetchall():
-                producto = str(r[0])
-                cantidad = float(r[2] or 0.0)
-                es_semanal = bool(r[3])
-                if not es_semanal:
-                    hay_no_semanal = True
-                    volumen[producto] = volumen.get(producto, 0.0) + cantidad
-                if es_semanal or tiene_detalle:
-                    dias = diario.setdefault(producto, {})
-                    dias[r[1]] = dias.get(r[1], 0.0) + cantidad
+                WHERE {rangos}
+                GROUP BY pp.fecha, CASE WHEN {_NO_SEMANAL} THEN 0 ELSE 1 END
+                HAVING SUM(CAST(pp.cantidad_planificada AS FLOAT)) > 0
+                """,
+                params_rangos,
+            )
+            dias_con_plan: Dict[Tuple[int, int], Set[date]] = {m: set() for m in meses}
+            for fecha, es_semanal in cursor.fetchall():
+                clave = (fecha.year, fecha.month)
+                if clave in dias_con_plan and (bool(es_semanal) or detalle[clave]):
+                    dias_con_plan[clave].add(fecha)
 
-            if not hay_no_semanal:
-                root_anio, root_mes = self._resolve_root_production_period(cursor, anio, mes)
-                if (root_anio, root_mes) != (anio, mes):
-                    cursor.execute(sql, list(product_ids) + list(_rango_mes(root_anio, root_mes)))
-                    for r in cursor.fetchall():
-                        if not bool(r[3]):
-                            producto = str(r[0])
-                            volumen[producto] = volumen.get(producto, 0.0) + float(r[2] or 0.0)
+            diario: Dict[Tuple[int, int], Dict[str, Dict[date, float]]] = {m: {} for m in meses}
+            volumen: Dict[Tuple[int, int], Dict[str, float]] = {m: {} for m in meses}
+            if product_ids:
+                for producto, fecha, cantidad, es_semanal in self._filas_plan(cursor, product_ids, meses):
+                    clave = (fecha.year, fecha.month)
+                    if not es_semanal:
+                        volumen[clave][producto] = volumen[clave].get(producto, 0.0) + cantidad
+                    if es_semanal or detalle[clave]:
+                        dias = diario[clave].setdefault(producto, {})
+                        dias[fecha] = dias.get(fecha, 0.0) + cantidad
 
-            return PlanMes(diario=diario, volumen=volumen, tiene_detalle_diario=tiene_detalle)
+                sin_volumen = [m for m in meses if not volumen[m]]
+                if sin_volumen:
+                    raices = {m: r for m, r in self._meses_raiz(cursor, sin_volumen, hoy).items() if r != m}
+                    if raices:
+                        volumen_raiz: Dict[Tuple[int, int], Dict[str, float]] = {}
+                        filas_raiz = self._filas_plan(cursor, product_ids, sorted(set(raices.values())))
+                        for producto, fecha, cantidad, es_semanal in filas_raiz:
+                            if not es_semanal:
+                                destino = volumen_raiz.setdefault((fecha.year, fecha.month), {})
+                                destino[producto] = destino.get(producto, 0.0) + cantidad
+                        for m, raiz in raices.items():
+                            volumen[m] = dict(volumen_raiz.get(raiz, {}))
+
+            return {
+                m: PlanMes(
+                    diario=diario[m],
+                    volumen=volumen[m],
+                    tiene_detalle_diario=detalle[m],
+                    dias_con_plan=frozenset(dias_con_plan[m]),
+                )
+                for m in meses
+            }
         finally:
             cursor.close()
             conn.close()
+
+    def get_plan_mes(self, product_ids: List[str], anio: int, mes: int) -> PlanMes:
+        return self.get_plan_rango(product_ids, date(anio, mes, 1), date(anio, mes, 1))[(anio, mes)]
 
     def search_materiales_catalogo(
         self, query: str, limit: int = 50
