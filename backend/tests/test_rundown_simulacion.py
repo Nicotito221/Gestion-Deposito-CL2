@@ -1,6 +1,12 @@
-from datetime import date
+from datetime import date, timedelta
 
-from app.services.rundown_simulacion import PlanMes, plan_vehiculos_mes
+from app.services.rundown_simulacion import (
+    EntradasDia,
+    PlanMes,
+    apertura_retroactiva,
+    plan_vehiculos_mes,
+    simular_stock,
+)
 
 D = lambda d: date(2027, 1, d)
 
@@ -45,3 +51,49 @@ def test_remanente_negativo_queda_en_cero():
     fechas = [D(1), D(2)]
     plan = PlanMes(diario={"P": {D(1): 500.0}}, volumen={"P": 100.0}, tiene_detalle_diario=False)
     assert plan_vehiculos_mes(fechas, set(fechas), plan, ["P"])["P"][D(2)] == 0.0
+
+
+def test_sin_redondeo_consumo_fraccionario():
+    fechas = [date(2027, 1, 1) + timedelta(days=i) for i in range(60)]
+    ent = {d: EntradasDia(uso=0.3) for d in fechas}
+    r = simular_stock(fechas, ent, 100.0, 100.0, False)
+    assert abs(r[-1].stock_total - 82.0) < 1e-9
+
+
+def test_serie_planta_suma_entregas_en_cualquier_alcance():
+    d = date(2027, 1, 1)
+    r = simular_stock([d], {d: EntradasDia(uso=100, entregas_planta=500)}, 1000.0, 3000.0, False)
+    assert r[0].stock_planta == 1400.0 and r[0].stock_total == 2900.0 and r[0].stock_cl2 == 1500.0
+
+
+def test_ajuste_solo_planta_recalcula_total_con_cl2_teorico():
+    d = date(2027, 1, 1)
+    r = simular_stock([d], {d: EntradasDia(uso=0, ajuste_planta=500)}, 800.0, 2000.0, False)
+    assert r[0].stock_planta == 500.0 and r[0].stock_total == 1700.0
+
+
+def test_scrap_resta_total_no_planta():
+    d = date(2027, 1, 1)
+    r = simular_stock([d], {d: EntradasDia(scrap=10)}, 100.0, 300.0, False)
+    assert r[0].stock_planta == 100.0 and r[0].stock_total == 290.0
+
+
+def test_dep_en_planta_suma_arribos():
+    d = date(2027, 1, 1)
+    r = simular_stock([d], {d: EntradasDia(uso=100, arribos_externos=300)}, 2000.0, 2000.0, True)
+    assert r[0].stock_planta == r[0].stock_total == 2200.0
+
+
+def test_dep_en_planta_ajuste_total_prevalece():
+    d = date(2027, 1, 1)
+    r = simular_stock([d], {d: EntradasDia(ajuste_planta=10, ajuste_total=20)}, 0.0, 0.0, True)
+    assert r[0].stock_total == r[0].stock_planta == 20.0
+
+
+def test_apertura_retroactiva_inversa_de_simular():
+    fechas = [date(2027, 1, i) for i in range(1, 4)]
+    ent = {fechas[0]: EntradasDia(uso=10, entregas_planta=5, arribos_externos=50, scrap=2),
+           fechas[2]: EntradasDia(uso=7)}
+    pl, tot = apertura_retroactiva(fechas, ent, 100.0, 400.0, False)
+    r = simular_stock(fechas, ent, pl, tot, False)
+    assert r[-1].stock_planta == 100.0 and r[-1].stock_total == 400.0
