@@ -47,3 +47,4 @@
 - [ ] En /trazabilidad, la pestana "Movimientos" lista eventos paginados y filtra por entidad, ID y rango de fechas; la pestana de pedidos no cambia.
 - [ ] En el detalle de un ingreso (Remitos) aparece la seccion "Trazabilidad" con alta, recepcion (con faltantes si corresponde) y, tras eliminar, el evento queda en Movimientos con entidad ingreso.
 - [ ] Un ajuste de stock desde el rundown, un arrastre de arribo y un cambio de calendario laboral generan su evento con el usuario que opero.
+- [ ] Despliegue: las migraciones 23, 24 y 25 deben correrse en ese orden antes de desplegar el backend; sin la 25 las escrituras fallan por el CHECK de auditoria.

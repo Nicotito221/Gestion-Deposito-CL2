@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
@@ -81,6 +81,8 @@ function formatearFechaEvento(fecha: string | null): string {
 function Movimientos() {
   const [entidad, setEntidad] = useState("all");
   const [idEntidad, setIdEntidad] = useState("");
+  const [idEntidadAplicado, setIdEntidadAplicado] = useState("");
+  const secuencia = useRef(0);
   const [desde, setDesde] = useState("");
   const [hasta, setHasta] = useState("");
   const [page, setPage] = useState(1);
@@ -91,26 +93,37 @@ function Movimientos() {
 
   const totalPaginas = Math.max(1, Math.ceil(total / TAMANIO_PAGINA_MOVIMIENTOS));
 
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setIdEntidadAplicado(idEntidad);
+      setPage(1);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [idEntidad]);
+
   const cargar = useCallback(async () => {
+    const mia = ++secuencia.current;
     try {
       setLoading(true);
       setError(null);
       const res = await getAuditoriaEventos({
         entidad: entidad === "all" ? undefined : entidad,
-        id_entidad: idEntidad.trim() || undefined,
+        id_entidad: idEntidadAplicado.trim() || undefined,
         desde: desde || undefined,
         hasta: hasta || undefined,
         page,
         page_size: TAMANIO_PAGINA_MOVIMIENTOS,
       });
+      if (mia !== secuencia.current) return;
       setItems(res.items);
       setTotal(res.total);
     } catch (err: unknown) {
+      if (mia !== secuencia.current) return;
       setError(err instanceof Error ? err.message : "Error al cargar los movimientos");
     } finally {
-      setLoading(false);
+      if (mia === secuencia.current) setLoading(false);
     }
-  }, [entidad, idEntidad, desde, hasta, page]);
+  }, [entidad, idEntidadAplicado, desde, hasta, page]);
 
   useEffect(() => {
     cargar();
@@ -141,7 +154,7 @@ function Movimientos() {
             <Input
               placeholder="ID (material, ingreso, mes...)"
               value={idEntidad}
-              onChange={(e) => cambiarFiltro(() => setIdEntidad(e.target.value))}
+              onChange={(e) => setIdEntidad(e.target.value)}
             />
             <Input type="date" value={desde} onChange={(e) => cambiarFiltro(() => setDesde(e.target.value))} />
             <Input type="date" value={hasta} onChange={(e) => cambiarFiltro(() => setHasta(e.target.value))} />

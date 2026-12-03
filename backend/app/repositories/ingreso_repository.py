@@ -8,7 +8,7 @@ from app.repositories.auditoria_repository import AuditoriaRepository
 from app.repositories.ingreso_calculo import cantidad_faltante, estado_final_recepcion
 from app.repositories.stock_movimientos import aplicar_ingreso_confirmado
 from app.schemas.ingreso import IngresoConfirmarRecepcion, IngresoCreate, IngresoRecepcionItem
-from app.services.auditoria_detalle import construir_detalle, items_cantidades
+from app.services.auditoria_detalle import construir_detalle, items_cantidades, tipo_evento_recepcion
 
 
 class IngresoRepository:
@@ -555,7 +555,7 @@ class IngresoRepository:
             self._auditoria.registrar_evento(
                 "ingreso",
                 str(id_ingreso),
-                "recepcion_incompleta" if faltantes else "recepcion",
+                tipo_evento_recepcion(faltantes),
                 user_id,
                 construir_detalle({
                     "factura": nro_factura.strip(),

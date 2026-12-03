@@ -188,6 +188,7 @@ export function Remitos() {
   const [detailModalOpen, setDetailModalOpen] = useState<boolean>(false);
   const [selectedDetail, setSelectedDetail] = useState<IngresoOut | null>(null);
   const [eventosDetalle, setEventosDetalle] = useState<EventoAuditoria[]>([]);
+  const secuenciaDetalle = useRef(0);
 
   const proveedoresList = useMemo(() => {
     const list: { id_proveedor: number; nombre: string; deposito_en_planta?: boolean }[] = [];
@@ -442,14 +443,20 @@ export function Remitos() {
   };
 
   const handleOpenDetailModal = async (idIngreso: number) => {
+    const mia = ++secuenciaDetalle.current;
     try {
       const res = await getIngresoById(idIngreso);
+      if (mia !== secuenciaDetalle.current) return;
       setSelectedDetail(res);
       setEventosDetalle([]);
       setDetailModalOpen(true);
       getAuditoriaEventos({ entidad: "ingreso", id_entidad: String(idIngreso), page_size: 50 })
-        .then((r) => setEventosDetalle([...r.items].reverse()))
-        .catch(() => setEventosDetalle([]));
+        .then((r) => {
+          if (mia === secuenciaDetalle.current) setEventosDetalle([...r.items].reverse());
+        })
+        .catch(() => {
+          if (mia === secuenciaDetalle.current) setEventosDetalle([]);
+        });
     } catch {
       toast.error("Error al cargar detalle del comprobante");
     }

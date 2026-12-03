@@ -68,7 +68,7 @@ class AuditoriaRepository:
                 condiciones.append("a.entidad = ?")
                 params.append(entidad)
             if id_entidad:
-                condiciones.append("a.id_entidad = ?")
+                condiciones.append("a.id_entidad = CAST(? AS VARCHAR(50))")
                 params.append(id_entidad)
             if desde:
                 condiciones.append("a.fecha >= ?")

@@ -38,6 +38,10 @@ ALTER TABLE dbo.auditoria ADD CONSTRAINT CK_auditoria_tipo_evento CHECK (tipo_ev
 ));
 GO
 
+IF EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_auditoria_ent' AND object_id = OBJECT_ID(N'dbo.auditoria'))
+    DROP INDEX IX_auditoria_ent ON dbo.auditoria;
+GO
+
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_auditoria_entidad' AND object_id = OBJECT_ID(N'dbo.auditoria'))
     CREATE INDEX IX_auditoria_entidad ON dbo.auditoria (entidad, id_entidad, fecha DESC);
 GO

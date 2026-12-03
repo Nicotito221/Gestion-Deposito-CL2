@@ -6,7 +6,7 @@ from app.core.config import get_db_connection
 from app.core.time import get_argentina_today, get_fecha_operativa_stock
 from app.repositories.auditoria_repository import AuditoriaRepository
 from app.repositories.stock_movimientos import aplicar_ingreso_confirmado, delta_confirmado, signo_stock
-from app.services.auditoria_detalle import construir_detalle
+from app.services.auditoria_detalle import construir_detalle, eventos_upsert_arribo
 from app.services.rundown_simulacion import PlanMes
 from app.schemas.rundown import (
     PlanSemanalItemConfirm,
@@ -1052,7 +1052,7 @@ class RundownRepository:
         cursor = conn.cursor()
         try:
             borrados: List[Tuple[str, float, str]] = []
-            ids_borrados: List[int] = []
+            filas_borradas: List[Dict[str, Any]] = []
             anterior: Optional[Tuple[str, float, str]] = None
             factura_clave = clave_factura(factura_numero)
             factura_busqueda = clave_busqueda_factura(factura_numero, factura_origen)
@@ -1061,7 +1061,8 @@ class RundownRepository:
                 cursor.execute(
                     f"""
                     DELETE FROM dbo.rundown_transito_arribo
-                    OUTPUT DELETED.estado, CAST(DELETED.cantidad AS FLOAT), DELETED.tipo_via, DELETED.id_transito
+                    OUTPUT DELETED.estado, CAST(DELETED.cantidad AS FLOAT), DELETED.tipo_via, DELETED.id_transito,
+                           DELETED.fecha_eta, DELETED.factura_numero
                     WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND destino = ?
                       AND {PREDICADO_FACTURA}{where}
                     """,
@@ -1069,7 +1070,13 @@ class RundownRepository:
                 )
                 filas = cursor.fetchall()
                 borrados.extend((str(f[0]), float(f[1] or 0.0), str(f[2])) for f in filas)
-                ids_borrados.extend(int(f[3]) for f in filas)
+                filas_borradas.extend(
+                    {
+                        "id": int(f[3]), "fecha": f[4], "cantidad": float(f[1] or 0.0),
+                        "estado": str(f[0]), "factura": str(f[5]) if f[5] else None,
+                    }
+                    for f in filas
+                )
                 return len(filas)
 
             def borrar_por_via_o_dia(fecha: date) -> None:
@@ -1082,20 +1089,12 @@ class RundownRepository:
 
             if cantidad == 0:
                 borrar_por_via_o_dia(fecha_eta)
-                for id_borrado, fila_borrada in zip(ids_borrados, borrados):
+                for tipo_evento, id_entidad, campos in eventos_upsert_arribo(
+                    id_material, fecha_eta, fecha_origen, tipo_via, 0.0, factura_clave or None,
+                    estado, None, None, filas_borradas,
+                ):
                     self._auditoria.registrar_evento(
-                        "arribo",
-                        str(id_borrado),
-                        "eliminacion",
-                        id_usuario,
-                        construir_detalle({
-                            "material": id_material,
-                            "fecha_origen": fecha_origen if fecha_origen != fecha_eta else None,
-                            "fecha_eta": fecha_eta,
-                            "cantidad": fila_borrada[1],
-                            "estado": fila_borrada[0],
-                        }),
-                        cursor=cursor,
+                        "arribo", id_entidad, tipo_evento, id_usuario, construir_detalle(campos), cursor=cursor
                     )
             else:
                 def leer_existentes(factura: str) -> Dict[int, Tuple[str, float, str]]:
@@ -1119,7 +1118,10 @@ class RundownRepository:
                     for id_origen, fila_origen in existentes.items():
                         cursor.execute("DELETE FROM dbo.rundown_transito_arribo WHERE id_transito = ?", (id_origen,))
                         borrados.append(fila_origen)
-                        ids_borrados.append(id_origen)
+                        filas_borradas.append({
+                            "id": id_origen, "fecha": fecha_eta, "cantidad": fila_origen[1],
+                            "estado": fila_origen[0], "factura": factura_busqueda or None,
+                        })
                     existentes = fusion_destino
                 id_destino, ids_sobrantes = elegir_filas_arribo(
                     [(i, v[0]) for i, v in existentes.items()], estado
@@ -1129,7 +1131,10 @@ class RundownRepository:
                         "DELETE FROM dbo.rundown_transito_arribo WHERE id_transito = ?", (id_sobrante,)
                     )
                     borrados.append(existentes[id_sobrante])
-                    ids_borrados.append(id_sobrante)
+                    filas_borradas.append({
+                        "id": id_sobrante, "fecha": fecha_eta, "cantidad": existentes[id_sobrante][1],
+                        "estado": existentes[id_sobrante][0], "factura": factura_clave or None,
+                    })
                 es_movimiento = fecha_origen is not None and fecha_origen != fecha_eta
                 if id_destino is not None:
                     cantidad = cantidad_en_destino(
@@ -1149,13 +1154,7 @@ class RundownRepository:
                         """,
                         (cantidad, po_numero, factura_clave or None, observacion, estado, id_destino),
                     )
-                    evento_arribo = (str(id_destino), "modificacion", {
-                        "material": id_material,
-                        "fecha_origen": fecha_origen if es_movimiento else None,
-                        "fecha_eta": fecha_eta,
-                        "cantidad_anterior": anterior[1],
-                        "cantidad": cantidad,
-                    })
+                    id_evento_destino = id_destino
                 else:
                     cursor.execute(
                         """
@@ -1166,19 +1165,14 @@ class RundownRepository:
                         """,
                         (id_proveedor, id_material, fecha_eta, tipo_via, po_numero, factura_clave or None, cantidad, observacion, estado, destino),
                     )
-                    evento_arribo = (str(int(cursor.fetchone()[0])), "alta", {
-                        "material": id_material,
-                        "fecha_origen": fecha_origen if es_movimiento else None,
-                        "fecha_eta": fecha_eta,
-                        "via": tipo_via,
-                        "cantidad": cantidad,
-                        "factura": factura_clave or None,
-                        "estado": estado,
-                    })
-                self._auditoria.registrar_evento(
-                    "arribo", evento_arribo[0], evento_arribo[1], id_usuario,
-                    construir_detalle(evento_arribo[2]), cursor=cursor,
-                )
+                    id_evento_destino = int(cursor.fetchone()[0])
+                for tipo_evento, id_entidad, campos in eventos_upsert_arribo(
+                    id_material, fecha_eta, fecha_origen, tipo_via, cantidad, factura_clave or None,
+                    estado, str(id_evento_destino), anterior[1] if anterior else None, filas_borradas,
+                ):
+                    self._auditoria.registrar_evento(
+                        "arribo", id_entidad, tipo_evento, id_usuario, construir_detalle(campos), cursor=cursor
+                    )
 
             delta = delta_confirmado(borrados, anterior, estado if cantidad != 0 else "planificado", cantidad, tipo_via)
             if destino == "total" and delta != 0:
