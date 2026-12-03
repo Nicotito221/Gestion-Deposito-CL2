@@ -15,14 +15,21 @@ BEGIN
 END
 GO
 
+IF NOT EXISTS (
+    SELECT 1 FROM sys.columns
+    WHERE object_id = OBJECT_ID(N'dbo.auditoria') AND name = N'detalle'
+      AND TYPE_NAME(user_type_id) = N'nvarchar' AND max_length = 2000
+)
+    ALTER TABLE dbo.auditoria ALTER COLUMN detalle NVARCHAR(1000) NULL;
+GO
+
+SET XACT_ABORT ON;
+BEGIN TRAN;
+
 IF EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_auditoria_entidad' AND parent_object_id = OBJECT_ID(N'dbo.auditoria'))
     ALTER TABLE dbo.auditoria DROP CONSTRAINT CK_auditoria_entidad;
 IF EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_auditoria_tipo_evento' AND parent_object_id = OBJECT_ID(N'dbo.auditoria'))
     ALTER TABLE dbo.auditoria DROP CONSTRAINT CK_auditoria_tipo_evento;
-GO
-
-ALTER TABLE dbo.auditoria ALTER COLUMN detalle NVARCHAR(1000) NULL;
-GO
 
 ALTER TABLE dbo.auditoria ADD CONSTRAINT CK_auditoria_entidad CHECK (entidad IN (
     'pedido', 'remito', 'conteo', 'stock', 'material', 'proveedor',
@@ -36,6 +43,8 @@ ALTER TABLE dbo.auditoria ADD CONSTRAINT CK_auditoria_tipo_evento CHECK (tipo_ev
     'alta', 'recepcion', 'recepcion_incompleta', 'eliminacion', 'stock_inicial',
     'calendario', 'plan_semanal'
 ));
+
+COMMIT TRAN;
 GO
 
 IF EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_auditoria_ent' AND object_id = OBJECT_ID(N'dbo.auditoria'))

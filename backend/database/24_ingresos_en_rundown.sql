@@ -43,22 +43,34 @@ IF NOT EXISTS (SELECT 1 FROM dbo.schema_migration WHERE version = '24')
 BEGIN
     BEGIN TRAN;
 
-    INSERT INTO dbo.rundown_transito_arribo (
-        id_proveedor, id_material, fecha_eta, tipo_via, po_numero, factura_numero,
-        cantidad, observacion, estado, destino
+    DECLARE @pendientes TABLE (
+        id_ingreso INT NOT NULL,
+        id_proveedor INT NOT NULL,
+        id_material VARCHAR(50) NOT NULL,
+        fecha_eta DATE NOT NULL,
+        tipo_via VARCHAR(30) NOT NULL,
+        po_numero VARCHAR(50) NULL,
+        factura_numero VARCHAR(50) NULL,
+        cantidad DECIMAL(18,4) NOT NULL,
+        observacion VARCHAR(255) NULL,
+        id_transito INT NULL,
+        PRIMARY KEY (id_ingreso, id_material)
+    );
+
+    INSERT INTO @pendientes (
+        id_ingreso, id_proveedor, id_material, fecha_eta, tipo_via, po_numero, factura_numero, cantidad, observacion
     )
     SELECT
+        im.id_ingreso,
         im.id_proveedor,
         imd.id_material,
         COALESCE(im.fecha_estimada_llegada, im.fecha_emision),
         COALESCE(im.tipo_via, 'Local'),
-        im.orden_compra,
-        im.numero_factura,
-        imd.cantidad_facturada - ISNULL(imd.cantidad_recibida, 0),
+        NULLIF(LTRIM(RTRIM(im.orden_compra)), ''),
+        LTRIM(RTRIM(im.numero_factura)),
+        SUM(imd.cantidad_facturada - ISNULL(imd.cantidad_recibida, 0)),
         CASE WHEN im.tipo_via IS NULL THEN 'Vía no informada (migración 24)'
-             ELSE 'Factura ' + im.numero_factura + ' pendiente de recepción' END,
-        'planificado',
-        'total'
+             ELSE 'Factura ' + LTRIM(RTRIM(im.numero_factura)) + ' pendiente de recepción' END
     FROM dbo.ingreso_material im
     INNER JOIN dbo.ingreso_material_detalle imd ON imd.id_ingreso = im.id_ingreso
     WHERE im.estado IN ('pendiente', 'parcial')
@@ -66,10 +78,54 @@ BEGIN
       AND COALESCE(im.fecha_estimada_llegada, im.fecha_emision) IS NOT NULL
       AND NOT EXISTS (
           SELECT 1 FROM dbo.rundown_transito_arribo a
-          WHERE a.id_material = imd.id_material
+          WHERE a.id_proveedor = im.id_proveedor
+            AND a.id_material = imd.id_material
+            AND a.destino = 'total'
             AND a.estado = 'planificado'
-            AND LTRIM(RTRIM(a.factura_numero)) = LTRIM(RTRIM(im.numero_factura))
-      );
+            AND LTRIM(RTRIM(ISNULL(a.factura_numero, ''))) = LTRIM(RTRIM(ISNULL(im.numero_factura, '')))
+      )
+    GROUP BY im.id_ingreso, im.id_proveedor, imd.id_material, im.fecha_estimada_llegada, im.fecha_emision,
+             im.tipo_via, im.orden_compra, im.numero_factura;
+
+    UPDATE p
+    SET id_transito = (
+        SELECT TOP 1 a.id_transito
+        FROM dbo.rundown_transito_arribo a
+        WHERE a.id_proveedor = p.id_proveedor
+          AND a.id_material = p.id_material
+          AND a.destino = 'total'
+          AND a.estado = 'planificado'
+          AND LTRIM(RTRIM(ISNULL(a.factura_numero, ''))) = ''
+          AND LTRIM(RTRIM(ISNULL(a.po_numero, ''))) = p.po_numero
+        ORDER BY a.id_transito DESC
+    )
+    FROM @pendientes p
+    WHERE p.po_numero IS NOT NULL;
+
+    WITH repetidos AS (
+        SELECT id_transito, ROW_NUMBER() OVER (PARTITION BY id_transito ORDER BY id_ingreso) AS orden
+        FROM @pendientes
+        WHERE id_transito IS NOT NULL
+    )
+    UPDATE repetidos SET id_transito = NULL WHERE orden > 1;
+
+    UPDATE a
+    SET factura_numero = p.factura_numero,
+        po_numero = p.po_numero,
+        cantidad = p.cantidad,
+        fecha_eta = p.fecha_eta,
+        tipo_via = p.tipo_via
+    FROM dbo.rundown_transito_arribo a
+    INNER JOIN @pendientes p ON p.id_transito = a.id_transito;
+
+    INSERT INTO dbo.rundown_transito_arribo (
+        id_proveedor, id_material, fecha_eta, tipo_via, po_numero, factura_numero,
+        cantidad, observacion, estado, destino
+    )
+    SELECT id_proveedor, id_material, fecha_eta, tipo_via, po_numero, factura_numero,
+           cantidad, observacion, 'planificado', 'total'
+    FROM @pendientes
+    WHERE id_transito IS NULL;
 
     INSERT INTO dbo.schema_migration (version, descripcion)
     VALUES ('24', 'Ingresos pendientes proyectados en el rundown');

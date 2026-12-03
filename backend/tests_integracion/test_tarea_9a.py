@@ -333,3 +333,77 @@ def test_migracion_24_es_idempotente_y_registra_version_una_vez():
     assert _fetch("SELECT COL_LENGTH('dbo.ingreso_material', 'tipo_via')")[0] is not None
     assert _fetch("SELECT 1 FROM sys.indexes WHERE name = 'UX_rta_clave_factura'") is not None
     assert _fetch("SELECT 1 FROM sys.indexes WHERE name = 'UX_rta_clave'") is None
+
+
+OC_MIGRACION = "TEST-9A-OC"
+
+
+def test_migracion_24_completa_el_planificado_sin_factura_de_la_misma_oc_y_suma_lineas(material_cl2: Dict[str, Any]):
+    id_material = material_cl2["id_material"]
+    eta = get_argentina_today() + timedelta(days=12)
+    id_ingreso = IngresoRepository().create_ingreso(
+        IngresoCreate(
+            id_proveedor=material_cl2["id_proveedor"],
+            numero_factura=FACTURA,
+            orden_compra=OC_MIGRACION,
+            fecha_estimada_llegada=eta,
+            tipo_via="Aereo",
+            items=[{"id_material": id_material, "cantidad_facturada": 30.0}],
+        )
+    )
+    version_original = _fetch("SELECT descripcion, aplicado_en FROM dbo.schema_migration WHERE version = '24'")
+    try:
+        _exec(
+            """
+            INSERT INTO dbo.ingreso_material_detalle (id_ingreso, id_material, cantidad_facturada, cantidad_recibida, conforme)
+            VALUES (?, ?, 20.0, 0.0, 1)
+            """,
+            (id_ingreso, id_material),
+        )
+        _exec("DELETE FROM dbo.rundown_transito_arribo WHERE id_material = ? AND factura_numero = ?", (id_material, FACTURA))
+        _exec(
+            """
+            INSERT INTO dbo.rundown_transito_arribo
+            (id_proveedor, id_material, fecha_eta, tipo_via, po_numero, factura_numero, cantidad, estado, destino)
+            VALUES (?, ?, ?, 'Maritimo', ?, NULL, 99.0, 'planificado', 'total')
+            """,
+            (material_cl2["id_proveedor"], id_material, eta - timedelta(days=5), f" {OC_MIGRACION} "),
+        )
+        id_manual = _fetch(
+            "SELECT id_transito FROM dbo.rundown_transito_arribo WHERE id_material = ? AND LTRIM(RTRIM(po_numero)) = ?",
+            (id_material, OC_MIGRACION),
+        )[0]
+        _exec("DELETE FROM dbo.schema_migration WHERE version = '24'")
+
+        execute_sql_file(MIGRACION)
+        filas = _fetchall(
+            """
+            SELECT id_transito, estado, CAST(cantidad AS FLOAT), fecha_eta, tipo_via, factura_numero
+            FROM dbo.rundown_transito_arribo
+            WHERE id_material = ? AND (factura_numero = ? OR LTRIM(RTRIM(po_numero)) = ?)
+            """,
+            (id_material, FACTURA, OC_MIGRACION),
+        )
+        assert filas == [(id_manual, "planificado", 50.0, eta, "Aereo", FACTURA)]
+
+        execute_sql_file(MIGRACION)
+        assert _fetchall(
+            """
+            SELECT id_transito, estado, CAST(cantidad AS FLOAT), fecha_eta, tipo_via, factura_numero
+            FROM dbo.rundown_transito_arribo
+            WHERE id_material = ? AND (factura_numero = ? OR LTRIM(RTRIM(po_numero)) = ?)
+            """,
+            (id_material, FACTURA, OC_MIGRACION),
+        ) == filas
+        assert _fetchall("SELECT COUNT(*) FROM dbo.schema_migration WHERE version = '24'") == [(1,)]
+    finally:
+        _exec(
+            "DELETE FROM dbo.rundown_transito_arribo WHERE id_material = ? AND LTRIM(RTRIM(po_numero)) = ?",
+            (id_material, OC_MIGRACION),
+        )
+        if version_original is not None:
+            _exec("DELETE FROM dbo.schema_migration WHERE version = '24'")
+            _exec(
+                "INSERT INTO dbo.schema_migration (version, descripcion, aplicado_en) VALUES ('24', ?, ?)",
+                (version_original[0], version_original[1]),
+            )

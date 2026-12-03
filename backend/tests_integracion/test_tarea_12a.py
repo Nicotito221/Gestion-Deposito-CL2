@@ -109,6 +109,13 @@ def test_migracion_25_es_idempotente():
         "SELECT max_length, TYPE_NAME(user_type_id) FROM sys.columns WHERE object_id = OBJECT_ID('dbo.auditoria') AND name = 'detalle'"
     )[0]
     assert longitud == (2000, "nvarchar")
+    assert _fetchall(
+        """
+        SELECT COUNT(*) FROM sys.check_constraints
+        WHERE parent_object_id = OBJECT_ID('dbo.auditoria')
+          AND name IN ('CK_auditoria_entidad', 'CK_auditoria_tipo_evento') AND is_not_trusted = 0
+        """
+    ) == [(2,)]
 
 
 def test_circuito_ingreso_deja_alta_recepcion_incompleta_y_eliminacion_con_usuario(material_cl2: Dict[str, Any]):
