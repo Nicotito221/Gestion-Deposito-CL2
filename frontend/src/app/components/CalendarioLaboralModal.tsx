@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import {
   Dialog,
   DialogContent,
@@ -46,7 +46,7 @@ export function CalendarioLaboralModal({
   onSaved,
 }: CalendarioLaboralModalProps) {
   const [selectedAnio, setSelectedAnio] = useState<number>(initialAnio || new Date().getFullYear());
-  const [selectedMes, setSelectedMes] = useState<number>(initialMes || 10);
+  const [selectedMes, setSelectedMes] = useState<number>(initialMes ?? new Date().getMonth() + 1);
   const [calData, setCalData] = useState<RundownCalendarioMesOut | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
@@ -56,6 +56,7 @@ export function CalendarioLaboralModal({
   const [targetDia, setTargetDia] = useState<RundownCalendarioDia | null>(null);
   const [inputPorcentaje, setInputPorcentaje] = useState<number>(100);
   const [mesesCargados, setMesesCargados] = useState<MesDisponibleItem[]>([]);
+  const calendarioRequestRef = useRef<number>(0);
 
   useEffect(() => {
     if (!open || mesesDisponibles) return;
@@ -65,23 +66,27 @@ export function CalendarioLaboralModal({
   }, [open, mesesDisponibles]);
 
   const loadCalendario = useCallback(async (anio: number, mes: number) => {
+    const requestId = ++calendarioRequestRef.current;
+    setDiasFactoresMap({});
     setLoading(true);
     try {
       const res = await getRundownCalendarioMes(anio, mes);
+      if (requestId !== calendarioRequestRef.current) return;
       setCalData(res);
       setSelectedAnio(res.anio);
       setSelectedMes(res.mes);
     } catch (err) {
+      if (requestId !== calendarioRequestRef.current) return;
       toast.error(err instanceof Error ? err.message : "Error al cargar calendario mensual");
     } finally {
-      setLoading(false);
+      if (requestId === calendarioRequestRef.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     if (open) {
       const a = initialAnio || new Date().getFullYear();
-      const m = initialMes || 10;
+      const m = initialMes ?? new Date().getMonth() + 1;
       setSelectedAnio(a);
       setSelectedMes(m);
       loadCalendario(a, m);
@@ -178,6 +183,7 @@ export function CalendarioLaboralModal({
         dias: payloadDias,
       });
 
+      setDiasFactoresMap({});
       toast.success(`Calendario de ${calData.mes_nombre} guardado y sincronizado`);
       onOpenChange(false);
       if (onSaved) {

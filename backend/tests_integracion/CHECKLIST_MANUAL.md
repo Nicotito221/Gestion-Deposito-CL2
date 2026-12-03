@@ -29,3 +29,13 @@
 - [ ] En modo TODOS, un material con depósito en planta no muestra desglose CL2 y otro sin esa marca sí.
 - [ ] Mover un pedido arrastrando mantiene la misma vía en origen y destino, y el material queda atenuado hasta que llega el recálculo del servidor.
 - [ ] Con un período inexistente en la URL/estado, se selecciona el mes firme (o el primero) en lugar del mes calendario.
+
+## Tarea 12: arrastre por via y correcciones menores
+
+- [ ] En Planta con deposito en planta, un dia con Maritimo 100 y Local 50 muestra dos sub-celdas; arrastrar Maritimo 100 a otro dia deja el origen en Local 50 y el destino en Maritimo 100.
+- [ ] Editar una sub-celda (clic) abre el modal con su propia via y cantidad y guarda sin tocar la otra via ni arribos de otra factura.
+- [ ] El boton Actualizar muestra el spinner al refrescar.
+- [ ] El KPI dice "celdas en riesgo" y el selector de periodo sigue visible si falla la consulta del rundown.
+- [ ] Al abrir el calendario laboral sin mes inicial se muestra el mes actual y los factores parciales no se arrastran al cambiar de mes ni tras guardar.
+- [ ] Agregar una proyeccion de horizonte dispara una sola consulta de rundown (pestana Network).
+- [ ] Alternar "solo riesgo" refresca con el filtro actual; el modal de stock del dia de apertura (sin celda) en TBAR propone CL2 = stock inicial total - stock inicial planta.
