@@ -1,6 +1,6 @@
 from datetime import date
 
-from app.repositories.rundown_repository import acciones_calendario_dia, agrupar_items_plan_semanal
+from app.repositories.rundown_repository import lineas_plan_semanal, sumas_plan_semanal
 from app.schemas.rundown import PlanSemanalItemConfirm
 
 
@@ -8,15 +8,15 @@ def _item(sd: str, pid: str, f: date, cant: float) -> PlanSemanalItemConfirm:
     return PlanSemanalItemConfirm(sd=sd, id_producto=pid, fecha=f, cantidad=cant)
 
 
-def test_agrupa_por_producto_y_fecha_sumando():
+def test_dos_sd_mismo_producto_y_fecha_conservan_lineas_y_suman_una_vez():
     f = date(2026, 12, 7)
-    items = [_item("SD1", "A", f, 10), _item("SD2", "A", f, 5), _item("SD1", "B", f, 3), _item("SD1", "A", date(2026, 12, 8), 2)]
-    res = agrupar_items_plan_semanal(items)
-    assert res == [("SD1", "A", f, 15.0), ("SD1", "B", f, 3.0), ("SD1", "A", date(2026, 12, 8), 2.0)]
+    items = [_item("SD1", "A", f, 10), _item("SD2", "A", f, 5), _item("SD1", "B", f, 3)]
+    assert lineas_plan_semanal(items) == [("SD1", "A", f, 10.0), ("SD2", "A", f, 5.0), ("SD1", "B", f, 3.0)]
+    assert sumas_plan_semanal(items) == [("A", f, 15.0), ("B", f, 3.0)]
 
 
-def test_calendario_solo_inserta_dia_laboral_nuevo_con_detalle():
-    assert acciones_calendario_dia(True, True, False) is True
-    assert acciones_calendario_dia(True, False, False) is False
-    assert acciones_calendario_dia(True, True, True) is False
-    assert acciones_calendario_dia(False, True, False) is False
+def test_triple_repetido_se_suma_en_la_linea():
+    f = date(2026, 12, 7)
+    items = [_item("SD1", "A", f, 10), _item("SD1", "A", f, 4)]
+    assert lineas_plan_semanal(items) == [("SD1", "A", f, 14.0)]
+    assert sumas_plan_semanal(items) == [("A", f, 14.0)]

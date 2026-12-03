@@ -27,18 +27,20 @@ def base_a_restaurar(tipo_borrado: str, restantes: Dict[str, float]) -> Dict[str
 PREDICADO_FACTURA = "LTRIM(RTRIM(ISNULL(factura_numero, ''))) = ?"
 
 
-def agrupar_items_plan_semanal(items: List[Any]) -> List[Tuple[str, str, date, float]]:
-    grupos: Dict[Tuple[str, date], List[Any]] = {}
+def lineas_plan_semanal(items: List[Any]) -> List[Tuple[str, str, date, float]]:
+    grupos: Dict[Tuple[str, str, date], float] = {}
+    for item in items:
+        clave = (item.sd, item.id_producto, item.fecha)
+        grupos[clave] = grupos.get(clave, 0.0) + float(item.cantidad)
+    return [(sd, pid, f, cant) for (sd, pid, f), cant in grupos.items()]
+
+
+def sumas_plan_semanal(items: List[Any]) -> List[Tuple[str, date, float]]:
+    grupos: Dict[Tuple[str, date], float] = {}
     for item in items:
         clave = (item.id_producto, item.fecha)
-        if clave not in grupos:
-            grupos[clave] = [item.sd, 0.0]
-        grupos[clave][1] += float(item.cantidad)
-    return [(sd, pid, f, cant) for (pid, f), (sd, cant) in grupos.items()]
-
-
-def acciones_calendario_dia(es_laboral: bool, tiene_detalle: bool, fecha_ya_planificada: bool) -> bool:
-    return es_laboral and tiene_detalle and not fecha_ya_planificada
+        grupos[clave] = grupos.get(clave, 0.0) + float(item.cantidad)
+    return [(pid, f, cant) for (pid, f), cant in grupos.items()]
 
 
 def clave_factura(factura_numero: Optional[str]) -> str:
@@ -1532,9 +1534,7 @@ class RundownRepository:
             fechas_existentes = {r[0] for r in cursor.fetchall()}
 
             for f, es_lab, _, factor in dias:
-                if not acciones_calendario_dia(es_lab, True, f in fechas_existentes):
-                    continue
-                if not fechas_existentes:
+                if not es_lab or f in fechas_existentes or not fechas_existentes:
                     continue
                 cursor.execute(
                     f"""
@@ -2509,14 +2509,15 @@ class RundownRepository:
             registros_linea = 0
             registros_plan = 0
 
-            agrupados = agrupar_items_plan_semanal(items)
-            for fecha_carga in sorted({f for _, _, f, _ in agrupados}):
+            lineas = lineas_plan_semanal(items)
+            sumas = sumas_plan_semanal(items)
+            for fecha_carga in sorted({f for _, _, f, _ in lineas}):
                 cursor.execute(
                     "DELETE FROM dbo.rundown_plan_semanal_linea WHERE id_seccion = ? AND fecha = ?",
                     (id_seccion, fecha_carga),
                 )
 
-            for sd, id_producto, fecha, cantidad in agrupados:
+            for sd, id_producto, fecha, cantidad in lineas:
                 cursor.execute(
                     """
                     INSERT INTO dbo.rundown_plan_semanal_linea
@@ -2527,6 +2528,7 @@ class RundownRepository:
                 )
                 registros_linea += 1
 
+            for id_producto, fecha, cantidad in sumas:
                 cursor.execute(
                     """
                     IF NOT EXISTS (SELECT 1 FROM dbo.producto WHERE id_producto = ?)
