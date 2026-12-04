@@ -1,5 +1,6 @@
 from typing import List, Optional
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 
 from app.core.auth_deps import ROLES_DEPOSITO, ROLES_JEFATURA, id_usuario_de, require_roles, require_user
 from app.core.errors import error_interno
@@ -41,7 +42,7 @@ async def parse_invoice_document(
         content = await file.read(MAX_PDF_BYTES + 1)
         if len(content) > MAX_PDF_BYTES:
             raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="El PDF supera los 15 MB.")
-        return parser_service.parse_pdf_invoice(content, file.filename)
+        return await run_in_threadpool(parser_service.parse_pdf_invoice, content, file.filename)
     except HTTPException:
         raise
     except Exception as e:

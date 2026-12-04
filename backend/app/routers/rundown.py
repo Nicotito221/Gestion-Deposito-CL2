@@ -1,6 +1,7 @@
 from datetime import date
 from typing import List, Literal, Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 
 from app.core.auth_deps import ROLES_PLANTA, id_usuario_de, require_roles, require_user
 from app.core.errors import error_interno
@@ -326,7 +327,7 @@ async def preview_plan_semanal(
     service: RundownService = Depends(get_rundown_service),
 ) -> PlanSemanalPreviewOut:
     contents = await file.read()
-    return service.preview_plan_semanal(id_seccion, contents, override_fecha_inicio)
+    return await run_in_threadpool(service.preview_plan_semanal, id_seccion, contents, override_fecha_inicio)
 
 
 @router.post("/secciones/{id_seccion}/plan-semanal/confirmar", response_model=PlanSemanalConfirmOut)
