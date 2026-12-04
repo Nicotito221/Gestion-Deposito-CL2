@@ -36,7 +36,8 @@ def material_nuevo() -> Iterator[Dict[str, Any]]:
         assert r.status_code == 201, r.text
         fecha_base: date = e._fetch("SELECT fecha_stock_inicial FROM dbo.rundown_parametro_material WHERE id_material = ?", (e.MATERIAL,))[0]
         assert fecha_base is not None
-        yield {"client": client, "h": h, "fecha_base": fecha_base}
+        id_parametro = int(e._fetch("SELECT id_parametro FROM dbo.rundown_parametro_material WHERE id_material = ?", (e.MATERIAL,))[0])
+        yield {"client": client, "h": h, "fecha_base": fecha_base, "id_proveedor": id_proveedor, "id_parametro": id_parametro}
     finally:
         e._limpiar()
 
@@ -78,3 +79,46 @@ def test_conteo_anterior_al_stock_inicial_pasa_a_ser_el_nuevo_punto_de_partida(m
     siguiente = _celda(material_nuevo, base)
     assert siguiente["stock_planta"] == 200.0 - siguiente["uso"]
     assert siguiente["stock_cl2"] == 300.0
+
+
+def _ajuste_rundown(m: Dict[str, Any], f: date, total: float, planta: float) -> None:
+    r = m["client"].put("/api/rundown/stock-ajuste", headers=m["h"], json={
+        "id_parametro": m["id_parametro"], "id_proveedor": m["id_proveedor"], "id_material": e.MATERIAL, "fecha": f.isoformat(),
+        "tipo_stock": "total", "stock_ajustado": total, "stock_planta": planta, "stock_cl2": total - planta,
+    })
+    assert r.status_code == 200, r.text
+
+
+def test_ajuste_manual_anterior_al_stock_inicial_recalcula_los_dias_siguientes(material_nuevo):
+    base = material_nuevo["fecha_base"]
+    anterior = base - timedelta(days=1)
+    r = material_nuevo["client"].put("/api/rundown/ingreso-dia", headers=material_nuevo["h"], json={
+        "id_proveedor": material_nuevo["id_proveedor"], "id_material": e.MATERIAL, "fecha_eta": base.isoformat(),
+        "tipo_via": "Maritimo", "cantidad": 50, "factura_numero": "ZZT-FA", "estado": "planificado", "destino": "total",
+    })
+    assert r.status_code == 200, r.text
+
+    _ajuste_rundown(material_nuevo, anterior, 30, 30)
+    assert _celda(material_nuevo, anterior)["stock_final"] == 30.0
+    assert _celda(material_nuevo, base)["stock_final"] == 80.0
+
+    _ajuste_rundown(material_nuevo, anterior, 20, 20)
+    assert _celda(material_nuevo, base)["stock_final"] == 70.0
+
+
+def test_ajuste_posterior_hecho_a_mano_se_respeta(material_nuevo):
+    base = material_nuevo["fecha_base"]
+    _ajuste_rundown(material_nuevo, base + timedelta(days=2), 400, 100)
+    _ajuste_rundown(material_nuevo, base - timedelta(days=1), 20, 20)
+    assert _celda(material_nuevo, base)["stock_final"] == 20.0
+    assert _celda(material_nuevo, base + timedelta(days=2))["stock_final"] == 400.0
+
+
+def test_ajuste_desde_pantalla_de_stock_con_fecha_anterior_se_aplica(material_nuevo):
+    anterior = material_nuevo["fecha_base"] - timedelta(days=1)
+    r = material_nuevo["client"].put(f"/api/stock/deposito/{e.MATERIAL}", headers=material_nuevo["h"], json={
+        "fecha": anterior.isoformat(), "nuevo_stock_planta": 120,
+    })
+    assert r.status_code == 200, r.text
+    assert e._fetch("SELECT fecha_stock_inicial FROM dbo.rundown_parametro_material WHERE id_material = ?", (e.MATERIAL,))[0] == anterior
+    assert _celda(material_nuevo, anterior)["stock_planta"] == 120.0

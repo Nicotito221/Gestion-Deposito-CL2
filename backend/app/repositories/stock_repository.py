@@ -448,16 +448,17 @@ class StockRepository:
                             rpm_id, p_id, id_material, target_date, cur_total, observacion or "Ajuste manual desde Gestión de Stock",
                         ),
                     )
-                    if r[2] and r[2] == target_date:
+                    if r[2] and target_date <= r[2]:
                         cursor.execute(
                             """
                             UPDATE dbo.rundown_parametro_material
-                            SET stock_inicial_planta = ?,
+                            SET fecha_stock_inicial = ?,
+                                stock_inicial_planta = ?,
                                 stock_inicial_total = ?,
                                 stock_inicial_referencia = ?
                             WHERE id_parametro = ?
                             """,
-                            (cur_planta, cur_total, cur_total, rpm_id),
+                            (target_date, cur_planta, cur_total, cur_total, rpm_id),
                         )
 
             self._auditoria.registrar_evento(

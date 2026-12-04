@@ -887,23 +887,23 @@ class RundownRepository:
                 target_total = float(stock_ajustado)
                 valores_a_guardar = [("total", target_total)]
 
-            if fecha_init and fecha == fecha_init:
+            if fecha_init and fecha <= fecha_init:
                 if target_planta is not None and target_total is None:
                     target_total = total_base_con_planta(target_planta, base_total, base_planta)
                 if target_planta is not None and target_total is not None:
                     cursor.execute(
-                        "UPDATE dbo.rundown_parametro_material SET stock_inicial_planta = ?, stock_inicial_total = ?, stock_inicial_referencia = ? WHERE id_parametro = ?",
-                        (target_planta, target_total, target_total, id_parametro),
+                        "UPDATE dbo.rundown_parametro_material SET fecha_stock_inicial = ?, stock_inicial_planta = ?, stock_inicial_total = ?, stock_inicial_referencia = ? WHERE id_parametro = ?",
+                        (fecha, target_planta, target_total, target_total, id_parametro),
                     )
                 elif target_planta is not None:
                     cursor.execute(
-                        "UPDATE dbo.rundown_parametro_material SET stock_inicial_planta = ? WHERE id_parametro = ?",
-                        (target_planta, id_parametro),
+                        "UPDATE dbo.rundown_parametro_material SET fecha_stock_inicial = ?, stock_inicial_planta = ? WHERE id_parametro = ?",
+                        (fecha, target_planta, id_parametro),
                     )
                 elif target_total is not None:
                     cursor.execute(
-                        "UPDATE dbo.rundown_parametro_material SET stock_inicial_total = ?, stock_inicial_referencia = ? WHERE id_parametro = ?",
-                        (target_total, target_total, id_parametro),
+                        "UPDATE dbo.rundown_parametro_material SET fecha_stock_inicial = ?, stock_inicial_total = ?, stock_inicial_referencia = ? WHERE id_parametro = ?",
+                        (fecha, target_total, target_total, id_parametro),
                     )
 
             tipo_evento_stock = tipo_stock if tipo_stock in dict(valores_a_guardar) else valores_a_guardar[0][0]
