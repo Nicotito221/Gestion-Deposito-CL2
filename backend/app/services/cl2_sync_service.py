@@ -1,7 +1,7 @@
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional
 import urllib.request
 import urllib.error
@@ -18,6 +18,8 @@ REINTENTO_BASE_MINUTOS = 5
 REINTENTO_MAX_MINUTOS = 240
 LOTE_OUTBOX = 50
 TAMANIO_PAGINA = 1000
+LOTE_IDS_PEDIDO = 150
+DIAS_RELECTURA_CERRADOS = 7
 
 ESTADOS_REMITO_LOCAL = {
     "anulado": "anulado",
@@ -514,39 +516,71 @@ class Cl2SyncService:
 
         self.procesar_outbox()
         self._aplicar_recepciones_ingresos()
-
-        pedidos_remotos = self._get_todo(
-            "pedidos_cl2",
-            "select=id_pedido,estado,preparado_por_nombre,fecha_despacho,fecha_entrega,pedidos_cl2_detalle(id_material,cantidad_preparada,cantidad_entregada,cantidad_pallets_preparada,estado)&estado=in.(en_preparacion,completo,parcial)",
-            "id_pedido.asc",
-        )
-        remitos_pedidos = self._get_todo("remitos_cl2", "select=*,remitos_cl2_detalle(*)&id_pedido=not.is.null", "id_remito.asc")
-        if remitos_pedidos is None:
-            logger.error("No se pudieron leer los remitos de CL2; se omite la aplicación de pedidos en este ciclo.")
-            return
-
-        if pedidos_remotos:
-            conn = get_db_connection()
-            try:
-                cursor = conn.cursor()
-                cursor.execute("SELECT TOP 1 id_usuario FROM dbo.usuario WHERE activo = 1 ORDER BY id_usuario ASC")
-                u_row = cursor.fetchone()
-                default_user_id = int(u_row[0]) if u_row else 1
-
-                for p in pedidos_remotos:
-                    id_pedido = int(p["id_pedido"])
-                    try:
-                        self._aplicar_pedido_remoto(
-                            cursor,
-                            p,
-                            [r for r in remitos_pedidos if r.get("id_pedido") == id_pedido],
-                            default_user_id,
-                        )
-                        conn.commit()
-                    except Exception as e:
-                        conn.rollback()
-                        logger.error("Error aplicando el pedido #%s desde CL2: %s", id_pedido, str(e))
-            finally:
-                conn.close()
-
+        self._aplicar_pedidos_remotos()
         self.sync_ingresos_historicos_pendientes()
+
+    def _aplicar_pedidos_remotos(self) -> None:
+        conn = get_db_connection()
+        try:
+            cursor = conn.cursor()
+            ids_pedidos = ids_pedidos_a_sincronizar(cursor, get_argentina_now_naive() - timedelta(days=DIAS_RELECTURA_CERRADOS))
+            conn.commit()
+            if not ids_pedidos:
+                return
+            pedidos_remotos: List[Dict[str, Any]] = []
+            remitos_pedidos: List[Dict[str, Any]] = []
+            for lote in lotes(ids_pedidos, LOTE_IDS_PEDIDO):
+                filtro_ids = ",".join(str(i) for i in lote)
+                pedidos_lote = self._get_todo(
+                    "pedidos_cl2",
+                    "select=id_pedido,estado,preparado_por_nombre,fecha_despacho,fecha_entrega,pedidos_cl2_detalle(id_material,cantidad_preparada,cantidad_entregada,cantidad_pallets_preparada,estado)"
+                    f"&estado=in.(en_preparacion,completo,parcial)&id_pedido=in.({filtro_ids})",
+                    "id_pedido.asc",
+                )
+                remitos_lote = self._get_todo("remitos_cl2", f"select=*,remitos_cl2_detalle(*)&id_pedido=in.({filtro_ids})", "id_remito.asc")
+                if pedidos_lote is None or remitos_lote is None:
+                    logger.error("No se pudieron leer pedidos o remitos de CL2; se omite la aplicación de pedidos en este ciclo.")
+                    return
+                pedidos_remotos.extend(pedidos_lote)
+                remitos_pedidos.extend(remitos_lote)
+
+            remitos_por_pedido = agrupar_por_pedido(remitos_pedidos)
+            cursor.execute("SELECT TOP 1 id_usuario FROM dbo.usuario WHERE activo = 1 ORDER BY id_usuario ASC")
+            u_row = cursor.fetchone()
+            default_user_id = int(u_row[0]) if u_row else 1
+
+            for p in pedidos_remotos:
+                id_pedido = int(p["id_pedido"])
+                try:
+                    self._aplicar_pedido_remoto(cursor, p, remitos_por_pedido.get(id_pedido, []), default_user_id)
+                    conn.commit()
+                except Exception as e:
+                    conn.rollback()
+                    logger.error("Error aplicando el pedido #%s desde CL2: %s", id_pedido, str(e))
+        finally:
+            conn.close()
+
+
+def ids_pedidos_a_sincronizar(cursor: Any, cerrados_desde: datetime) -> List[int]:
+    cursor.execute(
+        """
+        SELECT id_pedido FROM dbo.pedido
+        WHERE estado NOT IN ('completo', 'cancelado')
+           OR COALESCE(fecha_entrega, fecha_despacho) >= ?
+        ORDER BY id_pedido
+        """,
+        (cerrados_desde,),
+    )
+    return [int(r[0]) for r in cursor.fetchall()]
+
+
+def lotes(valores: List[int], tamanio: int) -> List[List[int]]:
+    return [valores[i:i + tamanio] for i in range(0, len(valores), tamanio)]
+
+
+def agrupar_por_pedido(remitos: List[Dict[str, Any]]) -> Dict[int, List[Dict[str, Any]]]:
+    agrupados: Dict[int, List[Dict[str, Any]]] = {}
+    for r in remitos:
+        if r.get("id_pedido") is not None:
+            agrupados.setdefault(int(r["id_pedido"]), []).append(r)
+    return agrupados
