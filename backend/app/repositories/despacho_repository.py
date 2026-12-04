@@ -89,7 +89,7 @@ class DespachoRepository:
                        AND target.mes = source.mes
                     WHEN MATCHED THEN
                         UPDATE SET cantidad = ?, observacion = ?,
-                                   fecha_actualizacion = SYSUTCDATETIME(), id_usuario_actualizacion = ?
+                                   fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2), id_usuario_actualizacion = ?
                     WHEN NOT MATCHED THEN
                         INSERT (id_producto, empresa_destino, anio, mes, cantidad, observacion, id_usuario_creacion)
                         VALUES (source.id_producto, source.empresa_destino, source.anio, source.mes, ?, ?, ?);

@@ -758,7 +758,7 @@ class PedidoRepository:
                 cursor.execute(
                     """
                     INSERT INTO dbo.auditoria (entidad, id_entidad, tipo_evento, id_usuario, fecha, detalle)
-                    VALUES ('pedido', ?, 'preparacion', ?, GETDATE(), 'Avance de preparación registrado en depósito')
+                    VALUES ('pedido', ?, 'preparacion', ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2), 'Avance de preparación registrado en depósito')
                     """,
                     (str(id_pedido), user_id_final),
                 )
@@ -830,7 +830,7 @@ class PedidoRepository:
                 cursor.execute(
                     """
                     INSERT INTO dbo.auditoria (entidad, id_entidad, tipo_evento, id_usuario, fecha, detalle)
-                    VALUES ('pedido', ?, 'despacho', ?, GETDATE(), ?)
+                    VALUES ('pedido', ?, 'despacho', ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2), ?)
                     """,
                     (str(id_pedido), user_id_final, f"Remito {id_remito_generado} emitido — {obs_remito}"),
                 )
@@ -953,7 +953,7 @@ class PedidoRepository:
             cursor.execute(
                 """
                 INSERT INTO dbo.auditoria (entidad, id_entidad, tipo_evento, id_usuario, fecha, detalle)
-                VALUES ('pedido', ?, 'ajuste', ?, GETDATE(), ?)
+                VALUES ('pedido', ?, 'ajuste', ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2), ?)
                 """,
                 (str(id_pedido), id_usuario, f"Pedido cancelado — Motivo: {motivo.strip()}"[:500]),
             )
@@ -995,10 +995,10 @@ class PedidoRepository:
                 WHEN MATCHED THEN
                     UPDATE SET valor = source.valor, 
                                descripcion = COALESCE(source.descripcion, target.descripcion),
-                               fecha_actualizacion = SYSDATETIME()
+                               fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                 WHEN NOT MATCHED THEN
                     INSERT (clave, valor, descripcion, fecha_actualizacion)
-                    VALUES (source.clave, source.valor, source.descripcion, SYSDATETIME());
+                    VALUES (source.clave, source.valor, source.descripcion, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2));
                 """,
                 (clave, valor, descripcion),
             )
@@ -1070,7 +1070,7 @@ class PedidoRepository:
                     """
                     UPDATE dbo.stock_deposito
                     SET stock_actual = CASE WHEN ISNULL(stock_actual, 0) - ? < 0 THEN 0 ELSE ROUND(ISNULL(stock_actual, 0) - ?, 2) END,
-                        fecha_actualizacion = GETDATE()
+                        fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                     OUTPUT ISNULL(deleted.stock_actual, 0), inserted.stock_actual
                     WHERE id_material = ?
                     """,
@@ -1086,14 +1086,14 @@ class PedidoRepository:
                     stk_ant = 0.0
                     stk_post = 0.0
                     cursor.execute(
-                        "INSERT INTO dbo.stock_deposito (id_material, stock_actual, fecha_actualizacion) VALUES (?, 0.0, GETDATE())",
+                        "INSERT INTO dbo.stock_deposito (id_material, stock_actual, fecha_actualizacion) VALUES (?, 0.0, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2))",
                         (target_mat,),
                     )
 
                 cursor.execute(
                     """
                     INSERT INTO dbo.movimiento_stock (id_material, tipo, cantidad, stock_anterior, stock_posterior, id_pedido, id_remito, id_usuario, fecha, observacion)
-                    VALUES (?, 'egreso_pedido', ?, ?, ?, ?, ?, ?, GETDATE(), ?)
+                    VALUES (?, 'egreso_pedido', ?, ?, ?, ?, ?, ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2), ?)
                     """,
                     (
                         target_mat,
@@ -1133,10 +1133,10 @@ class PedidoRepository:
                 USING (SELECT ? AS id_material, ? AS delta) AS source
                 ON (target.id_material = source.id_material)
                 WHEN MATCHED THEN
-                    UPDATE SET stock_planta = target.stock_planta + source.delta, fecha_actualizacion = GETDATE()
+                    UPDATE SET stock_planta = target.stock_planta + source.delta, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                 WHEN NOT MATCHED THEN
                     INSERT (id_material, stock_actual, stock_planta, stock_warehouse, fecha_actualizacion)
-                    VALUES (source.id_material, 0.0, source.delta, 0.0, GETDATE());
+                    VALUES (source.id_material, 0.0, source.delta, 0.0, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2));
                 """,
                 (target_mat, target_delta),
             )
@@ -1144,7 +1144,7 @@ class PedidoRepository:
             cursor.execute(
                 """
                 INSERT INTO dbo.movimiento_stock (id_material, tipo, cantidad, stock_anterior, stock_posterior, id_pedido, id_remito, id_usuario, fecha, observacion)
-                VALUES (?, 'ingreso_pedido', ?, ?, ?, ?, ?, ?, GETDATE(), ?)
+                VALUES (?, 'ingreso_pedido', ?, ?, ?, ?, ?, ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2), ?)
                 """,
                 (
                     target_mat,

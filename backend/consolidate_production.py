@@ -187,7 +187,7 @@ def is_future_tentative_column(header: str, firm_month: int = 9) -> bool:
 
 def read_table_rows(filepath: str, preferred_sheet_hint: str = '') -> Tuple[List[str], List[Dict[str, Any]], int]:
     ext = os.path.splitext(filepath)[1].lower()
-    detected_year = datetime.datetime.now().year
+    detected_year = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=-3))).year
 
     if ext in ('.xlsx', '.xlsm', '.xltx', '.xltm'):
         wb = openpyxl.load_workbook(filepath, data_only=True, read_only=True)
@@ -339,7 +339,7 @@ class ProductionConsolidator:
         self.tentative_columns_f1: List[str] = []
         self.tentative_columns_f2: List[str] = []
         self.custom_tentative_dates: Dict[int, str] = dict(DEFAULT_TENTATIVE_DATES)
-        self.plan_year: int = datetime.datetime.now().year
+        self.plan_year: int = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=-3))).year
 
     def register_demand_item(self, item: ProductionItem) -> None:
         self.demand_items[item.canonical_pn] = item

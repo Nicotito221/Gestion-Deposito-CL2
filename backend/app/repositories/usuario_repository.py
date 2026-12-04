@@ -113,7 +113,7 @@ class UsuarioRepository:
                 OUTPUT INSERTED.id_usuario, INSERTED.username, INSERTED.password_hash, INSERTED.nombre,
                        INSERTED.apellido, INSERTED.rol, INSERTED.sector, INSERTED.email, INSERTED.activo,
                        INSERTED.fecha_creacion, INSERTED.ultimo_acceso
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, SYSUTCDATETIME())
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2))
                 """,
                 (username, password_hash, nombre, apellido, rol, sector, email, 1 if activo else 0),
             )
@@ -187,7 +187,7 @@ class UsuarioRepository:
         cur = conn.cursor()
         try:
             cur.execute(
-                "UPDATE dbo.usuario SET ultimo_acceso = SYSUTCDATETIME() WHERE id_usuario = ?",
+                "UPDATE dbo.usuario SET ultimo_acceso = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2) WHERE id_usuario = ?",
                 (id_usuario,),
             )
             conn.commit()

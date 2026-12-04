@@ -365,7 +365,7 @@ class RundownRepository:
                     """
                     UPDATE dbo.rundown_diario
                     SET consumo_real = NULL,
-                        fecha_actualizacion = SYSDATETIME(),
+                        fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2),
                         id_usuario_actualizacion = ?
                     WHERE id_material = ? AND fecha = ?
                     """,
@@ -382,7 +382,7 @@ class RundownRepository:
                         UPDATE SET
                             target.consumo_estimado = src.val,
                             target.consumo_real = src.val,
-                            target.fecha_actualizacion = SYSDATETIME(),
+                            target.fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2),
                             target.id_usuario_actualizacion = src.id_usuario
                     WHEN NOT MATCHED BY TARGET THEN
                         INSERT (
@@ -393,7 +393,7 @@ class RundownRepository:
                         VALUES (
                             src.id_material, src.fecha, 0,
                             src.val, src.val,
-                            SYSDATETIME(), src.id_usuario
+                            CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2), src.id_usuario
                         );
                     """,
                     (id_material, fecha, val, user_id),
@@ -921,7 +921,7 @@ class RundownRepository:
                     USING (SELECT ? AS id_parametro, ? AS fecha, ? AS tipo_stock) AS source
                     ON (target.id_parametro = source.id_parametro AND target.fecha = source.fecha AND target.tipo_stock = source.tipo_stock)
                     WHEN MATCHED THEN
-                        UPDATE SET stock_ajustado = ?, observacion = ?, fecha_creacion = SYSUTCDATETIME()
+                        UPDATE SET stock_ajustado = ?, observacion = ?, fecha_creacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                     WHEN NOT MATCHED THEN
                         INSERT (id_parametro, id_proveedor, id_material, fecha, tipo_stock, stock_ajustado, observacion)
                         VALUES (?, ?, ?, ?, ?, ?, ?);
@@ -946,10 +946,10 @@ class RundownRepository:
                         USING (SELECT ? AS id_material, ? AS stock_actual) AS source
                         ON (target.id_material = source.id_material)
                         WHEN MATCHED THEN
-                            UPDATE SET stock_actual = source.stock_actual, fecha_actualizacion = SYSUTCDATETIME()
+                            UPDATE SET stock_actual = source.stock_actual, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                         WHEN NOT MATCHED THEN
                             INSERT (id_material, stock_actual, stock_planta, stock_warehouse, fecha_actualizacion)
-                            VALUES (source.id_material, source.stock_actual, 0.0, 0.0, SYSUTCDATETIME());
+                            VALUES (source.id_material, source.stock_actual, 0.0, 0.0, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2));
                         """,
                         (id_material, target_cl2),
                     )
@@ -960,7 +960,7 @@ class RundownRepository:
                                 id_material, tipo, cantidad, stock_anterior, stock_posterior,
                                 id_usuario, fecha, observacion
                             )
-                            VALUES (?, 'ajuste_manual', ?, ?, ?, ?, SYSUTCDATETIME(), ?);
+                            VALUES (?, 'ajuste_manual', ?, ?, ?, ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2), ?);
                             """,
                             (
                                 id_material,
@@ -979,10 +979,10 @@ class RundownRepository:
                         USING (SELECT ? AS id_material, ? AS stock_planta) AS source
                         ON (target.id_material = source.id_material)
                         WHEN MATCHED THEN
-                            UPDATE SET stock_planta = source.stock_planta, fecha_actualizacion = SYSUTCDATETIME()
+                            UPDATE SET stock_planta = source.stock_planta, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                         WHEN NOT MATCHED THEN
                             INSERT (id_material, stock_actual, stock_planta, stock_warehouse, fecha_actualizacion)
-                            VALUES (source.id_material, 0.0, source.stock_planta, 0.0, SYSUTCDATETIME());
+                            VALUES (source.id_material, 0.0, source.stock_planta, 0.0, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2));
                         """,
                         (id_material, target_planta),
                     )
@@ -993,7 +993,7 @@ class RundownRepository:
                                 id_material, tipo, cantidad, stock_anterior, stock_posterior,
                                 id_usuario, fecha, observacion
                             )
-                            VALUES (?, 'ajuste_manual', ?, ?, ?, ?, SYSUTCDATETIME(), ?);
+                            VALUES (?, 'ajuste_manual', ?, ?, ?, ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2), ?);
                             """,
                             (
                                 id_material,
@@ -1632,10 +1632,10 @@ class RundownRepository:
                     ) AS source
                     ON (target.id_material = source.id_material)
                     WHEN MATCHED THEN
-                        UPDATE SET stock_actual = 0.0, fecha_actualizacion = SYSUTCDATETIME()
+                        UPDATE SET stock_actual = 0.0, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                     WHEN NOT MATCHED THEN
                         INSERT (id_material, stock_actual, fecha_actualizacion)
-                        VALUES (source.id_material, 0.0, SYSUTCDATETIME());
+                        VALUES (source.id_material, 0.0, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2));
                     """,
                     (id_proveedor, id_proveedor, id_proveedor),
                 )
@@ -1819,7 +1819,7 @@ class RundownRepository:
                     USING (SELECT ? AS fecha) AS source
                     ON (target.fecha = source.fecha)
                     WHEN MATCHED THEN
-                        UPDATE SET es_laboral = ?, observacion = ?, fecha_actualizacion = SYSUTCDATETIME()
+                        UPDATE SET es_laboral = ?, observacion = ?, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                     WHEN NOT MATCHED THEN
                         INSERT (fecha, es_laboral, observacion) VALUES (?, ?, ?);
                     """,
@@ -1861,7 +1861,7 @@ class RundownRepository:
                     USING (SELECT ? AS fecha) AS source
                     ON (target.fecha = source.fecha)
                     WHEN MATCHED THEN
-                        UPDATE SET es_laboral = ?, observacion = ?, fecha_actualizacion = SYSUTCDATETIME()
+                        UPDATE SET es_laboral = ?, observacion = ?, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                     WHEN NOT MATCHED THEN
                         INSERT (fecha, es_laboral, observacion) VALUES (?, ?, ?);
                     """,
@@ -1928,7 +1928,7 @@ class RundownRepository:
                             """
                             INSERT INTO dbo.produccion_planificada
                             (id_producto, fecha, cantidad_planificada, id_importacion, id_usuario, fecha_carga)
-                            VALUES (?, ?, ?, ?, ?, SYSUTCDATETIME())
+                            VALUES (?, ?, ?, ?, ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2))
                             """,
                             (pid, f, nueva_cant, id_imp, id_usr),
                         )
@@ -2465,10 +2465,10 @@ class RundownRepository:
                     USING (SELECT ? AS id_material, ? AS stock_planta) AS source
                     ON (target.id_material = source.id_material)
                     WHEN MATCHED THEN
-                        UPDATE SET stock_planta = source.stock_planta, fecha_actualizacion = SYSUTCDATETIME()
+                        UPDATE SET stock_planta = source.stock_planta, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                     WHEN NOT MATCHED THEN
                         INSERT (id_material, stock_actual, stock_planta, stock_warehouse, fecha_actualizacion)
-                        VALUES (source.id_material, 0.0, source.stock_planta, 0.0, SYSUTCDATETIME());
+                        VALUES (source.id_material, 0.0, source.stock_planta, 0.0, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2));
                     """,
                     (id_material, planta_in),
                 )
@@ -2906,10 +2906,10 @@ class RundownRepository:
                         UPDATE SET target.cantidad_planificada = src.cantidad_planificada,
                                    target.id_importacion = src.id_importacion,
                                    target.id_usuario = src.id_usuario,
-                                   target.fecha_carga = SYSDATETIME()
+                                   target.fecha_carga = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                     WHEN NOT MATCHED THEN
                         INSERT (id_producto, fecha, cantidad_planificada, id_importacion, id_usuario, fecha_carga)
-                        VALUES (src.id_producto, src.fecha, src.cantidad_planificada, src.id_importacion, src.id_usuario, SYSDATETIME());
+                        VALUES (src.id_producto, src.fecha, src.cantidad_planificada, src.id_importacion, src.id_usuario, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2));
                     """,
                     (id_producto, fecha, cantidad, id_importacion, user_id),
                 )

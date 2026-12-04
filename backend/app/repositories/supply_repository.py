@@ -40,7 +40,7 @@ BEGIN
         anio INT NOT NULL,
         mes INT NOT NULL CHECK (mes BETWEEN 1 AND 12),
         id_importacion INT NULL,
-        fecha_carga DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+        fecha_carga DATETIME2 NOT NULL DEFAULT CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2),
         CONSTRAINT PK_plan_mes_diario PRIMARY KEY (anio, mes)
     );
 END
@@ -306,10 +306,10 @@ class SupplyRepository:
                     UPDATE SET 
                         target.cantidad_planificada = src.cantidad_planificada,
                         target.id_usuario = src.id_usuario,
-                        target.fecha_carga = SYSDATETIME()
+                        target.fecha_carga = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                 WHEN NOT MATCHED BY TARGET THEN
                     INSERT (id_producto, fecha, cantidad_planificada, id_importacion, id_usuario, fecha_carga)
-                    VALUES (src.id_producto, src.fecha, src.cantidad_planificada, 1, src.id_usuario, SYSDATETIME());
+                    VALUES (src.id_producto, src.fecha, src.cantidad_planificada, 1, src.id_usuario, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2));
                 """,
                 (id_producto, fecha, int(round(float(cantidad))), user_id),
             )
@@ -325,7 +325,7 @@ class SupplyRepository:
                 USING (SELECT ? AS fecha) AS source
                 ON (target.fecha = source.fecha)
                 WHEN MATCHED THEN
-                    UPDATE SET es_laboral = ?, observacion = ?, fecha_actualizacion = SYSUTCDATETIME()
+                    UPDATE SET es_laboral = ?, observacion = ?, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                 WHEN NOT MATCHED THEN
                     INSERT (fecha, es_laboral, observacion) VALUES (?, ?, ?);
                 """,
@@ -356,7 +356,7 @@ class SupplyRepository:
                     """
                     INSERT INTO dbo.usuario (username, password_hash, nombre, apellido, rol, activo, fecha_creacion)
                     OUTPUT INSERTED.id_usuario
-                    VALUES ('operario', 'hash_init', 'Operario', 'Sistema', 'operario_deposito', 1, SYSDATETIME())
+                    VALUES ('operario', 'hash_init', 'Operario', 'Sistema', 'operario_deposito', 1, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2))
                     """
                 )
                 id_usuario = int(cursor.fetchone()[0])
@@ -468,7 +468,7 @@ class SupplyRepository:
                         USING (SELECT ? AS anio, ? AS mes) AS source
                         ON target.anio = source.anio AND target.mes = source.mes
                         WHEN MATCHED THEN
-                            UPDATE SET id_importacion = ?, fecha_carga = SYSDATETIME()
+                            UPDATE SET id_importacion = ?, fecha_carga = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                         WHEN NOT MATCHED THEN
                             INSERT (anio, mes, id_importacion) VALUES (?, ?, ?);
                         """,
@@ -497,7 +497,7 @@ class SupplyRepository:
                         USING (SELECT ? AS fecha) AS source
                         ON (target.fecha = source.fecha)
                         WHEN MATCHED THEN
-                            UPDATE SET es_laboral = ?, observacion = ?, fecha_actualizacion = SYSUTCDATETIME()
+                            UPDATE SET es_laboral = ?, observacion = ?, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                         WHEN NOT MATCHED THEN
                             INSERT (fecha, es_laboral, observacion) VALUES (?, ?, ?);
                         """,
@@ -564,10 +564,10 @@ class SupplyRepository:
                             target.cantidad_planificada = source.cantidad_planificada,
                             target.id_importacion = source.id_importacion,
                             target.id_usuario = source.id_usuario,
-                            target.fecha_carga = SYSDATETIME()
+                            target.fecha_carga = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                     WHEN NOT MATCHED BY TARGET THEN
                         INSERT (id_producto, fecha, cantidad_planificada, id_importacion, id_usuario, fecha_carga)
-                        VALUES (source.id_producto, source.fecha, source.cantidad_planificada, source.id_importacion, source.id_usuario, SYSDATETIME());
+                        VALUES (source.id_producto, source.fecha, source.cantidad_planificada, source.id_importacion, source.id_usuario, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2));
                     """
                 )
                 cursor.execute("DROP TABLE #staging_plan")

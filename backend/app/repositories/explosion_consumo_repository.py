@@ -39,7 +39,7 @@ class ExplosionConsumoRepository:
                         fecha DATE NOT NULL,
                         cantidad DECIMAL(18,4) NOT NULL,
                         id_importacion INT NULL,
-                        fecha_generacion DATETIME2 NOT NULL DEFAULT SYSDATETIME()
+                        fecha_generacion DATETIME2 NOT NULL DEFAULT CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                     );
                     CREATE INDEX IX_explosion_consumo_material_material ON dbo.explosion_consumo_material (id_material, fecha);
                     CREATE INDEX IX_explosion_consumo_material_periodo ON dbo.explosion_consumo_material (anio, mes, tipo_periodo);

@@ -335,7 +335,7 @@ class BomService:
                 ON target.id_padre = source.id_padre AND target.id_hijo = source.id_hijo
                 WHEN MATCHED THEN
                     UPDATE SET cantidad = ?, unidad = ?, observacion = ?,
-                               fecha_actualizacion = SYSUTCDATETIME(), id_usuario_actualizacion = ?
+                               fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2), id_usuario_actualizacion = ?
                 WHEN NOT MATCHED THEN
                     INSERT (id_padre, id_hijo, cantidad, unidad, observacion, id_usuario_creacion)
                     VALUES (source.id_padre, source.id_hijo, ?, ?, ?, ?);

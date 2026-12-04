@@ -314,10 +314,10 @@ class StockRepository:
                         USING (SELECT ? AS id_material, ? AS stock_actual) AS source
                         ON (target.id_material = source.id_material)
                         WHEN MATCHED THEN
-                            UPDATE SET stock_actual = source.stock_actual, fecha_actualizacion = SYSUTCDATETIME()
+                            UPDATE SET stock_actual = source.stock_actual, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                         WHEN NOT MATCHED THEN
                             INSERT (id_material, stock_actual, stock_warehouse, fecha_actualizacion)
-                            VALUES (source.id_material, source.stock_actual, 0.0, SYSUTCDATETIME());
+                            VALUES (source.id_material, source.stock_actual, 0.0, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2));
                         """,
                         (id_material, target_cl2),
                     )
@@ -327,7 +327,7 @@ class StockRepository:
                             id_material, tipo, cantidad, stock_anterior, stock_posterior,
                             id_usuario, fecha, observacion
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, SYSUTCDATETIME(), ?);
+                        VALUES (?, ?, ?, ?, ?, ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2), ?);
                         """,
                         (
                             id_material,
@@ -357,10 +357,10 @@ class StockRepository:
                         USING (SELECT ? AS id_material, ? AS stock_planta) AS source
                         ON (target.id_material = source.id_material)
                         WHEN MATCHED THEN
-                            UPDATE SET stock_planta = source.stock_planta, fecha_actualizacion = SYSUTCDATETIME()
+                            UPDATE SET stock_planta = source.stock_planta, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                         WHEN NOT MATCHED THEN
                             INSERT (id_material, stock_actual, stock_planta, stock_warehouse, fecha_actualizacion)
-                            VALUES (source.id_material, 0.0, source.stock_planta, 0.0, SYSUTCDATETIME());
+                            VALUES (source.id_material, 0.0, source.stock_planta, 0.0, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2));
                         """,
                         (id_material, target_planta),
                     )
@@ -381,7 +381,7 @@ class StockRepository:
                                 USING (SELECT ? AS id_parametro, ? AS fecha, ? AS tipo_stock) AS source
                                 ON (target.id_parametro = source.id_parametro AND target.fecha = source.fecha AND target.tipo_stock = source.tipo_stock)
                                 WHEN MATCHED THEN
-                                    UPDATE SET stock_ajustado = ?, observacion = ?, fecha_creacion = SYSUTCDATETIME()
+                                    UPDATE SET stock_ajustado = ?, observacion = ?, fecha_creacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                                 WHEN NOT MATCHED THEN
                                     INSERT (id_parametro, id_proveedor, id_material, fecha, tipo_stock, stock_ajustado, observacion)
                                     VALUES (?, ?, ?, ?, ?, ?, ?);
@@ -399,7 +399,7 @@ class StockRepository:
                             id_material, tipo, cantidad, stock_anterior, stock_posterior,
                             id_usuario, fecha, observacion
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, SYSUTCDATETIME(), ?);
+                        VALUES (?, ?, ?, ?, ?, ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2), ?);
                         """,
                         (
                             id_material,
@@ -437,7 +437,7 @@ class StockRepository:
                         USING (SELECT ? AS id_parametro, ? AS fecha, 'total' AS tipo_stock) AS source
                         ON (target.id_parametro = source.id_parametro AND target.fecha = source.fecha AND target.tipo_stock = source.tipo_stock)
                         WHEN MATCHED THEN
-                            UPDATE SET stock_ajustado = ?, observacion = ?, fecha_creacion = SYSUTCDATETIME()
+                            UPDATE SET stock_ajustado = ?, observacion = ?, fecha_creacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                         WHEN NOT MATCHED THEN
                             INSERT (id_parametro, id_proveedor, id_material, fecha, tipo_stock, stock_ajustado, observacion)
                             VALUES (?, ?, ?, ?, 'total', ?, ?);
@@ -1029,7 +1029,7 @@ class StockRepository:
                     codigo_caja VARCHAR(50) NOT NULL UNIQUE,
                     nombre VARCHAR(150) NOT NULL,
                     activo BIT NOT NULL DEFAULT 1,
-                    fecha_creacion DATETIME2 NOT NULL DEFAULT SYSDATETIME()
+                    fecha_creacion DATETIME2 NOT NULL DEFAULT CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                 );
             END;
             IF OBJECT_ID('dbo.caja_pedido_item', 'U') IS NULL
