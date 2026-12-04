@@ -52,6 +52,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { useAuth } from "../context/AuthContext";
+import { PERMISOS_RUTA } from "../permisos";
 import {
   getIngresos,
   getIngresoById,
@@ -87,6 +88,7 @@ const statusConfig: Record<string, { label: string; color: string; icon: typeof 
 export function Remitos() {
   const { hasRole } = useAuth();
   const canDeleteRemito = hasRole(["gerente", "jefe"]);
+  const canVerTrazabilidad = hasRole(PERMISOS_RUTA["/trazabilidad"]);
 
   const [ingresos, setIngresos] = useState<IngresoOut[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -450,6 +452,7 @@ export function Remitos() {
       setSelectedDetail(res);
       setEventosDetalle([]);
       setDetailModalOpen(true);
+      if (!canVerTrazabilidad) return;
       getAuditoriaEventos({ entidad: "ingreso", id_entidad: String(idIngreso), page_size: 50 })
         .then((r) => {
           if (mia === secuenciaDetalle.current) setEventosDetalle([...r.items].reverse());
