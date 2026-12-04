@@ -46,7 +46,7 @@ class ConteoService:
         )
 
         rs = self._get_rundown_service()
-        planta_stocks = rs.get_planta_stocks_map(t_date)
+        planta_stocks = rs.get_planta_cierre_map(t_date)
 
         for it in raw_items:
             mat_id = it["id_material"]
@@ -70,7 +70,7 @@ class ConteoService:
         user_id = id_usuario
 
         rs = self._get_rundown_service()
-        planta_stocks = rs.get_planta_stocks_map(target_date)
+        planta_stocks = rs.get_planta_cierre_map(target_date)
 
         items_dict = []
         for it in data.items:

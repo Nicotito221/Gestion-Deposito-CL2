@@ -320,3 +320,9 @@ def test_cantidad_en_destino_suma_solo_con_mismo_estado():
     assert cantidad_en_destino(100.0, fila, "confirmado", True) == 100.0
     assert cantidad_en_destino(100.0, fila, "planificado", False) == 100.0
     assert cantidad_en_destino(100.0, None, "planificado", True) == 100.0
+
+
+def test_cierre_del_dia_es_el_de_la_fecha_pedida(svc_remito_dia_3):
+    m = svc_remito_dia_3.get_cierre_stocks_map(date(2026, 12, 4))
+    assert m["MAT1"]["stock_planta"] == 1000.0 - 4 * 100.0 + 500.0
+    assert svc_remito_dia_3.get_planta_cierre_map(date(2026, 12, 4)) == {"MAT1": 1100.0}

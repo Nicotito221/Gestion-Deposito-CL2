@@ -920,18 +920,16 @@ class RundownService:
             mensaje=f"Plan semanal para {seccion['nombre']} guardado exitosamente. Se sincronizaron {reg_plan} registros de producción.",
         )
 
-    def get_cierre_ayer_stocks_map(
-        self, target_date: Optional[date] = None, materiales: Optional[Set[str]] = None
+    def get_cierre_stocks_map(
+        self, fecha: date, materiales: Optional[Set[str]] = None
     ) -> Dict[str, Dict[str, float]]:
-        t_date = target_date or get_fecha_operativa_stock()
-        ayer = t_date - timedelta(days=1)
         report = self.get_supplier_rundown(
-            identifier="TODOS", alcance="total", periodo=f"{ayer.year:04d}-{ayer.month:02d}", materiales=materiales
+            identifier="TODOS", alcance="total", periodo=f"{fecha.year:04d}-{fecha.month:02d}", materiales=materiales
         )
-        ayer_str = ayer.strftime("%Y-%m-%d")
+        fecha_str = fecha.strftime("%Y-%m-%d")
         result: Dict[str, Dict[str, float]] = {}
         for m in report.materiales:
-            celda = next((c for c in m.dias if c.fecha == ayer_str), None)
+            celda = next((c for c in m.dias if c.fecha == fecha_str), None)
             if celda is None:
                 continue
             result[m.id_material] = {
@@ -940,6 +938,15 @@ class RundownService:
                 "stock_total": round(celda.stock_planta + celda.stock_cl2, 2),
             }
         return result
+
+    def get_cierre_ayer_stocks_map(
+        self, target_date: Optional[date] = None, materiales: Optional[Set[str]] = None
+    ) -> Dict[str, Dict[str, float]]:
+        t_date = target_date or get_fecha_operativa_stock()
+        return self.get_cierre_stocks_map(t_date - timedelta(days=1), materiales)
+
+    def get_planta_cierre_map(self, fecha: date) -> Dict[str, float]:
+        return {k: v["stock_planta"] for k, v in self.get_cierre_stocks_map(fecha).items()}
 
     def get_planta_stocks_map(self, target_date: Optional[date] = None) -> Dict[str, float]:
         m = self.get_cierre_ayer_stocks_map(target_date)
