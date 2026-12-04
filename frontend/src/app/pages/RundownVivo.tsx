@@ -65,6 +65,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { CalendarioLaboralModal } from "../components/CalendarioLaboralModal";
+import { SelectorPeriodo } from "../components/SelectorPeriodo";
 import {
   getRundownSecciones,
   createRundownSeccion,
@@ -1836,32 +1837,11 @@ export function RundownVivo() {
               <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
                 Período:
               </span>
-              <Select
+              <SelectorPeriodo
+                periodos={mesesDisponibles}
                 value={selectedPeriodo}
-                onValueChange={(val) => setSelectedPeriodo(val)}
-              >
-                <SelectTrigger className="h-8 w-60 text-xs font-medium bg-slate-50/50 border-slate-300">
-                  <SelectValue placeholder="Seleccionar Período" />
-                </SelectTrigger>
-                <SelectContent className="min-w-[15rem]">
-                  {mesesDisponibles.map((p) => (
-                    <SelectItem key={p.periodo} value={p.periodo} className="text-xs">
-                      <div className="flex items-center justify-between w-full gap-2">
-                        <span>{p.label}</span>
-                        {p.es_firme ? (
-                          <Badge className="bg-emerald-600 text-white text-[9px] px-1 py-0 h-4">Firme</Badge>
-                        ) : p.es_finalizado ? (
-                          <Badge variant="outline" className="text-[9px] px-1 py-0 h-4 border-slate-300 bg-slate-100 text-slate-500 font-normal">Finalizado</Badge>
-                        ) : p.es_proyectado_manual ? (
-                          <Badge variant="outline" className="text-[9px] px-1 py-0 h-4 border-purple-300 bg-purple-50 text-purple-700">Extendido</Badge>
-                        ) : (
-                          <Badge variant="outline" className="text-[9px] px-1 py-0 h-4 border-slate-300 text-slate-500">Proy.</Badge>
-                        )}
-                      </div>
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                onChange={setSelectedPeriodo}
+              />
 
               <Button
                 size="sm"
