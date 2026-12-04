@@ -11,7 +11,7 @@ from app.schemas.rundown import PlanSemanalItemConfirm
 
 pytestmark = pytest.mark.skipif(os.getenv("RUNDOWN_DB_PRUEBA") != "1", reason="requiere GestionDeposito_prueba")
 
-ANIO, MES = 2027, 3
+ANIO, MES = 2032, 3
 PRODUCTO = "T10-PROD"
 
 
@@ -61,7 +61,7 @@ def limpieza() -> Iterator[None]:
     yield
     _exec("DELETE FROM dbo.rundown_plan_semanal_linea WHERE id_producto = ?", (PRODUCTO,))
     _exec("DELETE FROM dbo.produccion_planificada WHERE id_producto = ?", (PRODUCTO,))
-    _exec("DELETE FROM dbo.rundown_calendario_laboral WHERE fecha >= '2027-03-01' AND fecha < '2027-04-01'")
+    _exec("DELETE FROM dbo.rundown_calendario_laboral WHERE fecha >= '2032-03-01' AND fecha < '2032-04-01'")
     _exec("DELETE FROM dbo.importacion_archivo WHERE nombre_archivo = 'T10 base'")
     _exec(
         "DELETE FROM dbo.importacion_archivo WHERE nombre_archivo = "
@@ -125,11 +125,11 @@ def test_calendario_no_cambia_suma_del_mes_tentativo(limpieza):
     repo = RundownRepository()
     _exec("IF NOT EXISTS (SELECT 1 FROM dbo.producto WHERE id_producto = ?) INSERT INTO dbo.producto (id_producto, nombre, descripcion, sector, activo) VALUES (?, ?, ?, 'T10', 1)", (PRODUCTO, PRODUCTO, PRODUCTO, PRODUCTO))
     repo.save_plan_semanal_linea(1, [PlanSemanalItemConfirm(sd="SD1", id_producto=PRODUCTO, fecha=date(ANIO, MES, 2), cantidad=10)])
-    antes = _fetch("SELECT SUM(cantidad_planificada) FROM dbo.produccion_planificada WHERE fecha >= '2027-03-01' AND fecha < '2027-04-01'")[0]
+    antes = _fetch("SELECT SUM(cantidad_planificada) FROM dbo.produccion_planificada WHERE fecha >= '2032-03-01' AND fecha < '2032-04-01'")[0]
     repo.save_calendario_dias_con_suministro(
         ANIO, MES, [(date(ANIO, MES, 3), True, None, 1.0), (date(ANIO, MES, 6), False, None, 1.0)]
     )
-    despues = _fetch("SELECT SUM(cantidad_planificada) FROM dbo.produccion_planificada WHERE fecha >= '2027-03-01' AND fecha < '2027-04-01'")[0]
+    despues = _fetch("SELECT SUM(cantidad_planificada) FROM dbo.produccion_planificada WHERE fecha >= '2032-03-01' AND fecha < '2032-04-01'")[0]
     assert antes == despues
 
 

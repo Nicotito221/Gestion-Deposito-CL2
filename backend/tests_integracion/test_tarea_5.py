@@ -64,7 +64,7 @@ def test_plan_mes_actual_y_siguiente(repo):
         try:
             cursor.execute(
                 """
-                SELECT COUNT(*)
+                SELECT DISTINCT pp.id_producto
                 FROM dbo.produccion_planificada pp
                 INNER JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
                 WHERE ia.nombre_archivo NOT LIKE 'Plan Semanal%'
@@ -72,7 +72,7 @@ def test_plan_mes_actual_y_siguiente(repo):
                 """,
                 (*siguiente, *siguiente),
             )
-            no_semanales = cursor.fetchone()[0]
+            no_semanales = {str(r[0]) for r in cursor.fetchall()} & set(productos)
         finally:
             cursor.close()
             conn.close()

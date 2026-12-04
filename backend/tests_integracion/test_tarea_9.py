@@ -58,15 +58,19 @@ def _cant_ajustes(id_parametro: int) -> Tuple[int, float]:
 def parametro_planta() -> Iterator[Dict[str, Any]]:
     row = _fetch(
         """
-        SELECT TOP 1 m.id_parametro, m.id_proveedor, m.id_material
+        SELECT TOP 1 m.id_parametro, m.id_proveedor, m.id_material, ISNULL(p.deposito_en_planta, 0)
         FROM dbo.rundown_parametro_material m
         JOIN dbo.proveedor p ON p.id_proveedor = m.id_proveedor
-        WHERE m.activo = 1 AND ISNULL(p.deposito_en_planta, 0) = 1
+        WHERE m.activo = 1
+        ORDER BY ISNULL(p.deposito_en_planta, 0) DESC, m.id_parametro
         """
     )
     if not row:
-        pytest.fail("no hay proveedor con deposito_en_planta en la base de prueba")
+        pytest.fail("no hay parametros de rundown activos en la base de prueba")
     datos = {"id_parametro": int(row[0]), "id_proveedor": int(row[1]), "id_material": str(row[2])}
+    marcado_por_el_test = not bool(row[3])
+    if marcado_por_el_test:
+        _exec("UPDATE dbo.proveedor SET deposito_en_planta = 1 WHERE id_proveedor = ?", (datos["id_proveedor"],))
     original = _fetch("SELECT stock_planta FROM dbo.stock_deposito WHERE id_material = ?", (datos["id_material"],))
     datos["transitos"] = []
     try:
@@ -81,6 +85,8 @@ def parametro_planta() -> Iterator[Dict[str, Any]]:
                 "UPDATE dbo.stock_deposito SET stock_planta = ? WHERE id_material = ?",
                 (original[0], datos["id_material"]),
             )
+        if marcado_por_el_test:
+            _exec("UPDATE dbo.proveedor SET deposito_en_planta = 0 WHERE id_proveedor = ?", (datos["id_proveedor"],))
 
 
 def test_transito_confirmado_con_deposito_en_planta_no_crea_ajustes_y_se_revierte(parametro_planta: Dict[str, Any]):
