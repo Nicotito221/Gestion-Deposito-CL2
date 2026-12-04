@@ -26,10 +26,15 @@ GO
 SET XACT_ABORT ON;
 BEGIN TRAN;
 
-IF EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_auditoria_entidad' AND parent_object_id = OBJECT_ID(N'dbo.auditoria'))
-    ALTER TABLE dbo.auditoria DROP CONSTRAINT CK_auditoria_entidad;
-IF EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_auditoria_tipo_evento' AND parent_object_id = OBJECT_ID(N'dbo.auditoria'))
-    ALTER TABLE dbo.auditoria DROP CONSTRAINT CK_auditoria_tipo_evento;
+DECLARE @drop_checks NVARCHAR(MAX) = N'';
+SELECT @drop_checks = @drop_checks + N'ALTER TABLE dbo.auditoria DROP CONSTRAINT ' + QUOTENAME(cc.name) + N';'
+FROM sys.check_constraints cc
+WHERE cc.parent_object_id = OBJECT_ID(N'dbo.auditoria')
+  AND (
+      COL_NAME(cc.parent_object_id, cc.parent_column_id) IN (N'entidad', N'tipo_evento')
+      OR cc.name IN (N'CK_auditoria_entidad', N'CK_auditoria_tipo_evento')
+  );
+EXEC sp_executesql @drop_checks;
 
 ALTER TABLE dbo.auditoria ADD CONSTRAINT CK_auditoria_entidad CHECK (entidad IN (
     'pedido', 'remito', 'conteo', 'stock', 'material', 'proveedor',
