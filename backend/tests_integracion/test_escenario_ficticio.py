@@ -305,7 +305,7 @@ def test_08_arrastrar_un_arribo_lo_mueve_sin_cambiar_estado(escenario):
     r = escenario["client"].put("/api/rundown/ingreso-dia", headers=escenario["admin"], json={
         "id_proveedor": escenario["id_proveedor"], "id_material": MATERIAL, "fecha_eta": _dia(18).isoformat(),
         "tipo_via": "Maritimo", "cantidad": 7, "factura_numero": "ZZT-F4", "fecha_origen": _dia(16).isoformat(),
-        "estado": "planificado", "destino": "total",
+        "estado": "planificado", "destino": "total", "solo_mover": True,
     })
     assert r.status_code == 200, r.text
     m = _rundown(escenario)
@@ -316,11 +316,32 @@ def test_08_arrastrar_un_arribo_lo_mueve_sin_cambiar_estado(escenario):
     assert destino["maritimo_factura"] == "ZZT-F4"
 
 
+def test_08b_editar_en_el_modal_cambiando_fecha_aplica_tambien_la_cantidad(escenario):
+    _crear_ingreso(escenario, "ZZT-F5", 9, _dia(23), "Maritimo")
+    r = escenario["client"].put("/api/rundown/ingreso-dia", headers=escenario["admin"], json={
+        "id_proveedor": escenario["id_proveedor"], "id_material": MATERIAL, "fecha_eta": _dia(25).isoformat(),
+        "tipo_via": "Maritimo", "cantidad": 12, "factura_numero": "ZZT-F5", "factura_origen": "ZZT-F5",
+        "fecha_origen": _dia(23).isoformat(), "estado": "planificado", "destino": "total", "observacion": "cambio",
+    })
+    assert r.status_code == 200, r.text
+    m = _rundown(escenario)
+    assert _celda(m, _dia(23))["plan_maritimo"] == 0.0
+    destino = _celda(m, _dia(25))
+    assert destino["plan_maritimo"] == 12.0
+    assert destino["maritimo_obs"] == "cambio"
+    r = escenario["client"].put("/api/rundown/ingreso-dia", headers=escenario["admin"], json={
+        "id_proveedor": escenario["id_proveedor"], "id_material": MATERIAL, "fecha_eta": _dia(25).isoformat(),
+        "tipo_via": "Maritimo", "cantidad": 9, "factura_numero": "ZZT-F5", "factura_origen": "ZZT-F5",
+        "estado": "planificado", "destino": "total",
+    })
+    assert r.status_code == 200, r.text
+
+
 def test_09_stock_final_cuadra_con_plan_e_ingresos(escenario):
     m = _rundown(escenario)
     uso_total = PLAN_DIARIO * FACTOR_USO * len(escenario["laborales"])
     ultimo = m["dias"][-1]
-    assert round(ultimo["stock_final"], 2) == round(STOCK_BASE - uso_total + 38 + 20 + 7, 2)
+    assert round(ultimo["stock_final"], 2) == round(STOCK_BASE - uso_total + 38 + 20 + 7 + 9, 2)
     assert m["total_uso"] == uso_total
 
 

@@ -524,6 +524,7 @@ class RundownService:
                 destino=destino,
                 factura_origen=data.factura_origen,
                 id_usuario=id_usuario,
+                solo_mover=data.solo_mover,
             )
         except ValueError as err:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(err))

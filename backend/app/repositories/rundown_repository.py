@@ -1125,6 +1125,7 @@ class RundownRepository:
         destino: str = "total",
         factura_origen: Optional[str] = None,
         id_usuario: Optional[int] = None,
+        solo_mover: bool = False,
     ) -> bool:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
@@ -1162,7 +1163,17 @@ class RundownRepository:
                 if borrar(" AND tipo_via = ?", (*base, tipo_via)) == 0:
                     borrar("", base)
 
-            if fecha_origen is not None and fecha_origen != fecha_eta:
+            mover = fecha_origen is not None and fecha_origen != fecha_eta
+            if mover and not solo_mover:
+                try:
+                    self._arrastrar_arribos(
+                        cursor, id_proveedor, id_material, fecha_origen, fecha_eta, tipo_via, destino,
+                        factura_busqueda, id_usuario,
+                    )
+                except ValueError:
+                    pass
+
+            if mover and solo_mover:
                 delta = self._arrastrar_arribos(
                     cursor, id_proveedor, id_material, fecha_origen, fecha_eta, tipo_via, destino,
                     factura_busqueda, id_usuario,

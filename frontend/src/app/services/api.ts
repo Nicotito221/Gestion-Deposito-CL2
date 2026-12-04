@@ -562,6 +562,7 @@ export interface RundownIngresoDiaInput {
   fecha_origen?: string;
   estado?: "planificado" | "confirmado";
   destino?: "total" | "planta";
+  solo_mover?: boolean;
 }
 
 export async function getSupplierRundown(

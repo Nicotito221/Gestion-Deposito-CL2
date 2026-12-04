@@ -159,6 +159,7 @@ def test_arrastrar_a_un_dia_con_la_misma_factura_suma_cantidades(material_cl2: D
         factura_numero=FACTURA_VIEJA,
         fecha_origen=dia_a,
         estado=estado,
+        solo_mover=True,
         **_comunes(material_cl2, dia_b),
     )
     assert _arribos(id_material) == [(estado, 140.0, FACTURA_VIEJA, dia_b)]
@@ -178,7 +179,7 @@ def _insertar(datos: Dict[str, Any], eta: date, estado: str, cantidad: float) ->
 
 def _arrastrar(datos: Dict[str, Any], dia_a: date, dia_b: date, cantidad: float) -> None:
     RundownRepository().upsert_ingreso_dia(
-        cantidad=cantidad, factura_numero=FACTURA_VIEJA, fecha_origen=dia_a, **_comunes(datos, dia_b)
+        cantidad=cantidad, factura_numero=FACTURA_VIEJA, fecha_origen=dia_a, solo_mover=True, **_comunes(datos, dia_b)
     )
 
 
@@ -237,3 +238,27 @@ def test_arrastrar_origen_mixto_mueve_cada_fila_con_su_estado(material_cl2: Dict
         ("planificado", 60.0, FACTURA_VIEJA, dia_b),
     ]
     assert _stock(id_material) == stock_antes
+
+
+def test_modal_cambia_fecha_cantidad_y_factura_aplica_todo(material_cl2: Dict[str, Any]):
+    id_material = material_cl2["id_material"]
+    dia_a = get_argentina_today() + timedelta(days=7)
+    dia_b = dia_a + timedelta(days=3)
+    _insertar(material_cl2, dia_a, "planificado", 100.0)
+
+    RundownRepository().upsert_ingreso_dia(
+        cantidad=80.0, factura_numero=FACTURA_NUEVA, factura_origen=FACTURA_VIEJA, fecha_origen=dia_a,
+        observacion="editado", **_comunes(material_cl2, dia_b),
+    )
+    assert _arribos(id_material) == [("planificado", 80.0, FACTURA_NUEVA, dia_b)]
+
+
+def test_modal_con_fecha_cambiada_en_celda_sin_arribo_crea_el_arribo(material_cl2: Dict[str, Any]):
+    id_material = material_cl2["id_material"]
+    dia_a = get_argentina_today() + timedelta(days=7)
+    dia_b = dia_a + timedelta(days=1)
+
+    RundownRepository().upsert_ingreso_dia(
+        cantidad=25.0, factura_numero=FACTURA_VIEJA, fecha_origen=dia_a, **_comunes(material_cl2, dia_b),
+    )
+    assert _arribos(id_material) == [("planificado", 25.0, FACTURA_VIEJA, dia_b)]

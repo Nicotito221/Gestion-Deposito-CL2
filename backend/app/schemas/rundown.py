@@ -69,6 +69,7 @@ class RundownIngresoDiaUpdate(BaseModel):
     fecha_origen: Optional[date] = None
     estado: str = Field(default="planificado", pattern=r"^(planificado|confirmado)$")
     destino: str = Field(default="total", pattern=r"^(total|planta)$")
+    solo_mover: bool = False
 
 
 class RundownConsumoDiaUpdate(BaseModel):

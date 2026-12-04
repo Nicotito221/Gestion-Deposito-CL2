@@ -938,7 +938,7 @@ export function RundownVivo() {
       });
       toast.success(
         isShifted
-          ? `Pedido desplazado del ${ingresoEditForm.fecha_origen} al ${ingresoEditForm.fecha_eta}`
+          ? `Ingreso actualizado y movido del ${ingresoEditForm.fecha_origen} al ${ingresoEditForm.fecha_eta}`
           : "Ingreso actualizado correctamente"
       );
       setEditIngresoModalOpen(false);
@@ -1050,6 +1050,7 @@ export function RundownVivo() {
         fecha_origen,
         estado,
         destino: alcance,
+        solo_mover: true,
       });
       toast.success(`Pedido desplazado del ${fecha_origen} al ${targetFecha}`);
       await fetchRundown(true);
