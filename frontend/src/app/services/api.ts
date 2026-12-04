@@ -3539,6 +3539,8 @@ export async function getAuditoriaEventos(params: {
 
 
 
+export type TipoDemandaDespacho = "despacho" | "stock_seguridad";
+
 export interface DespachoItem {
   id_despacho: number;
   id_producto: string;
@@ -3547,11 +3549,13 @@ export interface DespachoItem {
   mes: number;
   cantidad: number;
   observacion: string | null;
+  tipo: TipoDemandaDespacho;
 }
 
 export interface DespachoUpsertInput {
   id_producto: string;
-  empresa_destino: string;
+  empresa_destino?: string;
+  tipo: TipoDemandaDespacho;
   anio: number;
   mes: number;
   cantidad: number;

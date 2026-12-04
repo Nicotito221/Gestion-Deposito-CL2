@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Truck, RefreshCw, Save, Plus, Trash2, ChevronsRight, ChevronLeft, ChevronRight } from "lucide-react";
+import { Truck, RefreshCw, Save, Plus, Trash2, ChevronsRight, ChevronLeft, ChevronRight, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { Card, CardContent } from "../components/ui/card";
 import { Button } from "../components/ui/button";
@@ -12,7 +12,7 @@ import {
   TableHeader,
   TableRow,
 } from "../components/ui/table";
-import { getDespachos, guardarDespachos, type DespachoUpsertInput } from "../services/api";
+import { getDespachos, guardarDespachos, type DespachoUpsertInput, type TipoDemandaDespacho } from "../services/api";
 import { useAuth } from "../context/AuthContext";
 import { BomExtensionPanel } from "../components/BomExtensionPanel";
 
@@ -25,14 +25,17 @@ interface Periodo {
   clave: string;
 }
 
+const DESTINO_STOCK_SEGURIDAD = "Stock de seguridad";
+
 interface FilaDespacho {
+  tipo: TipoDemandaDespacho;
   empresa: string;
   pn: string;
   valores: Record<string, string>;
 }
 
-function claveFila(empresa: string, pn: string): string {
-  return `${empresa}||${pn}`;
+function claveFila(tipo: TipoDemandaDespacho, empresa: string, pn: string): string {
+  return `${tipo}||${empresa}||${pn}`;
 }
 
 function construirPeriodos(anio: number, mes: number): Periodo[] {
@@ -69,6 +72,7 @@ export function DespachosTerceros() {
   const [cargando, setCargando] = useState<boolean>(false);
   const [guardando, setGuardando] = useState<boolean>(false);
   const [nuevaEmpresa, setNuevaEmpresa] = useState<string>("");
+  const [nuevoTipo, setNuevoTipo] = useState<TipoDemandaDespacho>("despacho");
   const [nuevoPn, setNuevoPn] = useState<string>("");
 
   const cargar = useCallback(async () => {
@@ -79,10 +83,10 @@ export function DespachosTerceros() {
       const nuevasFilas: Record<string, FilaDespacho> = {};
       const nuevosOriginales: Record<string, Record<string, number>> = {};
       for (const d of data) {
-        const k = claveFila(d.empresa_destino, d.id_producto);
+        const k = claveFila(d.tipo, d.empresa_destino, d.id_producto);
         const periodo = `${d.anio}-${String(d.mes).padStart(2, "0")}`;
         if (!nuevasFilas[k]) {
-          nuevasFilas[k] = { empresa: d.empresa_destino, pn: d.id_producto, valores: {} };
+          nuevasFilas[k] = { tipo: d.tipo, empresa: d.empresa_destino, pn: d.id_producto, valores: {} };
           nuevosOriginales[k] = {};
         }
         nuevasFilas[k].valores[periodo] = String(d.cantidad);
@@ -110,7 +114,8 @@ export function DespachosTerceros() {
         if (actual !== original) {
           items.push({
             id_producto: fila.pn,
-            empresa_destino: fila.empresa,
+            tipo: fila.tipo,
+            empresa_destino: fila.tipo === "despacho" ? fila.empresa : undefined,
             anio: p.anio,
             mes: p.mes,
             cantidad: actual,
@@ -122,15 +127,17 @@ export function DespachosTerceros() {
   }, [filas, originales, periodos]);
 
   const empresas = useMemo(
-    () => Array.from(new Set(Object.values(filas).map((f) => f.empresa))).sort(),
+    () =>
+      Array.from(new Set(Object.values(filas).filter((f) => f.tipo === "despacho").map((f) => f.empresa))).sort(),
     [filas]
   );
 
   const filasOrdenadas = useMemo(
     () =>
-      Object.entries(filas).sort(([, a], [, b]) =>
-        a.empresa === b.empresa ? a.pn.localeCompare(b.pn) : a.empresa.localeCompare(b.empresa)
-      ),
+      Object.entries(filas).sort(([, a], [, b]) => {
+        if (a.tipo !== b.tipo) return a.tipo === "despacho" ? -1 : 1;
+        return a.empresa === b.empresa ? a.pn.localeCompare(b.pn) : a.empresa.localeCompare(b.empresa);
+      }),
     [filas]
   );
 
@@ -172,18 +179,19 @@ export function DespachosTerceros() {
   };
 
   const agregarFila = () => {
-    const empresa = nuevaEmpresa.trim();
+    const esSeguridad = nuevoTipo === "stock_seguridad";
+    const empresa = esSeguridad ? DESTINO_STOCK_SEGURIDAD : nuevaEmpresa.trim();
     const pn = nuevoPn.trim().toUpperCase();
     if (!empresa || !pn) {
-      toast.error("Completá la empresa y el PN.");
+      toast.error(esSeguridad ? "Completá el PN." : "Completá la empresa y el PN.");
       return;
     }
-    const k = claveFila(empresa, pn);
+    const k = claveFila(nuevoTipo, empresa, pn);
     if (filas[k]) {
-      toast.error("Ese PN ya está cargado para esa empresa.");
+      toast.error(esSeguridad ? "Ese PN ya tiene stock de seguridad cargado." : "Ese PN ya está cargado para esa empresa.");
       return;
     }
-    setFilas((prev) => ({ ...prev, [k]: { empresa, pn, valores: {} } }));
+    setFilas((prev) => ({ ...prev, [k]: { tipo: nuevoTipo, empresa, pn, valores: {} } }));
     setNuevoPn("");
   };
 
@@ -194,7 +202,7 @@ export function DespachosTerceros() {
       const res = await guardarDespachos(cambios);
       if (res.productos_no_encontrados.length > 0) {
         toast.error(
-          `No existen en la BOM vigente y no se guardaron: ${res.productos_no_encontrados.join(", ")}`
+          `No se guardaron (los despachos necesitan un producto de la BOM vigente y el stock de seguridad un PN existente): ${res.productos_no_encontrados.join(", ")}`
         );
       }
       toast.success(`Despachos guardados (${res.guardados} actualizados, ${res.eliminados} eliminados).`);
@@ -223,8 +231,9 @@ export function DespachosTerceros() {
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-slate-900">Despachos a terceros</h1>
             <p className="text-xs sm:text-sm text-slate-500">
-              Cantidades mensuales que se producen para otras empresas. Se reparten en los días laborales y
-              suman al rundown, a los pedidos sugeridos y al TXT de SAP PIR.
+              Despachos: cantidades mensuales que se producen para otras empresas; suman al rundown, a los pedidos
+              sugeridos y a la orden de suministro. Stock de seguridad: demanda extra de un producto o una pieza
+              (si tiene hijos se explota la BOM); suma solo a la orden de suministro.
             </p>
           </div>
         </div>
@@ -252,11 +261,38 @@ export function DespachosTerceros() {
       {puedeEditar && (
         <Card>
           <CardContent className="p-4 flex flex-col sm:flex-row gap-2 sm:items-end">
+            <div>
+              <label className="text-xs font-medium text-slate-600">Tipo de demanda</label>
+              <div className="flex h-9 rounded-md border border-slate-300 overflow-hidden text-xs font-medium">
+                {(
+                  [
+                    ["despacho", "Despacho a tercero"],
+                    ["stock_seguridad", "Stock de seguridad"],
+                  ] as [TipoDemandaDespacho, string][]
+                ).map(([valor, etiqueta]) => (
+                  <button
+                    key={valor}
+                    type="button"
+                    onClick={() => setNuevoTipo(valor)}
+                    className={`px-3 ${
+                      nuevoTipo === valor
+                        ? valor === "stock_seguridad"
+                          ? "bg-emerald-600 text-white"
+                          : "bg-indigo-600 text-white"
+                        : "bg-white text-slate-600 hover:bg-slate-50"
+                    }`}
+                  >
+                    {etiqueta}
+                  </button>
+                ))}
+              </div>
+            </div>
             <div className="flex-1">
               <label className="text-xs font-medium text-slate-600">Empresa destino</label>
               <Input
                 list="empresas-despacho"
-                value={nuevaEmpresa}
+                value={nuevoTipo === "stock_seguridad" ? DESTINO_STOCK_SEGURIDAD : nuevaEmpresa}
+                disabled={nuevoTipo === "stock_seguridad"}
                 onChange={(e) => setNuevaEmpresa(e.target.value)}
                 placeholder="Nombre de la empresa"
                 className="h-9 text-sm"
@@ -268,7 +304,9 @@ export function DespachosTerceros() {
               </datalist>
             </div>
             <div className="flex-1">
-              <label className="text-xs font-medium text-slate-600">PN (de la BOM o de la extensión)</label>
+              <label className="text-xs font-medium text-slate-600">
+                {nuevoTipo === "stock_seguridad" ? "PN (producto o pieza)" : "PN (de la BOM o de la extensión)"}
+              </label>
               <Input
                 value={nuevoPn}
                 onChange={(e) => setNuevoPn(e.target.value)}
@@ -308,7 +346,7 @@ export function DespachosTerceros() {
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead className="text-xs min-w-[140px]">Empresa</TableHead>
+                  <TableHead className="text-xs min-w-[140px]">Destino</TableHead>
                   <TableHead className="text-xs min-w-[130px]">PN</TableHead>
                   {periodos.map((p) => (
                     <TableHead key={p.clave} className="text-xs text-right min-w-[84px]">
@@ -328,7 +366,16 @@ export function DespachosTerceros() {
                 )}
                 {filasOrdenadas.map(([k, fila]) => (
                   <TableRow key={k}>
-                    <TableCell className="text-xs font-medium">{fila.empresa}</TableCell>
+                    <TableCell className="text-xs font-medium">
+                      {fila.tipo === "stock_seguridad" ? (
+                        <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-emerald-700">
+                          <ShieldCheck className="w-3.5 h-3.5" />
+                          Stock de seguridad
+                        </span>
+                      ) : (
+                        fila.empresa
+                      )}
+                    </TableCell>
                     <TableCell className="text-xs font-mono">{fila.pn}</TableCell>
                     {periodos.map((p) => {
                       const modificado = aNumero(fila.valores[p.clave]) !== (originales[k]?.[p.clave] ?? 0);
