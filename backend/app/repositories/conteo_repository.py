@@ -5,6 +5,7 @@ import pyodbc
 from app.core.config import get_db_connection
 from app.core.time import get_argentina_now
 from app.repositories.auditoria_repository import AuditoriaRepository
+from app.repositories.rundown_repository import total_base_con_planta
 from app.core.auditoria_detalle import construir_detalle
 
 
@@ -268,6 +269,7 @@ class ConteoRepository:
             id_conteo = int(conteo_row[0])
 
             detalle_result: List[Dict[str, Any]] = []
+            advertencias: List[str] = []
 
             for item in items:
                 mat_id = item["id_material"]
@@ -352,13 +354,39 @@ class ConteoRepository:
                 )
 
                 cursor.execute(
-                    "SELECT id_parametro, id_proveedor FROM dbo.rundown_parametro_material WHERE id_material = ?",
+                    """
+                    SELECT id_parametro, id_proveedor, fecha_stock_inicial,
+                           CAST(stock_inicial_total AS FLOAT), CAST(stock_inicial_planta AS FLOAT)
+                    FROM dbo.rundown_parametro_material WHERE id_material = ?
+                    """,
                     (mat_id,),
                 )
                 rpm_rows = cursor.fetchall()
                 for r in rpm_rows:
                     rpm_id = int(r[0])
                     p_id = int(r[1])
+                    fecha_init = r[2]
+                    if fecha_init is not None and target_date < fecha_init:
+                        aviso = (
+                            f"{mat_id}: tiene stock inicial cargado al {fecha_init.strftime('%d/%m/%Y')}; "
+                            f"el conteo del {target_date.strftime('%d/%m/%Y')} no modifica el rundown"
+                        )
+                        if aviso not in advertencias:
+                            advertencias.append(aviso)
+                    elif fecha_init is not None and target_date == fecha_init:
+                        base_total = float(r[3]) if r[3] is not None else None
+                        base_planta = float(r[4]) if r[4] is not None else None
+                        nuevo_total = stock_contado if es_dep_planta else total_base_con_planta(stock_contado, base_total, base_planta)
+                        cursor.execute(
+                            """
+                            UPDATE dbo.rundown_parametro_material
+                            SET stock_inicial_planta = ?,
+                                stock_inicial_total = COALESCE(?, stock_inicial_total),
+                                stock_inicial_referencia = COALESCE(?, stock_inicial_referencia)
+                            WHERE id_parametro = ?
+                            """,
+                            (stock_contado, nuevo_total, nuevo_total, rpm_id),
+                        )
                     if es_dep_planta:
                         valores_conteo = [("planta", stock_contado), ("total", stock_contado)]
                     else:
@@ -478,6 +506,7 @@ class ConteoRepository:
                 "observacion": observacion,
                 "total_items": len(detalle_result),
                 "items": detalle_result,
+                "advertencias": advertencias,
             }
         except Exception:
             conn.rollback()
