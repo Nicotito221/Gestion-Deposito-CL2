@@ -266,6 +266,7 @@ GO
 
 -- Unicidades (solo si los datos actuales las cumplen)
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UX_rta_clave' AND object_id = OBJECT_ID(N'dbo.rundown_transito_arribo'))
+   AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UX_rta_clave_factura' AND object_id = OBJECT_ID(N'dbo.rundown_transito_arribo'))
 BEGIN
     IF EXISTS (
         SELECT 1 FROM dbo.rundown_transito_arribo
