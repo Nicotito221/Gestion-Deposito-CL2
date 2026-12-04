@@ -566,7 +566,6 @@ export function StockCount() {
       toast.success(
         `Conteo #${res.id_conteo} guardado. Sincronizado con Rundown Warehouse / CL2 para el ${formatSoloFechaAR(res.fecha_impacto)}.`
       );
-      (res.advertencias ?? []).forEach((aviso) => toast.warning(aviso, { duration: 10000 }));
       handleOpenSugerencia(res.id_conteo);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Error al guardar conteo");

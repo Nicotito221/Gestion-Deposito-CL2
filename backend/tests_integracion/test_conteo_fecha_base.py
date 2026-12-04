@@ -57,17 +57,24 @@ def _contar(m: Dict[str, Any], f: date, cantidad: float) -> Dict[str, Any]:
 def test_conteo_en_la_fecha_del_stock_inicial_se_refleja_en_el_rundown(material_nuevo):
     f = material_nuevo["fecha_base"]
     assert _celda(material_nuevo, f)["stock_planta"] == 500.0
-    res = _contar(material_nuevo, f, 300)
-    assert res["advertencias"] == []
+    _contar(material_nuevo, f, 300)
     celda = _celda(material_nuevo, f)
     assert celda["stock_planta"] == 300.0
     assert celda["stock_cl2"] == 300.0
     assert tuple(e._fetch("SELECT CAST(stock_inicial_planta AS FLOAT), CAST(stock_inicial_total AS FLOAT) FROM dbo.rundown_parametro_material WHERE id_material = ?", (e.MATERIAL,))) == (300.0, 600.0)
 
 
-def test_conteo_anterior_al_stock_inicial_avisa_que_no_impacta(material_nuevo):
-    f = material_nuevo["fecha_base"] - timedelta(days=1)
-    res = _contar(material_nuevo, f, 200)
-    assert len(res["advertencias"]) == 1
-    assert e.MATERIAL in res["advertencias"][0]
-    assert _celda(material_nuevo, material_nuevo["fecha_base"])["stock_planta"] == 500.0
+def test_conteo_anterior_al_stock_inicial_pasa_a_ser_el_nuevo_punto_de_partida(material_nuevo):
+    base = material_nuevo["fecha_base"]
+    f = base - timedelta(days=1)
+    _contar(material_nuevo, f, 200)
+    fila = tuple(e._fetch(
+        "SELECT fecha_stock_inicial, CAST(stock_inicial_planta AS FLOAT), CAST(stock_inicial_total AS FLOAT) "
+        "FROM dbo.rundown_parametro_material WHERE id_material = ?",
+        (e.MATERIAL,),
+    ))
+    assert fila == (f, 200.0, 500.0)
+    assert _celda(material_nuevo, f)["stock_planta"] == 200.0
+    siguiente = _celda(material_nuevo, base)
+    assert siguiente["stock_planta"] == 200.0 - siguiente["uso"]
+    assert siguiente["stock_cl2"] == 300.0

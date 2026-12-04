@@ -99,7 +99,6 @@ class ConteoService:
                 observacion=res["observacion"],
                 total_items=res["total_items"],
                 items=[MaterialConteoItemResponse(**it) for it in res["items"]],
-                advertencias=res.get("advertencias", []),
             )
         except ValueError as e:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Error al registrar conteo y sincronizar Rundown: {e}")

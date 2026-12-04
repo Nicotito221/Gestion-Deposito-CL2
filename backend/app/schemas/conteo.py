@@ -52,7 +52,6 @@ class ConteoResponse(BaseModel):
     observacion: Optional[str] = None
     total_items: int
     items: List[MaterialConteoItemResponse] = []
-    advertencias: List[str] = []
 
 
 class ConteoHistoricoItem(BaseModel):

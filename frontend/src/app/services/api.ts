@@ -1495,7 +1495,6 @@ export interface ConteoResponse {
   observacion?: string | null;
   total_items: number;
   items: MaterialConteoItemResponse[];
-  advertencias?: string[];
 }
 
 export interface ConteoHistoricoItem {
