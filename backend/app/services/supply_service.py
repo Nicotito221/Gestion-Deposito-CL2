@@ -1,7 +1,7 @@
 from datetime import date, timedelta
 import os
 import tempfile
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from app.core.time import get_argentina_today
 from app.repositories.despacho_repository import DespachoRepository
@@ -275,7 +275,7 @@ class SupplyService:
         for (anio, mes) in {(a, m) for (_, a, m) in mensuales if (a, m) in daily_month_keys}:
             fin = date(anio + 1, 1, 1) if mes == 12 else date(anio, mes + 1, 1)
             diarios_por_mes[(anio, mes)] = self.despacho_repository.get_diario(
-                None, date(anio, mes, 1), fin - timedelta(days=1)
+                None, date(anio, mes, 1), fin - timedelta(days=1), incluir_stock_seguridad=True
             )
 
         for (prod_id, anio, mes), cant in mensuales.items():
@@ -300,6 +300,8 @@ class SupplyService:
                     sec_wed = get_second_wednesday(anio, mes)
                     consolidator.custom_tentative_dates[col_name] = sec_wed.strftime("%d.%m.%Y")
             consolidator.register_demand_item(item)
+
+        agregar_piezas_sin_hijos(consolidator, {prod_id for (prod_id, _, _), cant in mensuales.items() if cant > 0})
 
     @staticmethod
     def _aplicar_fechas_tentativas(
@@ -384,3 +386,18 @@ class SupplyService:
         out_name = f"{base_name}_SAP_PIR{corte_sufijo}.txt"
         return temp_path, out_name
 
+
+def agregar_piezas_sin_hijos(consolidator: ProductionConsolidator, piezas: Set[str]) -> None:
+    from consolidate_production import BomItem, clean_code, format_part_number
+
+    con_hijos = {clean_code(b.codigo_sap_padre) for b in consolidator.bom_items}
+    ya_agregadas = {clean_code(b.hijo) for b in consolidator.bom_items if clean_code(b.hijo) == clean_code(b.codigo_sap_padre)}
+    for pieza in sorted(piezas):
+        canonica = clean_code(pieza)
+        if not canonica or canonica in con_hijos or canonica in ya_agregadas:
+            continue
+        codigo = format_part_number(pieza) or pieza
+        consolidator.bom_items.append(
+            BomItem(sector="Stock de seguridad", codigo_tasa=codigo, codigo_sap_padre=codigo, hijo=codigo, uso=1.0, clave=f"{canonica}{canonica}")
+        )
+        ya_agregadas.add(canonica)
