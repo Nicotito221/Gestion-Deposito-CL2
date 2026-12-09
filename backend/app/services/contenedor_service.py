@@ -4,7 +4,9 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 import datetime
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Set, Tuple
+import threading
+import time
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 import pyodbc
 
 from app.core.config import get_db_connection
@@ -34,6 +36,8 @@ from app.services.contenedor_parser import (
     parse_shipment_file,
     parse_shipment_workbook_por_hoja,
 )
+
+_SEGUNDOS_CACHE_CIERRE = 60
 
 _PERIODO_TEXTO = {"DIARIO": "diario", "SEMANAL": "semanal", "MENSUAL": "mensual"}
 
@@ -83,6 +87,26 @@ class ContenedorService:
     ) -> None:
         self.repo = repository or ContenedorRepository(connection_factory)
         self._get_connection = connection_factory
+        self._cache_cierre: Dict[Tuple[datetime.date, FrozenSet[str]], Tuple[float, Dict[str, Decimal]]] = {}
+        self._lock_cache_cierre = threading.Lock()
+
+    def _stock_total_cierre(self, fecha: datetime.date, materiales: Set[str]) -> Dict[str, Decimal]:
+        if not materiales:
+            return {}
+        clave = (fecha, frozenset(materiales))
+        ahora = time.monotonic()
+        with self._lock_cache_cierre:
+            en_cache = self._cache_cierre.get(clave)
+            if en_cache and en_cache[0] > ahora:
+                return en_cache[1]
+        from app.services.rundown_service import RundownService
+
+        cierre = RundownService().get_cierre_stocks_map(fecha, set(materiales))
+        resultado = {m_id: Decimal(str(v["stock_total"])) for m_id, v in cierre.items()}
+        with self._lock_cache_cierre:
+            self._cache_cierre = {k: v for k, v in self._cache_cierre.items() if v[0] > ahora}
+            self._cache_cierre[clave] = (ahora + _SEGUNDOS_CACHE_CIERRE, resultado)
+        return resultado
 
     def inspect_excel_sheets(self, file_content: bytes) -> List[str]:
         return get_excel_sheet_names(file_content)
@@ -210,7 +234,7 @@ class ContenedorService:
             cursor.execute(
                 """
                 SELECT m.id_material, m.nombre, COALESCE(m.unidad, 'UN'),
-                       CAST(ISNULL(sd.stock_actual, 0.0) AS DECIMAL(18,4)) AS stock_actual
+                       CAST(ISNULL(sd.stock_actual, 0.0) + ISNULL(sd.stock_planta, 0.0) AS DECIMAL(18,4)) AS stock_actual
                 FROM dbo.material m
                 LEFT JOIN dbo.stock_deposito sd ON m.id_material = sd.id_material
                 WHERE m.activo = 1
@@ -275,6 +299,13 @@ class ContenedorService:
                     resolved = self.repo._resolve_to_bom_code(code, bom_mats) or code
                     if resolved:
                         materiales_importacion.add(resolved)
+
+            cierre_rundown = self._stock_total_cierre(
+                min(fechas_semana) - datetime.timedelta(days=1), materiales_importacion
+            )
+            for m_id, total in cierre_rundown.items():
+                if m_id in materiales:
+                    materiales[m_id]["stock_actual"] = total
 
             fecha_min = min(fechas_semana)
             fecha_max = max(fechas_semana)

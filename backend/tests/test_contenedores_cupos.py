@@ -3,6 +3,7 @@ from typing import Callable, List, Optional, Tuple
 
 import pytest
 
+import app.services.rundown_service as rs
 from app.schemas.contenedor import ReglaTraccionOrigen, UsoMensualOrigen
 from app.services.contenedor_parser import es_excel
 from app.services.contenedor_service import ContenedorService
@@ -88,3 +89,21 @@ def test_xls_viejo_se_rechaza_con_mensaje_claro(nombre: str):
 @pytest.mark.parametrize("nombre,esperado", [("plan.xlsx", True), ("plan.xlsm", True), ("plan.csv", False)])
 def test_formatos_aceptados(nombre: str, esperado: bool):
     assert es_excel(nombre) is esperado
+
+
+def test_stock_de_partida_es_el_cierre_total_del_rundown_del_dia_anterior(monkeypatch):
+    llamadas: List[Tuple[datetime.date, set]] = []
+
+    class RundownFalso:
+        def get_cierre_stocks_map(self, fecha: datetime.date, materiales: set) -> dict:
+            llamadas.append((fecha, set(materiales)))
+            return {"MAT-1": {"stock_planta": 40.0, "stock_cl2": 60.0, "stock_total": 100.0}}
+
+    monkeypatch.setattr(rs, "RundownService", RundownFalso)
+    servicio = ContenedorService(repository=RepoFalso([], [], []))  # type: ignore[arg-type]
+    domingo = LUNES - datetime.timedelta(days=1)
+
+    assert servicio._stock_total_cierre(domingo, {"MAT-1"}) == {"MAT-1": 100}
+    assert servicio._stock_total_cierre(domingo, {"MAT-1"}) == {"MAT-1": 100}
+    assert llamadas == [(domingo, {"MAT-1"})]
+    assert servicio._stock_total_cierre(domingo, set()) == {}
