@@ -64,10 +64,10 @@ class ContenedorRepository:
                 target.id_material = COALESCE(source.id_material, target.id_material),
                 target.sd = COALESCE(source.sd, target.sd),
                 target.origen = COALESCE(source.origen, target.origen),
-                target.fecha_actualizacion = SYSUTCDATETIME()
+                target.fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
         WHEN NOT MATCHED THEN
             INSERT (pn_factura, id_material, sd, origen, activo, fecha_creacion)
-            VALUES (source.pn_factura, source.id_material, source.sd, source.origen, 1, SYSUTCDATETIME())
+            VALUES (source.pn_factura, source.id_material, source.sd, source.origen, 1, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2))
         OUTPUT $action;
         """
 
@@ -265,7 +265,7 @@ class ContenedorRepository:
                         INSERT INTO dbo.contenedor_factura
                             (numero_factura, origen, fecha_arribo_pais, arribada, estado_tracking, vessel, orden_compra, fecha_creacion)
                         OUTPUT INSERTED.id_factura
-                        VALUES (?, ?, ?, ?, ?, ?, ?, SYSUTCDATETIME())
+                        VALUES (?, ?, ?, ?, ?, ?, ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2))
                         """,
                         (num_f, new_orig, new_eta, 1 if new_arr else 0, new_status, new_vessel, new_po),
                     )
@@ -305,7 +305,7 @@ class ContenedorRepository:
                                 estado_tracking = ?,
                                 vessel = ?,
                                 orden_compra = ?,
-                                fecha_actualizacion = SYSUTCDATETIME()
+                                fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                             WHERE id_factura = ?
                             """,
                             (
@@ -395,7 +395,7 @@ class ContenedorRepository:
                                 codigo_secundario = ?,
                                 id_factura = ?,
                                 origen = ?,
-                                fecha_actualizacion = SYSUTCDATETIME()
+                                fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                             WHERE id_contenedor = ?
                             """,
                             (merged_num, merged_sec, id_factura, merged_orig, cid),
@@ -417,7 +417,7 @@ class ContenedorRepository:
                         """
                         INSERT INTO dbo.contenedor (numero_contenedor, codigo_secundario, id_factura, origen, estado_operativo, fecha_creacion)
                         OUTPUT INSERTED.id_contenedor
-                        VALUES (?, ?, ?, ?, 'DISPONIBLE', SYSUTCDATETIME())
+                        VALUES (?, ?, ?, ?, 'DISPONIBLE', CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2))
                         """,
                         (num_c, sec_c, id_factura, orig),
                     )
@@ -494,7 +494,7 @@ class ContenedorRepository:
                     """
                     INSERT INTO dbo.contenedor_factura (numero_factura, arribada, estado_tracking, fecha_creacion)
                     OUTPUT INSERTED.id_factura
-                    VALUES (?, 1, 'PACKING_LIST', SYSUTCDATETIME())
+                    VALUES (?, 1, 'PACKING_LIST', CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2))
                     """,
                     (default_factura,),
                 )
@@ -519,7 +519,7 @@ class ContenedorRepository:
                         """
                         INSERT INTO dbo.contenedor (numero_contenedor, id_factura, estado_operativo, fecha_creacion)
                         OUTPUT INSERTED.id_contenedor
-                        VALUES (?, ?, 'DISPONIBLE', SYSUTCDATETIME())
+                        VALUES (?, ?, 'DISPONIBLE', CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2))
                         """,
                         (num_cont.strip(), id_default_factura),
                     )
@@ -548,7 +548,7 @@ class ContenedorRepository:
                     cursor.execute(
                         """
                         INSERT INTO dbo.contenedor_detalle (id_contenedor, pn_factura, id_material, cantidad, fecha_creacion)
-                        VALUES (?, ?, ?, ?, SYSUTCDATETIME())
+                        VALUES (?, ?, ?, ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2))
                         """,
                         (id_cont, pn_factura, id_material, cant),
                     )
@@ -800,7 +800,7 @@ class ContenedorRepository:
                     """
                     INSERT INTO dbo.plan_traccion_semanal (anio, semana, fecha_inicio_semana, fecha_fin_semana, estado, id_usuario_creacion, fecha_creacion)
                     OUTPUT INSERTED.id_plan
-                    VALUES (?, ?, ?, ?, 'Borrador', ?, SYSUTCDATETIME())
+                    VALUES (?, ?, ?, ?, 'Borrador', ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2))
                     """,
                     (plan.anio, plan.semana, plan.fecha_inicio_semana, plan.fecha_fin_semana, id_usuario),
                 )
@@ -862,7 +862,7 @@ class ContenedorRepository:
                 UPDATE dbo.plan_traccion_semanal
                 SET estado = 'Confirmado',
                     id_usuario_confirmacion = ?,
-                    fecha_confirmacion = SYSUTCDATETIME()
+                    fecha_confirmacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                 WHERE id_plan = ? AND estado = 'Borrador'
                 """,
                 (id_usuario, id_plan),
