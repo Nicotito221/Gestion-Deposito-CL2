@@ -20,18 +20,23 @@ import {
   Layers,
   Filter,
   GripVertical,
+  Settings2,
 } from "lucide-react";
+import { ReglasTraccionPanel } from "../components/ReglasTraccionPanel";
 import {
   ContenedorItem,
   ContenedorPnConversionItem,
   MaterialRundownFilaOut,
   PlanTraccionDetalleItem,
   PlanTraccionSemanalOut,
+  ReglaTraccionOrigen,
   SimulacionRundownOut,
+  UsoMensualOrigen,
   confirmarPlanSemanal,
   getContenedoresDisponibles,
   getConversionesPn,
-  getPlanSemanal,
+  getPlanesSemana,
+  getReglasTraccion,
   guardarConversionPn,
   guardarPlanSemanal,
   importarConversion,
@@ -40,6 +45,7 @@ import {
   inspectExcelSheets,
   simularPlanSemanal,
   sugerirPlanSemanal,
+  exportarPlanExcel,
 } from "../services/contenedorService";
 
 const DIAS_NOMBRES: Record<number, string> = {
@@ -124,7 +130,11 @@ export function ContenedoresPlanificacion() {
     5: [],
   });
   const [planGuardado, setPlanGuardado] = useState<PlanTraccionSemanalOut | null>(null);
+  const [planesSemana, setPlanesSemana] = useState<PlanTraccionSemanalOut[]>([]);
   const [simulacion, setSimulacion] = useState<SimulacionRundownOut | null>(null);
+  const [reglasTraccion, setReglasTraccion] = useState<ReglaTraccionOrigen[]>([]);
+  const [usoMensualExterno, setUsoMensualExterno] = useState<UsoMensualOrigen[]>([]);
+  const [mostrarReglas, setMostrarReglas] = useState<boolean>(false);
 
   const [loading, setLoading] = useState<boolean>(false);
   const [actionLoading, setActionLoading] = useState<boolean>(false);
@@ -144,6 +154,7 @@ export function ContenedoresPlanificacion() {
   const [convFile, setConvFile] = useState<File | null>(null);
   const [convOrigenSelect, setConvOrigenSelect] = useState<string>("");
   const [packingFile, setPackingFile] = useState<File | null>(null);
+  const [packingOrigenSelect, setPackingOrigenSelect] = useState<string>("");
   const [shipmentFile, setShipmentFile] = useState<File | null>(null);
   const [shipmentSheets, setShipmentSheets] = useState<string[]>([]);
   const [shipmentOrigenSelect, setShipmentOrigenSelect] = useState<string>("");
@@ -171,6 +182,11 @@ export function ContenedoresPlanificacion() {
     return Array.from(set);
   }, [contenedores, conversionesList, shipmentSheets]);
 
+  const hojasShipmentImportables = useMemo(
+    () => shipmentSheets.filter((s) => !ORIGENES_EXCLUIDOS.has(s.trim().toUpperCase())),
+    [shipmentSheets]
+  );
+
   const opcionesOrigenShipment = useMemo(() => {
     if (shipmentSheets.length > 0) {
       return shipmentSheets.filter((s) => !ORIGENES_EXCLUIDOS.has(s));
@@ -182,23 +198,25 @@ export function ContenedoresPlanificacion() {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const [contList, planExistente] = await Promise.all([
+      const [contList, planes, reglasRes] = await Promise.all([
         getContenedoresDisponibles(!incluirTransitoPreview, origenFiltro || undefined, anio, semana),
-        getPlanSemanal(anio, semana),
+        getPlanesSemana(anio, semana),
+        getReglasTraccion(fechaLunes),
       ]);
       setContenedores(contList);
+      setReglasTraccion(reglasRes.reglas);
+      setUsoMensualExterno(reglasRes.uso_mensual_externo);
+      setPlanesSemana(planes);
+
+      const origenSel = origenFiltro.toUpperCase();
+      const planExistente = origenSel ? planes.find((p) => p.origen === origenSel) ?? null : null;
       setPlanGuardado(planExistente);
 
-      const idsDisponibles = new Set(contList.map((c) => c.id_contenedor));
+      const detallesVista = origenSel ? planExistente?.detalles ?? [] : planes.flatMap((p) => p.detalles);
       const nuevaAsignacion: Record<number, number[]> = { 1: [], 2: [], 3: [], 4: [], 5: [] };
-      if (planExistente && planExistente.detalles.length > 0) {
-        for (const det of planExistente.detalles) {
-          if (
-            nuevaAsignacion[det.dia_semana] &&
-            (planExistente.estado === "Confirmado" || idsDisponibles.has(det.id_contenedor))
-          ) {
-            nuevaAsignacion[det.dia_semana].push(det.id_contenedor);
-          }
+      for (const det of detallesVista) {
+        if (nuevaAsignacion[det.dia_semana]) {
+          nuevaAsignacion[det.dia_semana].push(det.id_contenedor);
         }
       }
       setAsignacion(nuevaAsignacion);
@@ -278,20 +296,90 @@ export function ContenedoresPlanificacion() {
     return map;
   }, [contenedores, simulacion]);
 
-  const isConfirmado = planGuardado?.estado === "Confirmado";
+  const origenPorId = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const plan of planesSemana) {
+      for (const det of plan.detalles) {
+        if (det.origen) map.set(det.id_contenedor, det.origen.toUpperCase());
+      }
+    }
+    contenedoresPorId.forEach((c, id) => {
+      if (c.origen) map.set(id, c.origen.toUpperCase());
+    });
+    return map;
+  }, [planesSemana, contenedoresPorId]);
+
+  const topesPorOrigen = useMemo(() => {
+    const map = new Map<string, Partial<Record<ReglaTraccionOrigen["periodo"], number>>>();
+    for (const r of reglasTraccion) {
+      const actual = map.get(r.origen) || {};
+      actual[r.periodo] = r.cantidad_max;
+      map.set(r.origen, actual);
+    }
+    return map;
+  }, [reglasTraccion]);
+
+  const validarCupo = useCallback(
+    (idContenedor: number, dia: number, base: Record<number, number[]>): string | null => {
+      const origen = origenPorId.get(idContenedor);
+      if (!origen) return null;
+      const topes = topesPorOrigen.get(origen);
+      if (!topes) return null;
+
+      const mesDe = (d: number) => addDaysToDateStr(fechaLunes, d - 1).slice(0, 7);
+      const mesObjetivo = mesDe(dia);
+      let enDia = 0;
+      let enSemana = 0;
+      let enMes = 0;
+      for (let d = 1; d <= 5; d++) {
+        for (const id of base[d] || []) {
+          if (id === idContenedor) continue;
+          if (origenPorId.get(id) !== origen) continue;
+          enSemana += 1;
+          if (d === dia) enDia += 1;
+          if (mesDe(d) === mesObjetivo) enMes += 1;
+        }
+      }
+      const [anioMes, numMes] = mesObjetivo.split("-").map(Number);
+      enMes +=
+        usoMensualExterno.find((u) => u.origen === origen && u.anio === anioMes && u.mes === numMes)?.cantidad ?? 0;
+
+      if (topes.DIARIO !== undefined && enDia >= topes.DIARIO) {
+        return `${origen}: el ${DIAS_NOMBRES[dia]} ya tiene el tope diario de ${topes.DIARIO} contenedores.`;
+      }
+      if (topes.SEMANAL !== undefined && enSemana >= topes.SEMANAL) {
+        return `${origen}: ya se alcanzó el tope semanal de ${topes.SEMANAL} contenedores.`;
+      }
+      if (topes.MENSUAL !== undefined && enMes >= topes.MENSUAL) {
+        return `${origen}: ya se alcanzó el tope mensual de ${topes.MENSUAL} contenedores (incluye otras semanas confirmadas).`;
+      }
+      return null;
+    },
+    [origenPorId, topesPorOrigen, usoMensualExterno, fechaLunes]
+  );
+
+  const resumenReglas = useMemo(() => {
+    if (reglasTraccion.length === 0) return "sin topes por origen";
+    const etiqueta: Record<ReglaTraccionOrigen["periodo"], string> = {
+      DIARIO: "por día",
+      SEMANAL: "por semana",
+      MENSUAL: "por mes",
+    };
+    return reglasTraccion.map((r) => `${r.origen} ${r.cantidad_max} ${etiqueta[r.periodo]}`).join(" · ");
+  }, [reglasTraccion]);
+
+  const modoTodos = !origenFiltro;
+  const isConfirmado = modoTodos || planGuardado?.estado === "Confirmado";
 
   const handleAgregarContenedorDia = async (dia: number, idContenedor: number) => {
     if (isConfirmado) return;
     const actualDia = asignacion[dia] || [];
-    if (actualDia.length >= 3) {
-      setErrorMsg(`El día ${DIAS_NOMBRES[dia]} ya alcanzó el tope máximo de 3 contenedores.`);
-      return;
-    }
-    if (totalAsignadosSemana >= 12) {
-      setErrorMsg("Ya se alcanzó el tope máximo de 12 contenedores semanales.");
-      return;
-    }
     if (idsAsignadosSet.has(idContenedor)) {
+      return;
+    }
+    const motivo = validarCupo(idContenedor, dia, asignacion);
+    if (motivo) {
+      setErrorMsg(motivo);
       return;
     }
 
@@ -345,12 +433,9 @@ export function ContenedoresPlanificacion() {
     const actualTarget = asignacion[targetDia] || [];
     if (actualTarget.includes(idContenedor)) return;
 
-    if (actualTarget.length >= 3) {
-      setErrorMsg(`El día ${DIAS_NOMBRES[targetDia]} ya alcanzó el tope máximo de 3 contenedores.`);
-      return;
-    }
-    if (fromDia === null && totalAsignadosSemana >= 12) {
-      setErrorMsg("Ya se alcanzó el tope máximo de 12 contenedores semanales.");
+    const motivo = validarCupo(idContenedor, targetDia, asignacion);
+    if (motivo) {
+      setErrorMsg(motivo);
       return;
     }
 
@@ -385,6 +470,7 @@ export function ContenedoresPlanificacion() {
       const sim = await sugerirPlanSemanal({
         fecha_lunes: fechaLunes,
         origen: origenFiltro || undefined,
+        arribados_only: !incluirTransitoPreview,
       });
       setSimulacion(sim);
 
@@ -394,14 +480,47 @@ export function ContenedoresPlanificacion() {
         nuevaAsignacion[d] = contsDia.map((c) => c.id_contenedor);
       }
       setAsignacion(nuevaAsignacion);
-      setSuccessMsg(
-        `Sugerencia calculada: ${sim.total_contenedores_asignados} contenedores asignados priorizando piezas en Alerta/Crítica.`
-      );
+      if (sim.total_contenedores_asignados === 0 && !incluirTransitoPreview) {
+        setErrorMsg(
+          "No hay contenedores arribados con packing list para sugerir. Activá el Modo Preview para incluir los que están en tránsito."
+        );
+      } else {
+        setSuccessMsg(
+          `Sugerencia calculada: ${sim.total_contenedores_asignados} contenedores asignados priorizando piezas en Alerta/Crítica.`
+        );
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Error al generar sugerencia");
     } finally {
       setActionLoading(false);
     }
+  };
+
+  const persistirBorrador = async (): Promise<PlanTraccionSemanalOut> => {
+    const detalles: PlanTraccionDetalleItem[] = [];
+    for (let d = 1; d <= 5; d++) {
+      const ids = asignacion[d] || [];
+      const fechaDia = addDaysToDateStr(fechaLunes, d - 1);
+      ids.forEach((idCont, idx) => {
+        detalles.push({
+          id_contenedor: idCont,
+          fecha_asignada: fechaDia,
+          dia_semana: d,
+          orden_dia: idx + 1,
+        });
+      });
+    }
+
+    const guardado = await guardarPlanSemanal({
+      anio,
+      semana,
+      origen: origenFiltro.toUpperCase(),
+      fecha_inicio_semana: fechaLunes,
+      fecha_fin_semana: addDaysToDateStr(fechaLunes, 4),
+      detalles,
+    });
+    setPlanGuardado(guardado);
+    return guardado;
   };
 
   const handleGuardarBorrador = async () => {
@@ -410,28 +529,7 @@ export function ContenedoresPlanificacion() {
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
-      const detalles: PlanTraccionDetalleItem[] = [];
-      for (let d = 1; d <= 5; d++) {
-        const ids = asignacion[d] || [];
-        const fechaDia = addDaysToDateStr(fechaLunes, d - 1);
-        ids.forEach((idCont, idx) => {
-          detalles.push({
-            id_contenedor: idCont,
-            fecha_asignada: fechaDia,
-            dia_semana: d,
-            orden_dia: idx + 1,
-          });
-        });
-      }
-
-      const guardado = await guardarPlanSemanal({
-        anio,
-        semana,
-        fecha_inicio_semana: fechaLunes,
-        fecha_fin_semana: addDaysToDateStr(fechaLunes, 4),
-        detalles,
-      });
-      setPlanGuardado(guardado);
+      await persistirBorrador();
       setSuccessMsg(`Plan semanal ${semana}/${anio} guardado en estado Borrador.`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Error al guardar el borrador");
@@ -446,7 +544,8 @@ export function ContenedoresPlanificacion() {
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
-      const res = await confirmarPlanSemanal(planGuardado.id_plan);
+      const guardado = await persistirBorrador();
+      const res = await confirmarPlanSemanal(guardado.id_plan);
       setSuccessMsg(res.mensaje);
       await cargarDatosBase();
     } catch (err) {
@@ -490,6 +589,23 @@ export function ContenedoresPlanificacion() {
     }
   };
 
+  const handleExportarExcel = async () => {
+    if (modoTodos ? planesSemana.length === 0 : !planGuardado) return;
+    setActionLoading(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      await exportarPlanExcel(anio, semana, origenFiltro || undefined);
+      setSuccessMsg(
+        `Plan ${origenFiltro || "de todos los orígenes"} semana ${semana}/${anio} exportado a Excel.`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Error al exportar a Excel");
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   const handleUploadPacking = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!packingFile) return;
@@ -497,7 +613,7 @@ export function ContenedoresPlanificacion() {
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
-      const res = await importarPackingList(packingFile);
+      const res = await importarPackingList(packingFile, packingOrigenSelect || undefined);
       setSuccessMsg(res.mensaje);
       setPackingFile(null);
       await cargarDatosBase();
@@ -511,7 +627,7 @@ export function ContenedoresPlanificacion() {
   const handleUploadShipment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!shipmentFile) return;
-    if (!shipmentOrigenSelect) {
+    if (hojasShipmentImportables.length === 0 && !shipmentOrigenSelect) {
       setErrorMsg("Por favor selecciona el origen antes de importar el archivo V-T Shipment.");
       return;
     }
@@ -519,14 +635,10 @@ export function ContenedoresPlanificacion() {
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
-      const sheetToUse = shipmentSheets.includes(shipmentOrigenSelect)
-        ? shipmentOrigenSelect
-        : shipmentSheets[0] || undefined;
-      const res = await importarShipment(
-        shipmentFile,
-        sheetToUse,
-        shipmentOrigenSelect
-      );
+      const res =
+        hojasShipmentImportables.length > 0
+          ? await importarShipment(shipmentFile, undefined, undefined, hojasShipmentImportables)
+          : await importarShipment(shipmentFile, undefined, shipmentOrigenSelect);
       setSuccessMsg(res.mensaje);
       setShipmentFile(null);
       setShipmentSheets([]);
@@ -633,7 +745,13 @@ export function ContenedoresPlanificacion() {
           <div>
             <div className="flex items-center gap-2.5">
               <h1 className="text-xl font-bold text-slate-900">Contenedores en Planificación</h1>
-              {planGuardado ? (
+              {modoTodos ? (
+                <span className="px-2.5 py-0.5 text-xs font-medium rounded-full bg-slate-100 text-slate-600">
+                  {planesSemana.length > 0
+                    ? planesSemana.map((p) => `${p.origen ?? "S/O"}: ${p.estado}`).join(" · ")
+                    : "Sin planes guardados"}
+                </span>
+              ) : planGuardado ? (
                 <span
                   className={`px-2.5 py-0.5 text-xs font-semibold rounded-full ${
                     planGuardado.estado === "Confirmado"
@@ -650,7 +768,7 @@ export function ContenedoresPlanificacion() {
               )}
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
-              Secuenciamiento semanal de tracción a planta (tope 3 diarios · máx. 12 semanales) y proyección viva de DOH
+              Secuenciamiento semanal de tracción a planta ({resumenReglas}) y proyección viva de DOH
             </p>
           </div>
         </div>
@@ -681,6 +799,21 @@ export function ContenedoresPlanificacion() {
               Importar Archivos &amp; Relaciones
             </button>
           </div>
+
+          <button
+            type="button"
+            disabled={(modoTodos ? planesSemana.length === 0 : !planGuardado) || actionLoading || loading}
+            onClick={handleExportarExcel}
+            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shadow-sm"
+            title={
+              planGuardado
+                ? `Descargar Plan de Tracción a Excel (Semana ${semana}/${anio})`
+                : "Se requiere un plan semanal guardado para exportar"
+            }
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
+            Exportar Excel
+          </button>
         </div>
       </div>
 
@@ -714,6 +847,19 @@ export function ContenedoresPlanificacion() {
             ✕
           </button>
         </div>
+      )}
+
+      {mostrarReglas && (
+        <ReglasTraccionPanel
+          reglas={reglasTraccion}
+          origenes={origenesDisponibles}
+          onGuardado={(nuevas) => {
+            setReglasTraccion(nuevas);
+            setMostrarReglas(false);
+            setSuccessMsg("Reglas de tracción por origen guardadas.");
+          }}
+          onCerrar={() => setMostrarReglas(false)}
+        />
       )}
 
       {activeTab === "ingesta" ? (
@@ -782,9 +928,27 @@ export function ContenedoresPlanificacion() {
                     <Package className="w-5 h-5" />
                   </div>
                   <div>
-                    <h3 className="text-sm font-bold text-slate-900">2. Contenedores Factura</h3>
-                    <p className="text-[11px] text-slate-500">Matriz de Contenedores × Part Numbers (QTY/BOX)</p>
+                    <h3 className="text-sm font-bold text-slate-900">2. Contenedores Factura / Inbound Plan</h3>
+                    <p className="text-[11px] text-slate-500">IMPORT INBOUND PLAN DATA o Matriz de Contenedores × PN</p>
                   </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Origen (opcional si viene en el archivo)
+                  </label>
+                  <select
+                    value={packingOrigenSelect}
+                    onChange={(e) => setPackingOrigenSelect(e.target.value)}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-slate-900"
+                  >
+                    <option value="">Detectar automáticamente o seleccionar...</option>
+                    {origenesDisponibles.map((orig) => (
+                      <option key={orig} value={orig}>
+                        {orig}
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
                 <div>
@@ -822,16 +986,12 @@ export function ContenedoresPlanificacion() {
                   </div>
                 </div>
 
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Archivo CSV / Excel</label>
-                  <input
-                    type="file"
-                    accept=".csv,.xlsx,.xls"
-                    onChange={(e) => handleShipmentFileChange(e.target.files?.[0] || null)}
-                    className="w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-slate-100 file:text-slate-800 hover:file:bg-slate-200"
-                  />
-                </div>
-
+                {hojasShipmentImportables.length > 0 ? (
+                  <div className="text-[11px] text-slate-600 bg-emerald-50/60 border border-emerald-100 rounded-lg px-3 py-2">
+                    Se importarán todas las hojas, cada una como su origen:{" "}
+                    <span className="font-semibold text-slate-900">{hojasShipmentImportables.join(", ")}</span>
+                  </div>
+                ) : shipmentFile && !/\.xlsx?$/i.test(shipmentFile.name) ? (
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
                     Origen
@@ -849,11 +1009,22 @@ export function ContenedoresPlanificacion() {
                     ))}
                   </select>
                 </div>
+                ) : null}
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Archivo CSV / Excel</label>
+                  <input
+                    type="file"
+                    accept=".csv,.xlsx,.xls"
+                    onChange={(e) => handleShipmentFileChange(e.target.files?.[0] || null)}
+                    className="w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-slate-100 file:text-slate-800 hover:file:bg-slate-200"
+                  />
+                </div>
               </div>
 
               <button
                 type="submit"
-                disabled={!shipmentFile || !shipmentOrigenSelect || actionLoading}
+                disabled={!shipmentFile || (hojasShipmentImportables.length === 0 && !shipmentOrigenSelect) || actionLoading}
                 className="w-full py-2 px-4 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 disabled:opacity-50 transition-colors"
               >
                 Importar Estado Shipment
@@ -1060,8 +1231,23 @@ export function ContenedoresPlanificacion() {
 
             <div className="flex flex-wrap items-center gap-2">
               <div className="px-3 py-1.5 rounded-lg bg-slate-100 text-slate-800 text-xs font-bold">
-                Asignados: {totalAsignadosSemana} / 12 sem.
+                {origenFiltro ? `Asignados ${origenFiltro}: ${totalAsignadosSemana}` : `Asignados (todos): ${totalAsignadosSemana}`}
               </div>
+
+              {modoTodos && (
+                <div className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-medium">
+                  Vista de todos los orígenes (solo lectura). Elegí un origen para armar, guardar o confirmar su plan.
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setMostrarReglas((v) => !v)}
+                className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 transition-colors"
+              >
+                <Settings2 className="w-3.5 h-3.5" />
+                Reglas por origen
+              </button>
 
               <button
                 type="button"
@@ -1234,7 +1420,7 @@ export function ContenedoresPlanificacion() {
                                     {d.id_material || d.pn_factura}
                                   </span>
                                   <span className="font-semibold text-slate-900">
-                                    {Number(d.cantidad).toLocaleString()} u.
+                                    {Number(d.cantidad).toLocaleString("es-AR", { maximumFractionDigits: 2 })} u.
                                   </span>
                                 </div>
                               ))
@@ -1252,9 +1438,8 @@ export function ContenedoresPlanificacion() {
               {[1, 2, 3, 4, 5].map((dia) => {
                 const fechaDia = addDaysToDateStr(fechaLunes, dia - 1);
                 const idsDia = asignacion[dia] || [];
-                const cupoRestante = 3 - idsDia.length;
                 const opcionesDisponibles = contenedores.filter(
-                  (c) => !idsAsignadosSet.has(c.id_contenedor)
+                  (c) => !idsAsignadosSet.has(c.id_contenedor) && validarCupo(c.id_contenedor, dia, asignacion) === null
                 );
                 const isDragOverThisDay = dragOverTarget === dia;
 
@@ -1283,14 +1468,8 @@ export function ContenedoresPlanificacion() {
                           <p className="text-xs font-bold text-slate-900">{DIAS_NOMBRES[dia]}</p>
                           <p className="text-[11px] font-mono text-slate-500">{formatDateDdMmYyyy(fechaDia)}</p>
                         </div>
-                        <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                            idsDia.length === 3
-                              ? "bg-indigo-100 text-indigo-800"
-                              : "bg-slate-100 text-slate-700"
-                          }`}
-                        >
-                          {idsDia.length} / 3
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700">
+                          {idsDia.length} cont.
                         </span>
                       </div>
 
@@ -1367,7 +1546,7 @@ export function ContenedoresPlanificacion() {
                       </div>
                     </div>
 
-                    {!isConfirmado && cupoRestante > 0 && totalAsignadosSemana < 12 && (
+                    {!isConfirmado && opcionesDisponibles.length > 0 && (
                       <div className="mt-3 pt-2 border-t border-slate-100">
                         <div className="relative">
                           <Plus className="w-3.5 h-3.5 text-slate-500 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1622,24 +1801,27 @@ export function ContenedoresPlanificacion() {
                                 className="py-3 px-3 text-right border-r border-b border-slate-300 align-top bg-slate-50/50"
                               >
                                 <div className="font-mono font-bold text-sm text-slate-900">
-                                  {Math.round(Number(fila.stock_actual)).toLocaleString()}
+                                  {Math.round(Number(fila.stock_actual)).toLocaleString("es-AR")}
                                 </div>
                                 <div className="text-[11px] font-mono text-slate-500 mt-1">
-                                  {Number(fila.consumo_diario_promedio).toLocaleString()} /día
+                                  {Number(fila.consumo_diario_promedio).toLocaleString("es-AR", { maximumFractionDigits: 2 })} /día
                                 </div>
                               </td>
 
                               <td className="py-1.5 px-3 text-[11px] font-medium text-slate-500 border-r border-slate-200 bg-slate-50/40">
-                                Stock Inicial
+                                - Consumo BOM
                               </td>
-                              {fila.dias.map((d) => (
-                                <td
-                                  key={`ini-${d.dia_semana}`}
-                                  className="py-1.5 px-4 text-right font-mono text-xs text-slate-600 border-r border-slate-100"
-                                >
-                                  {Math.round(Number(d.stock_inicial)).toLocaleString()}
-                                </td>
-                              ))}
+                              {fila.dias.map((d) => {
+                                const cons = Math.round(Number(d.consumo));
+                                return (
+                                  <td
+                                    key={`cons-${d.dia_semana}`}
+                                    className="py-1.5 px-4 text-right font-mono text-xs text-slate-600 border-r border-slate-100"
+                                  >
+                                    {cons > 0 ? `-${cons.toLocaleString("es-AR")}` : "0"}
+                                  </td>
+                                );
+                              })}
                             </tr>
 
                             <tr className="bg-white">
@@ -1657,7 +1839,7 @@ export function ContenedoresPlanificacion() {
                                         : "text-slate-300"
                                     }`}
                                   >
-                                    {ing > 0 ? `+${ing.toLocaleString()}` : "—"}
+                                    {ing > 0 ? `+${ing.toLocaleString("es-AR")}` : "—"}
                                   </td>
                                 );
                               })}
@@ -1665,19 +1847,16 @@ export function ContenedoresPlanificacion() {
 
                             <tr className="bg-white">
                               <td className="py-1.5 px-3 text-[11px] font-medium text-slate-500 border-r border-slate-200 bg-slate-50/40">
-                                - Consumo BOM
+                                Stock Inicial
                               </td>
-                              {fila.dias.map((d) => {
-                                const cons = Math.round(Number(d.consumo));
-                                return (
-                                  <td
-                                    key={`cons-${d.dia_semana}`}
-                                    className="py-1.5 px-4 text-right font-mono text-xs text-slate-600 border-r border-slate-100"
-                                  >
-                                    {cons > 0 ? `-${cons.toLocaleString()}` : "0"}
-                                  </td>
-                                );
-                              })}
+                              {fila.dias.map((d) => (
+                                <td
+                                  key={`ini-${d.dia_semana}`}
+                                  className="py-1.5 px-4 text-right font-mono text-xs text-slate-600 border-r border-slate-100"
+                                >
+                                  {Math.round(Number(d.stock_inicial)).toLocaleString("es-AR")}
+                                </td>
+                              ))}
                             </tr>
 
                             <tr className="border-b border-slate-300 bg-slate-50/70">
@@ -1712,10 +1891,10 @@ export function ContenedoresPlanificacion() {
                                       <span
                                         className={`px-2 py-0.5 rounded text-[11px] font-bold ${badgeStyle}`}
                                       >
-                                        {d.doh >= 900 ? "∞ DOH" : `${d.doh.toFixed(1)} d`}
+                                        {d.doh >= 900 ? "∞ DOH" : `${d.doh.toLocaleString("es-AR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} d`}
                                       </span>
                                       <span className="font-mono font-extrabold text-xs text-slate-900">
-                                        {Math.round(Number(d.stock_cierre)).toLocaleString()}
+                                        {Math.round(Number(d.stock_cierre)).toLocaleString("es-AR")}
                                       </span>
                                     </div>
                                   </td>
@@ -1751,10 +1930,10 @@ export function ContenedoresPlanificacion() {
 
                           <td className="py-3 px-3 text-right font-mono border-r border-slate-200">
                             <div className="font-bold text-slate-900">
-                              {Math.round(Number(fila.stock_actual)).toLocaleString()}
+                              {Math.round(Number(fila.stock_actual)).toLocaleString("es-AR")}
                             </div>
                             <div className="text-[10px] text-slate-500">
-                              {Number(fila.consumo_diario_promedio).toLocaleString()} /día
+                              {Number(fila.consumo_diario_promedio).toLocaleString("es-AR", { maximumFractionDigits: 2 })} /día
                             </div>
                           </td>
 
@@ -1778,16 +1957,16 @@ export function ContenedoresPlanificacion() {
                                   <span
                                     className={`px-2 py-0.5 rounded text-[11px] font-bold ${badgeStyle}`}
                                   >
-                                    {d.doh >= 900 ? "∞" : `${d.doh.toFixed(1)} d`}
+                                    {d.doh >= 900 ? "∞" : `${d.doh.toLocaleString("es-AR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} d`}
                                   </span>
                                   <span className="font-mono font-bold text-slate-900 text-xs">
-                                    {Math.round(Number(d.stock_cierre)).toLocaleString()}
+                                    {Math.round(Number(d.stock_cierre)).toLocaleString("es-AR")}
                                   </span>
                                 </div>
                                 {ing > 0 && (
                                   <div className="mt-1 text-right">
                                     <span className="text-[10px] font-mono font-bold text-indigo-700 bg-indigo-50 px-1.5 py-0.2 rounded">
-                                      +{ing.toLocaleString()} cont.
+                                      +{ing.toLocaleString("es-AR")} cont.
                                     </span>
                                   </div>
                                 )}

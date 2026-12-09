@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import pyodbc
 
 from app.core.config import get_db_connection
+from app.core.time import get_argentina_today
 from app.schemas.contenedor import (
     ContenedorDetalleOut,
     ContenedorOut,
@@ -12,6 +13,8 @@ from app.schemas.contenedor import (
     PlanTraccionDetalleItem,
     PlanTraccionSemanalCreate,
     PlanTraccionSemanalOut,
+    ReglaTraccionOrigen,
+    UsoMensualOrigen,
 )
 
 
@@ -44,7 +47,7 @@ class ContenedorRepository:
             return clean
         if len(clean) > 3 and clean[-3] == "-" and clean[:-3] in bom_mats:
             return clean[:-3]
-        return clean
+        return None
 
     def upsert_pn_conversions(self, rows: List[Dict[str, Any]]) -> Dict[str, int]:
         if not rows:
@@ -109,7 +112,7 @@ class ContenedorRepository:
             pn_f = str(r[0] or "").strip()
             id_m = str(r[1] or "").strip()
             orig = str(r[2] or "").strip()
-            resolved_mat = self._resolve_to_bom_code(id_m, bom_mats) or self._resolve_to_bom_code(pn_f, bom_mats)
+            resolved_mat = self._resolve_to_bom_code(id_m, bom_mats) or self._resolve_to_bom_code(pn_f, bom_mats) or id_m or None
             if resolved_mat:
                 if pn_f:
                     lookup[pn_f.upper()] = resolved_mat
@@ -139,7 +142,7 @@ class ContenedorRepository:
                 or lookup.get(_norm_code(pn_f))
                 or self._resolve_to_bom_code(pn_f, bom_mats)
             )
-            if matched and matched != current_mat:
+            if matched != current_mat:
                 cursor.execute(
                     "UPDATE dbo.contenedor_detalle SET id_material = ? WHERE id_detalle = ?",
                     (matched, id_det),
@@ -434,6 +437,16 @@ class ContenedorRepository:
                         existing_by_num[_norm_code(sec_c)] = new_info
                     contenedores_nuevos += 1
 
+            cursor.execute(
+                """
+                UPDATE dbo.contenedor_factura
+                SET arribada = 1
+                WHERE arribada = 0
+                  AND fecha_arribo_pais IS NOT NULL
+                  AND fecha_arribo_pais <= CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATE)
+                  AND estado_tracking NOT IN ('CANCELL', 'CANCELLED', 'SIN EMBARQUE', 'NO SHIPMENT', 'VESSEL OMITE LCH');
+                """
+            )
             conn.commit()
             return {
                 "facturas_procesadas": facturas_nuevas + facturas_actualizadas,
@@ -452,6 +465,8 @@ class ContenedorRepository:
     def upsert_packing_list(
         self,
         contenedor_map: Dict[str, List[Dict[str, Any]]],
+        contenedor_meta: Optional[Dict[str, Dict[str, Any]]] = None,
+        default_origen: Optional[str] = None,
         default_factura: str = "SIN_FACTURA_SHIPMENT",
     ) -> Dict[str, int]:
         if not contenedor_map:
@@ -461,6 +476,7 @@ class ContenedorRepository:
         cursor = conn.cursor()
         detalles_count = 0
         piezas_sin_mapeo = 0
+        contenedor_meta = contenedor_meta or {}
 
         try:
             bom_mats = self._build_bom_material_lookup(cursor)
@@ -471,7 +487,7 @@ class ContenedorRepository:
                 pn_f = str(r[0] or "").strip()
                 id_m = str(r[1] or "").strip()
                 orig = str(r[2] or "").strip()
-                resolved_mat = self._resolve_to_bom_code(id_m, bom_mats) or self._resolve_to_bom_code(pn_f, bom_mats)
+                resolved_mat = self._resolve_to_bom_code(id_m, bom_mats) or self._resolve_to_bom_code(pn_f, bom_mats) or id_m or None
                 if resolved_mat:
                     if pn_f:
                         lookup[pn_f.upper()] = resolved_mat
@@ -500,32 +516,109 @@ class ContenedorRepository:
                 )
                 id_default_factura = int(cursor.fetchone()[0])
 
-            cursor.execute("SELECT id_contenedor, numero_contenedor, codigo_secundario FROM dbo.contenedor")
-            existing_by_code: Dict[str, int] = {}
+            cursor.execute("SELECT id_contenedor, numero_contenedor, codigo_secundario, id_factura, origen FROM dbo.contenedor")
+            existing_by_code: Dict[str, Dict[str, Any]] = {}
             for r in cursor.fetchall():
-                cid = int(r[0])
+                c_info_db = {
+                    "id_contenedor": int(r[0]),
+                    "id_factura": int(r[3]),
+                    "origen": str(r[4]).strip() if r[4] else None,
+                }
                 if r[1]:
-                    existing_by_code[_norm_code(str(r[1]))] = cid
+                    existing_by_code[_norm_code(str(r[1]))] = c_info_db
                 if r[2]:
-                    existing_by_code[_norm_code(str(r[2]))] = cid
+                    existing_by_code.setdefault(_norm_code(str(r[2])), c_info_db)
+
+            cursor.execute("SELECT numero_factura, id_factura FROM dbo.contenedor_factura")
+            existing_fac_map: Dict[str, int] = {str(r[0]).strip().upper(): int(r[1]) for r in cursor.fetchall()}
+            placeholder_fac_ids: Set[int] = {id_default_factura}
+            if "FACTURA_PROVISORIA" in existing_fac_map:
+                placeholder_fac_ids.add(existing_fac_map["FACTURA_PROVISORIA"])
+
+            def resolver_factura(invoice_val: Optional[str], eta_val: Optional[datetime.date], origen_val: Optional[str]) -> Optional[int]:
+                if not invoice_val:
+                    return None
+                fac_clean = str(invoice_val).strip().upper()
+                if fac_clean in existing_fac_map:
+                    return existing_fac_map[fac_clean]
+                is_arr = 1 if (eta_val and eta_val <= get_argentina_today()) else 0
+                cursor.execute(
+                    """
+                    INSERT INTO dbo.contenedor_factura (numero_factura, origen, fecha_arribo_pais, arribada, estado_tracking, fecha_creacion)
+                    OUTPUT INSERTED.id_factura
+                    VALUES (?, ?, ?, ?, 'INBOUND_PLAN', CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2))
+                    """,
+                    (fac_clean, origen_val, eta_val, is_arr),
+                )
+                new_fac_id = int(cursor.fetchone()[0])
+                existing_fac_map[fac_clean] = new_fac_id
+                return new_fac_id
 
             cont_ids: Dict[str, int] = {}
             for num_cont in contenedor_map.keys():
                 norm_c = _norm_code(num_cont)
+                meta = contenedor_meta.get(num_cont, {})
+                eta_val = meta.get("eta")
+                invoice_val = meta.get("invoice_no")
+                target_origen = default_origen or meta.get("origen")
+
                 if norm_c in existing_by_code:
-                    cont_ids[num_cont] = existing_by_code[norm_c]
+                    c_info = existing_by_code[norm_c]
+                    cid = c_info["id_contenedor"]
+                    cont_ids[num_cont] = cid
+                    if target_origen and target_origen != c_info.get("origen"):
+                        cursor.execute(
+                            "UPDATE dbo.contenedor SET origen = ?, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2) WHERE id_contenedor = ?",
+                            (target_origen, cid),
+                        )
+                        c_info["origen"] = target_origen
+
+                    if eta_val:
+                        cursor.execute(
+                            "UPDATE dbo.contenedor SET fecha_eta = ?, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2) WHERE id_contenedor = ?",
+                            (eta_val, cid),
+                        )
+
+                    if c_info["id_factura"] in placeholder_fac_ids:
+                        invoice_fac_id = resolver_factura(invoice_val, eta_val, target_origen)
+                        if invoice_fac_id is not None:
+                            cursor.execute(
+                                "UPDATE dbo.contenedor SET id_factura = ?, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2) WHERE id_contenedor = ?",
+                                (invoice_fac_id, cid),
+                            )
+                            c_info["id_factura"] = invoice_fac_id
+
+                    if eta_val and c_info["id_factura"] not in placeholder_fac_ids:
+                        cursor.execute(
+                            """
+                            UPDATE dbo.contenedor_factura
+                            SET fecha_arribo_pais = COALESCE(fecha_arribo_pais, ?),
+                                arribada = CASE
+                                    WHEN COALESCE(fecha_arribo_pais, ?) <= CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATE)
+                                         AND ISNULL(estado_tracking, '') NOT IN ('CANCELL', 'CANCELLED', 'SIN EMBARQUE', 'NO SHIPMENT', 'VESSEL OMITE LCH')
+                                    THEN 1 ELSE arribada END,
+                                origen = COALESCE(origen, ?)
+                            WHERE id_factura = ?
+                            """,
+                            (eta_val, eta_val, target_origen, c_info["id_factura"]),
+                        )
                 else:
+                    target_fac_id = resolver_factura(invoice_val, eta_val, target_origen) or id_default_factura
                     cursor.execute(
                         """
-                        INSERT INTO dbo.contenedor (numero_contenedor, id_factura, estado_operativo, fecha_creacion)
+                        INSERT INTO dbo.contenedor (numero_contenedor, id_factura, origen, fecha_eta, estado_operativo, fecha_creacion)
                         OUTPUT INSERTED.id_contenedor
-                        VALUES (?, ?, 'DISPONIBLE', CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2))
+                        VALUES (?, ?, ?, ?, 'DISPONIBLE', CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2))
                         """,
-                        (num_cont.strip(), id_default_factura),
+                        (num_cont.strip(), target_fac_id, target_origen, eta_val),
                     )
                     new_id = int(cursor.fetchone()[0])
                     cont_ids[num_cont] = new_id
-                    existing_by_code[norm_c] = new_id
+                    existing_by_code[norm_c] = {
+                        "id_contenedor": new_id,
+                        "id_factura": target_fac_id,
+                        "origen": target_origen,
+                    }
 
             for num_cont, piezas in contenedor_map.items():
                 id_cont = cont_ids[num_cont]
@@ -554,7 +647,7 @@ class ContenedorRepository:
                     )
                     detalles_count += 1
 
-                if detected_origen:
+                if not default_origen and detected_origen:
                     cursor.execute(
                         "UPDATE dbo.contenedor SET origen = COALESCE(origen, ?) WHERE id_contenedor = ?",
                         (detected_origen, id_cont),
@@ -592,7 +685,8 @@ class ContenedorRepository:
             sql = """
             SELECT c.id_contenedor, c.numero_contenedor, c.codigo_secundario,
                    c.id_factura, f.numero_factura, COALESCE(c.origen, f.origen) AS origen,
-                   c.estado_operativo, f.fecha_arribo_pais, f.arribada, f.estado_tracking
+                   c.estado_operativo, COALESCE(f.fecha_arribo_pais, c.fecha_eta) AS fecha_arribo,
+                   f.arribada, f.estado_tracking, c.fecha_eta
             FROM dbo.contenedor c
             INNER JOIN dbo.contenedor_factura f ON c.id_factura = f.id_factura
             WHERE c.estado_operativo IN ('DISPONIBLE', 'PLANIFICADO')
@@ -629,9 +723,15 @@ class ContenedorRepository:
                 sql += """
                 AND (
                     f.arribada = 1
-                    OR f.numero_factura = 'SIN_FACTURA_SHIPMENT'
-                    OR f.numero_factura = 'FACTURA_PROVISORIA'
-                    OR (f.estado_tracking NOT IN ('CANCELL', 'CANCELLED', 'SIN EMBARQUE', 'NO SHIPMENT', 'VESSEL OMITE LCH') AND f.fecha_arribo_pais IS NOT NULL)
+                    OR (
+                        f.numero_factura IN ('SIN_FACTURA_SHIPMENT', 'FACTURA_PROVISORIA')
+                        AND (c.fecha_eta IS NULL OR c.fecha_eta <= CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATE))
+                    )
+                    OR (
+                        f.estado_tracking NOT IN ('CANCELL', 'CANCELLED', 'SIN EMBARQUE', 'NO SHIPMENT', 'VESSEL OMITE LCH')
+                        AND f.fecha_arribo_pais IS NOT NULL
+                        AND f.fecha_arribo_pais <= CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATE)
+                    )
                 )
                 """
             if origen:
@@ -652,7 +752,7 @@ class ContenedorRepository:
                 """
                 params.extend([origen, origen, origen])
 
-            sql += " ORDER BY f.arribada DESC, COALESCE(f.fecha_arribo_pais, '2099-12-31') ASC, c.numero_contenedor ASC"
+            sql += " ORDER BY f.arribada DESC, COALESCE(f.fecha_arribo_pais, c.fecha_eta, '2099-12-31') ASC, c.numero_contenedor ASC"
             cursor.execute(sql, params)
             rows = cursor.fetchall()
 
@@ -665,7 +765,7 @@ class ContenedorRepository:
                 c_id = int(r[0])
                 cont_ids.append(c_id)
                 num_fac = str(r[4]) if r[4] and r[4] not in ("FACTURA_PROVISORIA", "SIN_FACTURA_SHIPMENT") else None
-                is_arr = bool(r[8]) if num_fac else True
+                is_arr = bool(r[8]) if num_fac else (r[10] is None or r[10] <= get_argentina_today())
                 cont_map[c_id] = ContenedorOut(
                     id_contenedor=c_id,
                     numero_contenedor=str(r[1]),
@@ -705,63 +805,82 @@ class ContenedorRepository:
             cursor.close()
             conn.close()
 
-    def get_plan_semanal(self, anio: int, semana: int) -> Optional[PlanTraccionSemanalOut]:
+    def get_plan_semanal(self, anio: int, semana: int, origen: str) -> Optional[PlanTraccionSemanalOut]:
+        planes = self.get_planes_semana(anio, semana, origen)
+        return planes[0] if planes else None
+
+    def get_planes_semana(
+        self,
+        anio: int,
+        semana: int,
+        origen: Optional[str] = None,
+    ) -> List[PlanTraccionSemanalOut]:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
-            cursor.execute(
-                """
-                SELECT id_plan, anio, semana, fecha_inicio_semana, fecha_fin_semana,
+            sql = """
+                SELECT id_plan, anio, semana, origen, fecha_inicio_semana, fecha_fin_semana,
                        estado, id_usuario_creacion, id_usuario_confirmacion,
                        CONVERT(VARCHAR(30), fecha_creacion, 126),
                        CONVERT(VARCHAR(30), fecha_confirmacion, 126)
                 FROM dbo.plan_traccion_semanal
                 WHERE anio = ? AND semana = ?
-                """,
-                (anio, semana),
-            )
-            r = cursor.fetchone()
-            if not r:
-                return None
+            """
+            params: List[Any] = [anio, semana]
+            if origen is not None:
+                sql += " AND origen = ?"
+                params.append(origen.strip().upper())
+            cursor.execute(sql + " ORDER BY origen", params)
+            cabeceras = cursor.fetchall()
+            if not cabeceras:
+                return []
 
-            id_plan = r[0]
+            ids = [int(r[0]) for r in cabeceras]
+            placeholders = ",".join("?" for _ in ids)
             cursor.execute(
-                """
-                SELECT pd.id_contenedor, c.numero_contenedor, pd.fecha_asignada,
-                       pd.dia_semana, pd.orden_dia, pd.observaciones
+                f"""
+                SELECT pd.id_plan, pd.id_contenedor, c.numero_contenedor, pd.fecha_asignada,
+                       pd.dia_semana, pd.orden_dia, pd.observaciones,
+                       COALESCE(c.origen, f.origen) AS origen
                 FROM dbo.plan_traccion_detalle pd
                 INNER JOIN dbo.contenedor c ON pd.id_contenedor = c.id_contenedor
-                WHERE pd.id_plan = ?
+                LEFT JOIN dbo.contenedor_factura f ON f.id_factura = c.id_factura
+                WHERE pd.id_plan IN ({placeholders})
                 ORDER BY pd.dia_semana ASC, pd.orden_dia ASC
                 """,
-                (id_plan,),
+                ids,
             )
-            detalles: List[PlanTraccionDetalleItem] = []
+            detalles_por_plan: Dict[int, List[PlanTraccionDetalleItem]] = {i: [] for i in ids}
             for d in cursor.fetchall():
-                detalles.append(
+                detalles_por_plan[int(d[0])].append(
                     PlanTraccionDetalleItem(
-                        id_contenedor=d[0],
-                        numero_contenedor=d[1],
-                        fecha_asignada=d[2],
-                        dia_semana=d[3],
-                        orden_dia=d[4],
-                        observaciones=d[5],
+                        id_contenedor=d[1],
+                        numero_contenedor=d[2],
+                        fecha_asignada=d[3],
+                        dia_semana=d[4],
+                        orden_dia=d[5],
+                        observaciones=d[6],
+                        origen=str(d[7]).strip().upper() if d[7] else None,
                     )
                 )
 
-            return PlanTraccionSemanalOut(
-                id_plan=id_plan,
-                anio=r[1],
-                semana=r[2],
-                fecha_inicio_semana=r[3],
-                fecha_fin_semana=r[4],
-                estado=r[5],
-                id_usuario_creacion=r[6],
-                id_usuario_confirmacion=r[7],
-                fecha_creacion=r[8] or "",
-                fecha_confirmacion=r[9],
-                detalles=detalles,
-            )
+            return [
+                PlanTraccionSemanalOut(
+                    id_plan=int(r[0]),
+                    anio=r[1],
+                    semana=r[2],
+                    origen=str(r[3]).strip().upper() if r[3] else None,
+                    fecha_inicio_semana=r[4],
+                    fecha_fin_semana=r[5],
+                    estado=r[6],
+                    id_usuario_creacion=r[7],
+                    id_usuario_confirmacion=r[8],
+                    fecha_creacion=r[9] or "",
+                    fecha_confirmacion=r[10],
+                    detalles=detalles_por_plan[int(r[0])],
+                )
+                for r in cabeceras
+            ]
         finally:
             cursor.close()
             conn.close()
@@ -773,10 +892,11 @@ class ContenedorRepository:
     ) -> PlanTraccionSemanalOut:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
+        origen_plan = plan.origen.strip().upper()
         try:
             cursor.execute(
-                "SELECT id_plan, estado FROM dbo.plan_traccion_semanal WHERE anio = ? AND semana = ?",
-                (plan.anio, plan.semana),
+                "SELECT id_plan, estado FROM dbo.plan_traccion_semanal WHERE anio = ? AND semana = ? AND origen = ?",
+                (plan.anio, plan.semana, origen_plan),
             )
             existing = cursor.fetchone()
 
@@ -784,7 +904,7 @@ class ContenedorRepository:
                 id_plan = existing[0]
                 estado = existing[1]
                 if estado == "Confirmado":
-                    raise ValueError(f"El plan para la semana {plan.semana}/{plan.anio} ya está Confirmado y no se puede sobrescribir.")
+                    raise ValueError(f"El plan {origen_plan} de la semana {plan.semana}/{plan.anio} ya está Confirmado y no se puede sobrescribir.")
 
                 cursor.execute(
                     """
@@ -798,11 +918,11 @@ class ContenedorRepository:
             else:
                 cursor.execute(
                     """
-                    INSERT INTO dbo.plan_traccion_semanal (anio, semana, fecha_inicio_semana, fecha_fin_semana, estado, id_usuario_creacion, fecha_creacion)
+                    INSERT INTO dbo.plan_traccion_semanal (anio, semana, origen, fecha_inicio_semana, fecha_fin_semana, estado, id_usuario_creacion, fecha_creacion)
                     OUTPUT INSERTED.id_plan
-                    VALUES (?, ?, ?, ?, 'Borrador', ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2))
+                    VALUES (?, ?, ?, ?, ?, 'Borrador', ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2))
                     """,
-                    (plan.anio, plan.semana, plan.fecha_inicio_semana, plan.fecha_fin_semana, id_usuario),
+                    (plan.anio, plan.semana, origen_plan, plan.fecha_inicio_semana, plan.fecha_fin_semana, id_usuario),
                 )
                 id_plan = cursor.fetchone()[0]
 
@@ -843,7 +963,7 @@ class ContenedorRepository:
             conn.commit()
             cursor.close()
             conn.close()
-            saved = self.get_plan_semanal(plan.anio, plan.semana)
+            saved = self.get_plan_semanal(plan.anio, plan.semana, origen_plan)
             if not saved:
                 raise RuntimeError("Error al recuperar el plan semanal guardado.")
             return saved
@@ -857,6 +977,24 @@ class ContenedorRepository:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
+            cursor.execute(
+                """
+                SELECT TOP 1 c.numero_contenedor, ps.semana, ps.anio
+                FROM dbo.plan_traccion_detalle pd
+                INNER JOIN dbo.contenedor c ON c.id_contenedor = pd.id_contenedor
+                INNER JOIN dbo.plan_traccion_detalle otro WITH (UPDLOCK, HOLDLOCK)
+                    ON otro.id_contenedor = pd.id_contenedor AND otro.id_plan <> pd.id_plan
+                INNER JOIN dbo.plan_traccion_semanal ps ON ps.id_plan = otro.id_plan
+                WHERE pd.id_plan = ? AND ps.estado = 'Confirmado'
+                """,
+                (id_plan,),
+            )
+            conf_dup = cursor.fetchone()
+            if conf_dup:
+                raise ValueError(
+                    f"El contenedor {conf_dup[0]} ya fue confirmado en la semana {conf_dup[1]}/{conf_dup[2]} y no puede asignarse dos veces."
+                )
+
             cursor.execute(
                 """
                 UPDATE dbo.plan_traccion_semanal
@@ -886,6 +1024,223 @@ class ContenedorRepository:
         except Exception:
             conn.rollback()
             raise
+        finally:
+            cursor.close()
+            conn.close()
+
+    def get_datos_exportacion_plan(
+        self,
+        anio: int,
+        semana: int,
+        origen: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            sql_planes = """
+                SELECT id_plan, anio, semana, fecha_inicio_semana, fecha_fin_semana, estado, origen
+                FROM dbo.plan_traccion_semanal
+                WHERE anio = ? AND semana = ?
+            """
+            params_planes: List[Any] = [anio, semana]
+            if origen:
+                sql_planes += " AND origen = ?"
+                params_planes.append(origen.strip().upper())
+            cursor.execute(sql_planes + " ORDER BY origen", params_planes)
+            planes = cursor.fetchall()
+            if not planes:
+                return None
+
+            ids_plan = [int(p[0]) for p in planes]
+            r_plan = planes[0]
+            estado_txt = (
+                str(r_plan[5])
+                if len(planes) == 1
+                else ", ".join(f"{p[6] or 'S/O'}: {p[5]}" for p in planes)
+            )
+            plan_info: Dict[str, Any] = {
+                "id_plan": ids_plan[0],
+                "anio": int(r_plan[1]),
+                "semana": int(r_plan[2]),
+                "fecha_inicio_semana": r_plan[3],
+                "fecha_fin_semana": r_plan[4],
+                "estado": estado_txt,
+                "origen": str(r_plan[6]) if len(planes) == 1 and r_plan[6] else None,
+            }
+            placeholders_plan = ",".join("?" for _ in ids_plan)
+
+            cursor.execute(
+                f"""
+                SELECT pd.id_contenedor, c.numero_contenedor, pd.fecha_asignada,
+                       pd.dia_semana, pd.orden_dia, pd.observaciones,
+                       COALESCE(c.origen, f.origen) AS origen,
+                       f.numero_factura, f.vessel, f.orden_compra, COALESCE(f.fecha_arribo_pais, c.fecha_eta),
+                       f.estado_tracking,
+                       CASE
+                           WHEN f.numero_factura IN ('SIN_FACTURA_SHIPMENT', 'FACTURA_PROVISORIA')
+                           THEN CASE WHEN c.fecha_eta IS NULL OR c.fecha_eta <= CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATE) THEN 1 ELSE 0 END
+                           ELSE f.arribada
+                       END
+                FROM dbo.plan_traccion_detalle pd
+                INNER JOIN dbo.contenedor c ON pd.id_contenedor = c.id_contenedor
+                LEFT JOIN dbo.contenedor_factura f ON c.id_factura = f.id_factura
+                WHERE pd.id_plan IN ({placeholders_plan})
+                ORDER BY pd.dia_semana ASC, pd.orden_dia ASC
+                """,
+                ids_plan,
+            )
+            rows_cont = cursor.fetchall()
+            contenedores: List[Dict[str, Any]] = []
+            cont_ids: List[int] = []
+
+            for r in rows_cont:
+                cid = int(r[0])
+                cont_ids.append(cid)
+                contenedores.append({
+                    "id_contenedor": cid,
+                    "numero_contenedor": str(r[1]).strip(),
+                    "fecha_asignada": r[2],
+                    "dia_semana": int(r[3]),
+                    "orden_dia": int(r[4]),
+                    "observaciones": str(r[5] or "").strip(),
+                    "origen": str(r[6] or "").strip() or None,
+                    "numero_factura": str(r[7] or "").strip() or None,
+                    "vessel": str(r[8] or "").strip() or None,
+                    "orden_compra": str(r[9] or "").strip() or None,
+                    "fecha_arribo_pais": r[10],
+                    "estado_tracking": str(r[11] or "").strip() or None,
+                    "arribada": bool(r[12]),
+                    "piezas": [],
+                })
+
+            if cont_ids:
+                placeholders = ",".join(["?"] * len(cont_ids))
+                cursor.execute(
+                    f"""
+                    SELECT cd.id_contenedor, cd.pn_factura, cd.id_material,
+                           m.nombre, COALESCE(m.unidad, 'UN'), cd.cantidad
+                    FROM dbo.contenedor_detalle cd
+                    LEFT JOIN dbo.material m ON cd.id_material = m.id_material
+                    WHERE cd.id_contenedor IN ({placeholders})
+                    ORDER BY cd.id_contenedor, COALESCE(cd.id_material, cd.pn_factura)
+                    """,
+                    cont_ids,
+                )
+                piezas_by_cont: Dict[int, List[Dict[str, Any]]] = {cid: [] for cid in cont_ids}
+                for r in cursor.fetchall():
+                    c_id = int(r[0])
+                    piezas_by_cont[c_id].append({
+                        "pn_factura": str(r[1]).strip(),
+                        "id_material": str(r[2] or "").strip() or None,
+                        "nombre_material": str(r[3] or "").strip() or str(r[2] or r[1]),
+                        "unidad": str(r[4] or "UN").strip(),
+                        "cantidad": Decimal(str(r[5] or 0)),
+                    })
+
+                for c in contenedores:
+                    c["piezas"] = piezas_by_cont.get(c["id_contenedor"], [])
+
+            plan_info["contenedores"] = contenedores
+            return plan_info
+        finally:
+            cursor.close()
+            conn.close()
+
+    def get_reglas_traccion(self) -> List[ReglaTraccionOrigen]:
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                """
+                SELECT origen, periodo, cantidad_max
+                FROM dbo.regla_traccion_origen
+                ORDER BY origen,
+                         CASE periodo WHEN 'DIARIO' THEN 1 WHEN 'SEMANAL' THEN 2 ELSE 3 END
+                """
+            )
+            return [
+                ReglaTraccionOrigen(origen=str(r[0]).strip(), periodo=str(r[1]).strip(), cantidad_max=int(r[2]))
+                for r in cursor.fetchall()
+            ]
+        finally:
+            cursor.close()
+            conn.close()
+
+    def replace_reglas_traccion(self, reglas: List[ReglaTraccionOrigen]) -> None:
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            cursor.execute("DELETE FROM dbo.regla_traccion_origen")
+            if reglas:
+                cursor.executemany(
+                    """
+                    INSERT INTO dbo.regla_traccion_origen (origen, periodo, cantidad_max, fecha_actualizacion)
+                    VALUES (?, ?, ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2))
+                    """,
+                    [(r.origen.strip().upper(), r.periodo, r.cantidad_max) for r in reglas],
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            cursor.close()
+            conn.close()
+
+    def get_origenes_contenedores(self, ids: List[int]) -> Dict[int, Optional[str]]:
+        if not ids:
+            return {}
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            placeholders = ",".join("?" for _ in ids)
+            cursor.execute(
+                f"""
+                SELECT c.id_contenedor, c.numero_contenedor, COALESCE(c.origen, f.origen)
+                FROM dbo.contenedor c
+                LEFT JOIN dbo.contenedor_factura f ON f.id_factura = c.id_factura
+                WHERE c.id_contenedor IN ({placeholders})
+                """,
+                ids,
+            )
+            return {
+                int(r[0]): (str(r[2]).strip().upper() if r[2] else None)
+                for r in cursor.fetchall()
+            }
+        finally:
+            cursor.close()
+            conn.close()
+
+    def get_uso_mensual_externo(
+        self,
+        anio: int,
+        semana: int,
+        fecha_desde: datetime.date,
+        fecha_hasta: datetime.date,
+    ) -> List[UsoMensualOrigen]:
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                """
+                SELECT UPPER(COALESCE(c.origen, f.origen)) AS origen,
+                       YEAR(pd.fecha_asignada), MONTH(pd.fecha_asignada), COUNT(*)
+                FROM dbo.plan_traccion_detalle pd
+                INNER JOIN dbo.plan_traccion_semanal ps ON ps.id_plan = pd.id_plan
+                INNER JOIN dbo.contenedor c ON c.id_contenedor = pd.id_contenedor
+                LEFT JOIN dbo.contenedor_factura f ON f.id_factura = c.id_factura
+                WHERE ps.estado = 'Confirmado'
+                  AND (ps.anio <> ? OR ps.semana <> ?)
+                  AND pd.fecha_asignada >= ? AND pd.fecha_asignada <= ?
+                  AND COALESCE(c.origen, f.origen) IS NOT NULL
+                GROUP BY UPPER(COALESCE(c.origen, f.origen)), YEAR(pd.fecha_asignada), MONTH(pd.fecha_asignada)
+                """,
+                (anio, semana, fecha_desde, fecha_hasta),
+            )
+            return [
+                UsoMensualOrigen(origen=str(r[0]).strip(), anio=int(r[1]), mes=int(r[2]), cantidad=int(r[3]))
+                for r in cursor.fetchall()
+            ]
         finally:
             cursor.close()
             conn.close()

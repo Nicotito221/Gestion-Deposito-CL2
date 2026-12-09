@@ -1,5 +1,6 @@
+import datetime
 from typing import Dict, List, Optional
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Response, UploadFile, status
 
 from app.core.security import verify_access_token
 from app.schemas.contenedor import (
@@ -10,6 +11,8 @@ from app.schemas.contenedor import (
     PackingListImportResult,
     PlanTraccionSemanalCreate,
     PlanTraccionSemanalOut,
+    ReglasTraccionOut,
+    ReglasTraccionUpdate,
     ShipmentImportResult,
     SimulacionRundownOut,
     SimularPlanRequest,
@@ -88,13 +91,15 @@ async def importar_shipment(
     file: UploadFile = File(...),
     sheet_name: Optional[str] = Form(None),
     origen: Optional[str] = Form(None),
+    hojas: Optional[str] = Form(None),
     _: Dict[str, object] = Depends(require_authorized_user),
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> ShipmentImportResult:
     content = await file.read()
     filename = file.filename or "shipment.xlsx"
+    lista_hojas = [h.strip() for h in hojas.split(",") if h.strip()] if hojas else None
     try:
-        return service.import_shipment(content, filename, sheet_name=sheet_name, origen=origen)
+        return service.import_shipment(content, filename, sheet_name=sheet_name, origen=origen, hojas=lista_hojas)
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -105,13 +110,14 @@ async def importar_shipment(
 @router.post("/importar-packing-list", response_model=PackingListImportResult)
 async def importar_packing_list(
     file: UploadFile = File(...),
+    origen: Optional[str] = Form(None),
     _: Dict[str, object] = Depends(require_authorized_user),
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> PackingListImportResult:
     content = await file.read()
-    filename = file.filename or "packing_list.xlsx"
+    filename = file.filename or "inbound_plan.xlsx"
     try:
-        return service.import_packing_list(content, filename)
+        return service.import_packing_list(content, filename, default_origen=origen)
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -183,6 +189,7 @@ def sugerir_plan(
         return service.sugerir_plan_semanal(
             fecha_lunes=req.fecha_lunes,
             origen=req.origen,
+            arribados_only=req.arribados_only,
         )
     except Exception as e:
         raise HTTPException(
@@ -191,14 +198,46 @@ def sugerir_plan(
         )
 
 
+@router.get("/reglas-traccion", response_model=ReglasTraccionOut)
+def get_reglas_traccion(
+    fecha_lunes: Optional[datetime.date] = Query(None),
+    _: Dict[str, object] = Depends(require_authorized_user),
+    service: ContenedorService = Depends(get_contenedor_service),
+) -> ReglasTraccionOut:
+    return service.obtener_reglas_traccion(fecha_lunes)
+
+
+@router.put("/reglas-traccion", response_model=ReglasTraccionOut)
+def put_reglas_traccion(
+    req: ReglasTraccionUpdate,
+    _: Dict[str, object] = Depends(require_authorized_user),
+    service: ContenedorService = Depends(get_contenedor_service),
+) -> ReglasTraccionOut:
+    try:
+        return service.guardar_reglas_traccion(req.reglas)
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
+
 @router.get("/plan", response_model=Optional[PlanTraccionSemanalOut])
 def get_plan(
     anio: int = Query(...),
     semana: int = Query(...),
+    origen: str = Query(..., min_length=1),
     _: Dict[str, object] = Depends(require_authorized_user),
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> Optional[PlanTraccionSemanalOut]:
-    return service.obtener_plan_semanal(anio=anio, semana=semana)
+    return service.obtener_plan_semanal(anio=anio, semana=semana, origen=origen)
+
+
+@router.get("/planes", response_model=List[PlanTraccionSemanalOut])
+def get_planes_semana(
+    anio: int = Query(...),
+    semana: int = Query(...),
+    _: Dict[str, object] = Depends(require_authorized_user),
+    service: ContenedorService = Depends(get_contenedor_service),
+) -> List[PlanTraccionSemanalOut]:
+    return service.obtener_planes_semana(anio=anio, semana=semana)
 
 
 @router.post("/guardar-plan", response_model=PlanTraccionSemanalOut)
@@ -223,10 +262,40 @@ def confirmar_plan(
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> Dict[str, object]:
     id_usuario = int(current_user.get("id_usuario") or 0)
-    success = service.confirmar_plan_semanal(id_plan=id_plan, id_usuario=id_usuario)
+    try:
+        success = service.confirmar_plan_semanal(id_plan=id_plan, id_usuario=id_usuario)
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(ve))
     if not success:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No se pudo confirmar el plan (posiblemente inexistente o ya confirmado).",
         )
     return {"ok": True, "mensaje": f"Plan {id_plan} confirmado exitosamente."}
+
+
+@router.get("/plan/exportar-excel")
+def exportar_plan_excel(
+    anio: int = Query(...),
+    semana: int = Query(...),
+    origen: Optional[str] = Query(None),
+    _: Dict[str, object] = Depends(require_authorized_user),
+    service: ContenedorService = Depends(get_contenedor_service),
+) -> Response:
+    try:
+        content, filename = service.generar_excel_plan_semanal(anio=anio, semana=semana, origen=origen)
+        return Response(
+            content=content,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Access-Control-Expose-Headers": "Content-Disposition",
+            },
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Error al generar exportación Excel del plan: {str(e)}",
+        )

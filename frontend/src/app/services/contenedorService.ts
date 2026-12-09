@@ -58,11 +58,13 @@ export interface PlanTraccionDetalleItem {
   dia_semana: number;
   orden_dia: number;
   observaciones?: string | null;
+  origen?: string | null;
 }
 
 export interface PlanTraccionSemanalInput {
   anio: number;
   semana: number;
+  origen: string;
   fecha_inicio_semana: string;
   fecha_fin_semana: string;
   detalles: PlanTraccionDetalleItem[];
@@ -72,6 +74,7 @@ export interface PlanTraccionSemanalOut {
   id_plan: number;
   anio: number;
   semana: number;
+  origen: string | null;
   fecha_inicio_semana: string;
   fecha_fin_semana: string;
   estado: "Borrador" | "Confirmado";
@@ -181,10 +184,14 @@ export async function importarConversion(
 export async function importarShipment(
   file: File,
   sheetName?: string,
-  origen?: string
+  origen?: string,
+  hojas?: string[]
 ): Promise<ShipmentImportResult> {
   const formData = new FormData();
   formData.append("file", file);
+  if (hojas && hojas.length > 0) {
+    formData.append("hojas", hojas.join(","));
+  }
   if (sheetName) {
     formData.append("sheet_name", sheetName);
   }
@@ -203,9 +210,15 @@ export async function importarShipment(
   return res.json();
 }
 
-export async function importarPackingList(file: File): Promise<PackingListImportResult> {
+export async function importarPackingList(
+  file: File,
+  origen?: string
+): Promise<PackingListImportResult> {
   const formData = new FormData();
   formData.append("file", file);
+  if (origen) {
+    formData.append("origen", origen);
+  }
   const res = await fetch(`${API_BASE_URL}/api/contenedores/importar-packing-list`, {
     method: "POST",
     headers: getMultipartAuthHeaders(),
@@ -213,7 +226,7 @@ export async function importarPackingList(file: File): Promise<PackingListImport
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || "Error al importar Packing List de contenedores");
+    throw new Error(err.detail || "Error al importar Inbound Plan / Packing List de contenedores");
   }
   return res.json();
 }
@@ -297,6 +310,7 @@ export async function simularPlanSemanal(params: {
 export async function sugerirPlanSemanal(params: {
   fecha_lunes: string;
   origen?: string;
+  arribados_only: boolean;
 }): Promise<SimulacionRundownOut> {
   const res = await fetch(`${API_BASE_URL}/api/contenedores/sugerir`, {
     method: "POST",
@@ -353,6 +367,88 @@ export async function confirmarPlanSemanal(
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Error al confirmar plan semanal");
+  }
+  return res.json();
+}
+
+export async function exportarPlanExcel(anio: number, semana: number, origen?: string): Promise<void> {
+  const qs = new URLSearchParams({ anio: String(anio), semana: String(semana) });
+  if (origen) qs.set("origen", origen);
+  const res = await fetch(
+    `${API_BASE_URL}/api/contenedores/plan/exportar-excel?${qs.toString()}`,
+    {
+      method: "GET",
+      headers: getMultipartAuthHeaders(),
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Error al exportar el plan semanal a Excel");
+  }
+  const blob = await res.blob();
+  const url = window.URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `Plan_Traccion_Semana_${semana}_${anio}${origen ? `_${origen}` : ""}.xlsx`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.URL.revokeObjectURL(url);
+}
+
+export type PeriodoTraccion = "DIARIO" | "SEMANAL" | "MENSUAL";
+
+export interface ReglaTraccionOrigen {
+  origen: string;
+  periodo: PeriodoTraccion;
+  cantidad_max: number;
+}
+
+export interface UsoMensualOrigen {
+  origen: string;
+  anio: number;
+  mes: number;
+  cantidad: number;
+}
+
+export interface ReglasTraccionOut {
+  reglas: ReglaTraccionOrigen[];
+  uso_mensual_externo: UsoMensualOrigen[];
+}
+
+export async function getReglasTraccion(fechaLunes?: string): Promise<ReglasTraccionOut> {
+  const qs = fechaLunes ? `?${new URLSearchParams({ fecha_lunes: fechaLunes }).toString()}` : "";
+  const res = await fetch(`${API_BASE_URL}/api/contenedores/reglas-traccion${qs}`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Error al consultar reglas de tracción");
+  }
+  return res.json();
+}
+
+export async function guardarReglasTraccion(reglas: ReglaTraccionOrigen[]): Promise<ReglasTraccionOut> {
+  const res = await fetch(`${API_BASE_URL}/api/contenedores/reglas-traccion`, {
+    method: "PUT",
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ reglas }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Error al guardar reglas de tracción");
+  }
+  return res.json();
+}
+
+export async function getPlanesSemana(anio: number, semana: number): Promise<PlanTraccionSemanalOut[]> {
+  const qs = new URLSearchParams({ anio: String(anio), semana: String(semana) });
+  const res = await fetch(`${API_BASE_URL}/api/contenedores/planes?${qs.toString()}`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Error al consultar planes de la semana");
   }
   return res.json();
 }

@@ -20,7 +20,7 @@ BEGIN
         sd VARCHAR(50) NULL,
         origen VARCHAR(50) NULL,
         activo BIT NOT NULL DEFAULT 1,
-        fecha_creacion DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        fecha_creacion DATETIME2 NOT NULL DEFAULT (CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)),
         fecha_actualizacion DATETIME2 NULL,
         CONSTRAINT UQ_contenedor_pn_factura UNIQUE (pn_factura)
     );
@@ -42,7 +42,7 @@ BEGIN
         vessel VARCHAR(150) NULL,
         orden_compra VARCHAR(100) NULL,
         observaciones VARCHAR(255) NULL,
-        fecha_creacion DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        fecha_creacion DATETIME2 NOT NULL DEFAULT (CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)),
         fecha_actualizacion DATETIME2 NULL
     );
     CREATE NONCLUSTERED INDEX IX_contenedor_factura_arribada ON dbo.contenedor_factura(arribada, fecha_arribo_pais);
@@ -60,7 +60,7 @@ BEGIN
         id_factura INT NOT NULL FOREIGN KEY REFERENCES dbo.contenedor_factura(id_factura),
         origen VARCHAR(50) NULL,
         estado_operativo VARCHAR(50) NOT NULL DEFAULT 'DISPONIBLE',
-        fecha_creacion DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        fecha_creacion DATETIME2 NOT NULL DEFAULT (CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)),
         fecha_actualizacion DATETIME2 NULL,
         CONSTRAINT UQ_contenedor_numero UNIQUE (numero_contenedor),
         CONSTRAINT CK_contenedor_estado CHECK (estado_operativo IN ('DISPONIBLE', 'PLANIFICADO', 'RECIBIDO', 'CANCELADO'))
@@ -79,7 +79,7 @@ BEGIN
         pn_factura VARCHAR(100) NOT NULL,
         id_material VARCHAR(100) NULL,
         cantidad DECIMAL(18,4) NOT NULL,
-        fecha_creacion DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        fecha_creacion DATETIME2 NOT NULL DEFAULT (CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)),
         CONSTRAINT CK_contenedor_detalle_cantidad CHECK (cantidad >= 0)
     );
     CREATE NONCLUSTERED INDEX IX_contenedor_detalle_contenedor ON dbo.contenedor_detalle(id_contenedor);
@@ -100,7 +100,7 @@ BEGIN
         estado VARCHAR(20) NOT NULL DEFAULT 'Borrador',
         id_usuario_creacion INT NULL FOREIGN KEY REFERENCES dbo.usuario(id_usuario),
         id_usuario_confirmacion INT NULL FOREIGN KEY REFERENCES dbo.usuario(id_usuario),
-        fecha_creacion DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        fecha_creacion DATETIME2 NOT NULL DEFAULT (CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)),
         fecha_confirmacion DATETIME2 NULL,
         CONSTRAINT UQ_plan_semanal_anio_semana UNIQUE (anio, semana),
         CONSTRAINT CK_plan_semanal_estado CHECK (estado IN ('Borrador', 'Confirmado'))

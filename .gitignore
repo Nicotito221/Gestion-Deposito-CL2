@@ -16,6 +16,24 @@ mcp.json
 *.mcp.json
 *prompts*
 *.prompt
+CLAUDE.md
+CLAUDE.local.md
+**/CLAUDE.md
+**/CLAUDE.local.md
+.claudeignore
+.remember/
+AGENTS.md
+GEMINI.md
+.windsurf/
+.windsurfrules
+.cursorrules
+.clinerules
+.continue/
+.codex/
+.aider*
+.roo/
+.kiro/
+.github/copilot-instructions.md
 
 
 # ==========================================

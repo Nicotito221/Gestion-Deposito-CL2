@@ -1,3 +1,7 @@
+import io
+import openpyxl
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
 import datetime
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -15,16 +19,59 @@ from app.schemas.contenedor import (
     PackingListImportResult,
     PlanTraccionSemanalCreate,
     PlanTraccionSemanalOut,
+    ReglasTraccionOut,
+    ReglaTraccionOrigen,
     ResumenCriticidadOut,
     ShipmentImportResult,
     SimulacionRundownOut,
+    UsoMensualOrigen,
 )
 from app.services.contenedor_parser import (
     get_excel_sheet_names,
     parse_conversion_file,
     parse_packing_list_file,
     parse_shipment_file,
+    parse_shipment_workbook_por_hoja,
 )
+
+_PERIODO_TEXTO = {"DIARIO": "diario", "SEMANAL": "semanal", "MENSUAL": "mensual"}
+
+
+class _ControlCupos:
+    def __init__(self, reglas: List[ReglaTraccionOrigen], uso_externo: List[UsoMensualOrigen]) -> None:
+        self.topes: Dict[str, Dict[str, int]] = {}
+        for r in reglas:
+            self.topes.setdefault(r.origen.strip().upper(), {})[r.periodo] = r.cantidad_max
+        self.conteo: Dict[Tuple[Any, ...], int] = {
+            ("MENSUAL", u.origen.strip().upper(), u.anio, u.mes): u.cantidad for u in uso_externo
+        }
+
+    @staticmethod
+    def _claves(origen: str, fecha: datetime.date) -> Dict[str, Tuple[Any, ...]]:
+        return {
+            "DIARIO": ("DIARIO", origen, fecha),
+            "SEMANAL": ("SEMANAL", origen),
+            "MENSUAL": ("MENSUAL", origen, fecha.year, fecha.month),
+        }
+
+    def motivo_rechazo(self, origen: Optional[str], fecha: datetime.date) -> Optional[str]:
+        if not origen:
+            return None
+        o = origen.strip().upper()
+        topes = self.topes.get(o)
+        if not topes:
+            return None
+        for periodo, clave in self._claves(o, fecha).items():
+            tope = topes.get(periodo)
+            if tope is not None and self.conteo.get(clave, 0) >= tope:
+                return f"El origen {o} ya alcanzó el tope {_PERIODO_TEXTO[periodo]} de {tope} contenedores."
+        return None
+
+    def registrar(self, origen: Optional[str], fecha: datetime.date) -> None:
+        if not origen:
+            return
+        for clave in self._claves(origen.strip().upper(), fecha).values():
+            self.conteo[clave] = self.conteo.get(clave, 0) + 1
 
 
 class ContenedorService:
@@ -68,8 +115,18 @@ class ContenedorService:
         filename: str,
         sheet_name: Optional[str] = None,
         origen: Optional[str] = None,
+        hojas: Optional[List[str]] = None,
     ) -> ShipmentImportResult:
-        facturas, contenedores = parse_shipment_file(file_content, filename, sheet_name, origen)
+        detalle_hojas = ""
+        if hojas and filename.lower().endswith((".xlsx", ".xls")):
+            por_hoja = parse_shipment_workbook_por_hoja(file_content, hojas)
+            facturas = [f for fac, _ in por_hoja.values() for f in fac]
+            contenedores = [c for _, conts in por_hoja.values() for c in conts]
+            resumen = [f"{hoja}: {len(conts)}" for hoja, (_, conts) in por_hoja.items() if conts]
+            if resumen:
+                detalle_hojas = f" Contenedores por origen: {', '.join(resumen)}."
+        else:
+            facturas, contenedores = parse_shipment_file(file_content, filename, sheet_name, origen)
         if not facturas and not contenedores:
             return ShipmentImportResult(
                 total_filas=0,
@@ -88,7 +145,7 @@ class ContenedorService:
             contenedores_procesados=res["contenedores_procesados"],
             mensaje=(
                 f"V-T Shipment procesado: {nuevos} contenedores nuevos, "
-                f"{actualizados} actualizados y {sin_cambios} históricos omitidos sin cambios."
+                f"{actualizados} actualizados y {sin_cambios} históricos omitidos sin cambios.{detalle_hojas}"
             ),
         )
 
@@ -96,22 +153,23 @@ class ContenedorService:
         self,
         file_content: bytes,
         filename: str,
+        default_origen: Optional[str] = None,
     ) -> PackingListImportResult:
-        cont_map = parse_packing_list_file(file_content, filename)
+        cont_map, cont_meta = parse_packing_list_file(file_content, filename, default_origen=default_origen)
         if not cont_map:
             return PackingListImportResult(
                 contenedores_procesados=0,
                 detalles_guardados=0,
                 piezas_sin_mapeo=0,
-                mensaje="No se encontraron columnas de contenedores ni filas de piezas.",
+                mensaje="No se encontraron datos de contenedores ni piezas en el archivo.",
             )
 
-        res = self.repo.upsert_packing_list(cont_map)
+        res = self.repo.upsert_packing_list(cont_map, contenedor_meta=cont_meta, default_origen=default_origen)
         return PackingListImportResult(
             contenedores_procesados=res["contenedores_procesados"],
             detalles_guardados=res["detalles_guardados"],
             piezas_sin_mapeo=res["piezas_sin_mapeo"],
-            mensaje=f"Procesados {res['contenedores_procesados']} contenedores con {res['detalles_guardados']} piezas vinculadas ({res['piezas_sin_mapeo']} sin mapeo BOM).",
+            mensaje=f"Inbound Plan procesado: {res['contenedores_procesados']} contenedores con {res['detalles_guardados']} piezas vinculadas ({res['piezas_sin_mapeo']} sin mapeo BOM).",
         )
 
     def get_contenedores_disponibles(
@@ -229,6 +287,7 @@ class ContenedorService:
                        CAST(SUM(p.cantidad_planificada * b.factor_consumo_total) AS DECIMAL(18,4)) AS consumo
                 FROM dbo.produccion_planificada p
                 INNER JOIN dbo.bom_explosion_plana b ON p.id_producto = b.id_producto_raiz
+                INNER JOIN dbo.bom_version v ON v.id_version = b.id_version AND v.es_vigente = 1
                 WHERE p.fecha >= ? AND p.fecha <= ?
                 GROUP BY b.id_material_insumo, p.fecha
                 """,
@@ -268,6 +327,7 @@ class ContenedorService:
                            CAST(SUM(p.cantidad_planificada * b.factor_consumo_total) AS DECIMAL(18,4)) AS consumo_mes
                     FROM dbo.produccion_planificada p
                     INNER JOIN dbo.bom_explosion_plana b ON p.id_producto = b.id_producto_raiz
+                    INNER JOIN dbo.bom_version v ON v.id_version = b.id_version AND v.es_vigente = 1
                     WHERE YEAR(p.fecha) = ? AND MONTH(p.fecha) = ?
                     GROUP BY b.id_material_insumo
                     """,
@@ -457,6 +517,7 @@ class ContenedorService:
         self,
         fecha_lunes: datetime.date,
         origen: Optional[str] = None,
+        arribados_only: bool = True,
     ) -> SimulacionRundownOut:
         fechas_semana = [fecha_lunes + datetime.timedelta(days=i) for i in range(5)]
         iso_cal = fecha_lunes.isocalendar()
@@ -471,18 +532,11 @@ class ContenedorService:
         ) = self._get_materiales_y_consumos_semana(fechas_semana, origen=origen)
 
         candidatos = self.repo.get_contenedores_disponibles(
-            arribados_only=True,
+            arribados_only=arribados_only,
             origen=origen,
             anio=anio_sem,
             semana=num_sem,
         )
-        if not candidatos:
-            candidatos = self.repo.get_contenedores_disponibles(
-                arribados_only=False,
-                origen=origen,
-                anio=anio_sem,
-                semana=num_sem,
-            )
 
         disponibles_pool: Dict[int, ContenedorOut] = {
             c.id_contenedor: c for c in candidatos if len(c.detalles) > 0
@@ -506,16 +560,10 @@ class ContenedorService:
                 promedios_consumo[m_id] = promedios_fallback.get(m_id, Decimal("0"))
                 usa_fallback[m_id] = True
 
-        total_asignados = 0
-        MAX_SEMANAL = 12
+        control = self._crear_control_cupos(anio_sem, num_sem, fecha_lunes)
 
         for dia_idx, f_dia in enumerate(fechas_semana, start=1):
-            if total_asignados >= MAX_SEMANAL:
-                break
-
-            for _ in range(3):
-                if total_asignados >= MAX_SEMANAL or not disponibles_pool:
-                    break
+            while disponibles_pool:
 
                 materiales_en_riesgo: Dict[str, str] = {}
                 for m_id, prom in promedios_consumo.items():
@@ -544,6 +592,8 @@ class ContenedorService:
                 mejor_puntaje = Decimal("0")
 
                 for cid, c_obj in disponibles_pool.items():
+                    if control.motivo_rechazo(c_obj.origen, f_dia):
+                        continue
                     puntaje = Decimal("0")
                     for det in c_obj.detalles:
                         mat_key = det.id_material or det.pn_factura
@@ -564,7 +614,7 @@ class ContenedorService:
                 if mejor_cid is not None and mejor_puntaje > 0:
                     asignacion[dia_idx].append(mejor_cid)
                     c_elegido = disponibles_pool.pop(mejor_cid)
-                    total_asignados += 1
+                    control.registrar(c_elegido.origen, f_dia)
                     for det in c_elegido.detalles:
                         mat_key = det.id_material or det.pn_factura
                         if mat_key:
@@ -587,7 +637,53 @@ class ContenedorService:
         plan: PlanTraccionSemanalCreate,
         id_usuario: int,
     ) -> PlanTraccionSemanalOut:
+        origen_plan = plan.origen.strip().upper()
+        control = self._crear_control_cupos(plan.anio, plan.semana, plan.fecha_inicio_semana)
+        origenes = self.repo.get_origenes_contenedores([d.id_contenedor for d in plan.detalles])
+        ajenos = sorted({d.numero_contenedor or str(d.id_contenedor) for d in plan.detalles if origenes.get(d.id_contenedor) != origen_plan})
+        if ajenos:
+            raise ValueError(
+                f"El plan {origen_plan} solo puede tener contenedores de {origen_plan}. No corresponden: {', '.join(ajenos[:10])}."
+            )
+        for det in sorted(plan.detalles, key=lambda d: (d.fecha_asignada, d.orden_dia)):
+            origen = origenes.get(det.id_contenedor)
+            motivo = control.motivo_rechazo(origen, det.fecha_asignada)
+            if motivo:
+                raise ValueError(f"{motivo} (día {det.fecha_asignada.strftime('%d/%m/%Y')}).")
+            control.registrar(origen, det.fecha_asignada)
         return self.repo.save_plan_semanal(plan, id_usuario)
+
+    def _rango_meses_semana(self, fecha_lunes: datetime.date) -> Tuple[datetime.date, datetime.date]:
+        fecha_viernes = fecha_lunes + datetime.timedelta(days=4)
+        desde = fecha_lunes.replace(day=1)
+        siguiente = (fecha_viernes.replace(day=28) + datetime.timedelta(days=4)).replace(day=1)
+        return desde, siguiente - datetime.timedelta(days=1)
+
+    def _crear_control_cupos(self, anio: int, semana: int, fecha_lunes: datetime.date) -> _ControlCupos:
+        desde, hasta = self._rango_meses_semana(fecha_lunes)
+        return _ControlCupos(
+            self.repo.get_reglas_traccion(),
+            self.repo.get_uso_mensual_externo(anio, semana, desde, hasta),
+        )
+
+    def obtener_reglas_traccion(self, fecha_lunes: Optional[datetime.date] = None) -> ReglasTraccionOut:
+        reglas = self.repo.get_reglas_traccion()
+        uso: List[UsoMensualOrigen] = []
+        if fecha_lunes is not None:
+            iso = fecha_lunes.isocalendar()
+            desde, hasta = self._rango_meses_semana(fecha_lunes)
+            uso = self.repo.get_uso_mensual_externo(int(iso[0]), int(iso[1]), desde, hasta)
+        return ReglasTraccionOut(reglas=reglas, uso_mensual_externo=uso)
+
+    def guardar_reglas_traccion(self, reglas: List[ReglaTraccionOrigen]) -> ReglasTraccionOut:
+        vistos: Set[Tuple[str, str]] = set()
+        for r in reglas:
+            clave = (r.origen.strip().upper(), r.periodo)
+            if clave in vistos:
+                raise ValueError(f"La regla {_PERIODO_TEXTO[r.periodo]} para {clave[0]} está repetida.")
+            vistos.add(clave)
+        self.repo.replace_reglas_traccion(reglas)
+        return ReglasTraccionOut(reglas=self.repo.get_reglas_traccion())
 
     def confirmar_plan_semanal(
         self,
@@ -600,5 +696,180 @@ class ContenedorService:
         self,
         anio: int,
         semana: int,
+        origen: str,
     ) -> Optional[PlanTraccionSemanalOut]:
-        return self.repo.get_plan_semanal(anio, semana)
+        return self.repo.get_plan_semanal(anio, semana, origen)
+
+    def obtener_planes_semana(self, anio: int, semana: int) -> List[PlanTraccionSemanalOut]:
+        return self.repo.get_planes_semana(anio, semana)
+
+    def generar_excel_plan_semanal(
+        self,
+        anio: int,
+        semana: int,
+        origen: Optional[str] = None,
+    ) -> Tuple[bytes, str]:
+        datos = self.repo.get_datos_exportacion_plan(anio=anio, semana=semana, origen=origen)
+        if not datos:
+            sufijo = f" {origen.upper()}" if origen else ""
+            raise ValueError(f"No existe un plan{sufijo} guardado para la semana {semana}/{anio}.")
+        etiqueta_origen = f" - {datos['origen']}" if datos.get("origen") else ""
+
+        wb = openpyxl.Workbook()
+
+        fill_header = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+        font_header = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+        font_title = Font(name="Calibri", size=13, bold=True, color="0F172A")
+        font_sub = Font(name="Calibri", size=10, color="64748B")
+        font_body = Font(name="Calibri", size=10, color="0F172A")
+        font_bold = Font(name="Calibri", size=10, bold=True, color="0F172A")
+        align_center = Alignment(horizontal="center", vertical="center")
+        align_left = Alignment(horizontal="left", vertical="center")
+        align_right = Alignment(horizontal="right", vertical="center")
+        border_thin = Border(
+            left=Side(style="thin", color="CBD5E1"),
+            right=Side(style="thin", color="CBD5E1"),
+            top=Side(style="thin", color="CBD5E1"),
+            bottom=Side(style="thin", color="CBD5E1"),
+        )
+        fill_zebra = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+
+        dias_nombre = {1: "Lunes", 2: "Martes", 3: "Miércoles", 4: "Jueves", 5: "Viernes"}
+
+        ws1 = wb.active
+        ws1.title = "Cronograma de Tracción"
+        ws1.views.sheetView[0].showGridLines = True
+
+        ws1["A1"] = f"PLAN SEMANAL DE TRACCIÓN DE CONTENEDORES{etiqueta_origen} - SEMANA {semana} / {anio}"
+        ws1["A1"].font = font_title
+        ws1["A2"] = f"Período: {datos['fecha_inicio_semana']} al {datos['fecha_fin_semana']} | Estado: {datos['estado']} | Total Contenedores: {len(datos['contenedores'])}"
+        ws1["A2"].font = font_sub
+
+        headers_ws1 = [
+            "Día", "Fecha Asignada", "Turno", "Contenedor", "Factura / BL",
+            "Origen", "Buque / Vessel", "ETA BSAS", "Estado Tracking",
+            "Total Piezas", "Cant. PNs", "Observaciones"
+        ]
+
+        for c_idx, h in enumerate(headers_ws1, start=1):
+            cell = ws1.cell(row=4, column=c_idx, value=h)
+            cell.fill = fill_header
+            cell.font = font_header
+            cell.alignment = align_center
+            cell.border = border_thin
+
+        row_idx = 5
+        tot_piezas_semana = Decimal("0")
+        for cont in datos["contenedores"]:
+            piezas = cont.get("piezas", [])
+            tot_piezas_cont = sum(p["cantidad"] for p in piezas)
+            tot_piezas_semana += tot_piezas_cont
+            cant_pns = len(piezas)
+            dia_str = dias_nombre.get(cont["dia_semana"], f"Día {cont['dia_semana']}")
+
+            row_data = [
+                (dia_str, align_left, "@"),
+                (str(cont["fecha_asignada"]), align_center, "YYYY-MM-DD"),
+                (cont["orden_dia"], align_center, "0"),
+                (cont["numero_contenedor"], align_center, "@"),
+                (cont["numero_factura"] or "-", align_center, "@"),
+                (cont["origen"] or "-", align_center, "@"),
+                (cont["vessel"] or "-", align_left, "@"),
+                (str(cont["fecha_arribo_pais"]) if cont["fecha_arribo_pais"] else "-", align_center, "YYYY-MM-DD"),
+                (cont["estado_tracking"] or ("ARRIVED" if cont["arribada"] else "EN TRANSITO"), align_center, "@"),
+                (float(tot_piezas_cont), align_right, "#,##0"),
+                (cant_pns, align_center, "0"),
+                (cont["observaciones"] or "", align_left, "@"),
+            ]
+
+            is_even = (row_idx % 2 == 0)
+            for c_idx, (val, al, fmt) in enumerate(row_data, start=1):
+                cell = ws1.cell(row=row_idx, column=c_idx, value=val)
+                cell.font = font_body
+                cell.alignment = al
+                cell.border = border_thin
+                cell.number_format = fmt
+                if is_even:
+                    cell.fill = fill_zebra
+            row_idx += 1
+
+        ws1.cell(row=row_idx, column=1, value="TOTAL GENERAL").font = font_bold
+        ws1.cell(row=row_idx, column=1).alignment = align_left
+        ws1.cell(row=row_idx, column=1).border = border_thin
+        for c in range(2, 10):
+            ws1.cell(row=row_idx, column=c).border = border_thin
+
+        cell_tot = ws1.cell(row=row_idx, column=10, value=float(tot_piezas_semana))
+        cell_tot.font = font_bold
+        cell_tot.alignment = align_right
+        cell_tot.border = border_thin
+        cell_tot.number_format = "#,##0"
+
+        cell_cnt = ws1.cell(row=row_idx, column=11, value=len(datos["contenedores"]))
+        cell_cnt.font = font_bold
+        cell_cnt.alignment = align_center
+        cell_cnt.border = border_thin
+        cell_cnt.number_format = "0"
+        ws1.cell(row=row_idx, column=12).border = border_thin
+
+        for col in ws1.columns:
+            max_len = max(len(str(cell.value or "")) for cell in col)
+            col_letter = get_column_letter(col[0].column)
+            ws1.column_dimensions[col_letter].width = max(max_len + 3, 11)
+
+        ws2 = wb.create_sheet(title="Detalle de Piezas")
+        ws2.views.sheetView[0].showGridLines = True
+
+        ws2["A1"] = f"PACKING LIST CONSOLIDADO - PLAN SEMANA {semana} / {anio}"
+        ws2["A1"].font = font_title
+        ws2["A2"] = f"Desglose de partes y cantidades asignadas por contenedor"
+        ws2["A2"].font = font_sub
+
+        headers_ws2 = [
+            "Día", "Fecha", "Contenedor", "Factura", "Part Number Factura",
+            "Código Material BOM", "Descripción del Material", "Cantidad", "Unidad"
+        ]
+
+        for c_idx, h in enumerate(headers_ws2, start=1):
+            cell = ws2.cell(row=4, column=c_idx, value=h)
+            cell.fill = fill_header
+            cell.font = font_header
+            cell.alignment = align_center
+            cell.border = border_thin
+
+        row_idx2 = 5
+        for cont in datos["contenedores"]:
+            dia_str = dias_nombre.get(cont["dia_semana"], f"Día {cont['dia_semana']}")
+            for p in cont.get("piezas", []):
+                p_row = [
+                    (dia_str, align_left, "@"),
+                    (str(cont["fecha_asignada"]), align_center, "YYYY-MM-DD"),
+                    (cont["numero_contenedor"], align_center, "@"),
+                    (cont["numero_factura"] or "-", align_center, "@"),
+                    (p["pn_factura"], align_left, "@"),
+                    (p["id_material"] or "SIN_MAPEO", align_left, "@"),
+                    (p["nombre_material"], align_left, "@"),
+                    (float(p["cantidad"]), align_right, "#,##0.00"),
+                    (p["unidad"], align_center, "@"),
+                ]
+                is_even2 = (row_idx2 % 2 == 0)
+                for c_idx, (val, al, fmt) in enumerate(p_row, start=1):
+                    cell = ws2.cell(row=row_idx2, column=c_idx, value=val)
+                    cell.font = font_body
+                    cell.alignment = al
+                    cell.border = border_thin
+                    cell.number_format = fmt
+                    if is_even2:
+                        cell.fill = fill_zebra
+                row_idx2 += 1
+
+        for col in ws2.columns:
+            max_len = max(len(str(cell.value or "")) for cell in col)
+            col_letter = get_column_letter(col[0].column)
+            ws2.column_dimensions[col_letter].width = max(max_len + 3, 12)
+
+        buf = io.BytesIO()
+        wb.save(buf)
+        sufijo_archivo = f"_{datos['origen']}" if datos.get("origen") else ""
+        filename = f"Plan_Traccion_Semana_{semana}_{anio}{sufijo_archivo}.xlsx"
+        return buf.getvalue(), filename

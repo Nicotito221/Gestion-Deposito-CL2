@@ -1,6 +1,6 @@
 import datetime
 from decimal import Decimal
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -76,13 +76,15 @@ class PlanTraccionDetalleItem(BaseModel):
     numero_contenedor: Optional[str] = None
     fecha_asignada: datetime.date
     dia_semana: int = Field(..., ge=1, le=5)
-    orden_dia: int = Field(1, ge=1, le=3)
+    orden_dia: int = Field(1, ge=1)
     observaciones: Optional[str] = None
+    origen: Optional[str] = None
 
 
 class PlanTraccionSemanalCreate(BaseModel):
     anio: int
     semana: int
+    origen: str = Field(..., min_length=1, max_length=50)
     fecha_inicio_semana: datetime.date
     fecha_fin_semana: datetime.date
     detalles: List[PlanTraccionDetalleItem] = []
@@ -94,6 +96,7 @@ class PlanTraccionSemanalOut(BaseModel):
     id_plan: int
     anio: int
     semana: int
+    origen: Optional[str] = None
     fecha_inicio_semana: datetime.date
     fecha_fin_semana: datetime.date
     estado: str
@@ -173,3 +176,29 @@ class SimularPlanRequest(BaseModel):
 class SugerirPlanRequest(BaseModel):
     fecha_lunes: datetime.date
     origen: Optional[str] = None
+    arribados_only: bool = True
+
+
+PeriodoTraccion = Literal["DIARIO", "SEMANAL", "MENSUAL"]
+
+
+class ReglaTraccionOrigen(BaseModel):
+    origen: str = Field(..., min_length=1, max_length=50)
+    periodo: PeriodoTraccion
+    cantidad_max: int = Field(..., ge=1)
+
+
+class UsoMensualOrigen(BaseModel):
+    origen: str
+    anio: int
+    mes: int
+    cantidad: int
+
+
+class ReglasTraccionOut(BaseModel):
+    reglas: List[ReglaTraccionOrigen]
+    uso_mensual_externo: List[UsoMensualOrigen] = []
+
+
+class ReglasTraccionUpdate(BaseModel):
+    reglas: List[ReglaTraccionOrigen]
