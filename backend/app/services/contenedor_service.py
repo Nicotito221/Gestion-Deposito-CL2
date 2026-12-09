@@ -27,6 +27,7 @@ from app.schemas.contenedor import (
     UsoMensualOrigen,
 )
 from app.services.contenedor_parser import (
+    es_excel,
     get_excel_sheet_names,
     parse_conversion_file,
     parse_packing_list_file,
@@ -118,7 +119,7 @@ class ContenedorService:
         hojas: Optional[List[str]] = None,
     ) -> ShipmentImportResult:
         detalle_hojas = ""
-        if hojas and filename.lower().endswith((".xlsx", ".xls")):
+        if hojas and es_excel(filename):
             por_hoja = parse_shipment_workbook_por_hoja(file_content, hojas)
             facturas = [f for fac, _ in por_hoja.values() for f in fac]
             contenedores = [c for _, conts in por_hoja.values() for c in conts]
@@ -206,9 +207,6 @@ class ContenedorService:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
-            self.repo._relink_all_contenedor_detalles(cursor)
-            conn.commit()
-
             cursor.execute(
                 """
                 SELECT m.id_material, m.nombre, COALESCE(m.unidad, 'UN'),
@@ -690,7 +688,25 @@ class ContenedorService:
         id_plan: int,
         id_usuario: int,
     ) -> bool:
-        return self.repo.confirm_plan_semanal(id_plan, id_usuario)
+        cabecera = self.repo.get_cabecera_plan(id_plan)
+        if cabecera is None:
+            return False
+
+        def validar_cupos(
+            detalles: List[Tuple[datetime.date, int, Optional[str]]],
+            reglas: List[ReglaTraccionOrigen],
+            uso_externo: List[UsoMensualOrigen],
+        ) -> None:
+            control = _ControlCupos(reglas, uso_externo)
+            for fecha, _, origen in sorted(detalles, key=lambda d: (d[0], d[1])):
+                motivo = control.motivo_rechazo(origen, fecha)
+                if motivo:
+                    raise ValueError(f"{motivo} (día {fecha.strftime('%d/%m/%Y')}).")
+                control.registrar(origen, fecha)
+
+        return self.repo.confirm_plan_semanal(
+            id_plan, id_usuario, self._rango_meses_semana(cabecera[2]), validar_cupos
+        )
 
     def obtener_plan_semanal(
         self,

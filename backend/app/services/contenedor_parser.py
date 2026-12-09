@@ -51,6 +51,13 @@ def _codigo_contenedor(val: Any) -> str:
     return codigo if _CONTAINER_CODE_RE.match(codigo) else ""
 
 
+def es_excel(filename: str) -> bool:
+    nombre = filename.lower()
+    if nombre.endswith(".xls"):
+        raise ValueError("El formato .xls no es compatible. Guardá el archivo como .xlsx (Excel moderno) y volvé a cargarlo.")
+    return nombre.endswith((".xlsx", ".xlsm"))
+
+
 def get_excel_sheet_names(file_content: bytes) -> List[str]:
     wb = openpyxl.load_workbook(io.BytesIO(file_content), read_only=True, data_only=True)
     try:
@@ -124,7 +131,7 @@ def parse_conversion_file(
     default_origen: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
-    is_excel = filename.lower().endswith((".xlsx", ".xls"))
+    is_excel = es_excel(filename)
 
     if is_excel:
         wb = openpyxl.load_workbook(io.BytesIO(file_content), data_only=True)
@@ -176,7 +183,7 @@ def parse_shipment_file(
     sheet_name: Optional[str] = None,
     origen: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    is_excel = filename.lower().endswith((".xlsx", ".xls"))
+    is_excel = es_excel(filename)
     if not is_excel:
         text = file_content.decode("utf-8-sig", errors="replace")
         delimiter = ";" if ";" in text.splitlines()[0] else ","
@@ -331,7 +338,7 @@ def parse_packing_list_file(
     filename: str,
     default_origen: Optional[str] = None,
 ) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, Dict[str, Any]]]:
-    is_excel = filename.lower().endswith((".xlsx", ".xls"))
+    is_excel = es_excel(filename)
     if not is_excel:
         text = file_content.decode("utf-8-sig", errors="replace")
         delimiter = ";" if ";" in text.splitlines()[0] else ","

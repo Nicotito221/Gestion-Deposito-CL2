@@ -1,15 +1,4 @@
-import { getAuthHeaders } from "./api";
-
-const API_BASE_URL =
-  import.meta.env.VITE_API_URL ||
-  (typeof window !== "undefined" && window.location.port === "5174"
-    ? `http://${window.location.hostname || "127.0.0.1"}:8002`
-    : "http://127.0.0.1:8000");
-
-function getMultipartAuthHeaders(): HeadersInit {
-  const token = localStorage.getItem("auth_token");
-  return token ? { Authorization: `Bearer ${token}` } : {};
-}
+import { API_BASE_URL, apiFetch, getAuthHeaders } from "./api";
 
 export interface ContenedorPnConversionItem {
   id_conversion: number;
@@ -148,9 +137,8 @@ export interface PackingListImportResult {
 export async function inspectExcelSheets(file: File): Promise<string[]> {
   const formData = new FormData();
   formData.append("file", file);
-  const res = await fetch(`${API_BASE_URL}/api/contenedores/inspect-sheets`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/contenedores/inspect-sheets`, {
     method: "POST",
-    headers: getMultipartAuthHeaders(),
     body: formData,
   });
   if (!res.ok) {
@@ -169,9 +157,8 @@ export async function importarConversion(
   if (origen) {
     formData.append("origen", origen);
   }
-  const res = await fetch(`${API_BASE_URL}/api/contenedores/importar-conversion`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/contenedores/importar-conversion`, {
     method: "POST",
-    headers: getMultipartAuthHeaders(),
     body: formData,
   });
   if (!res.ok) {
@@ -198,9 +185,8 @@ export async function importarShipment(
   if (origen) {
     formData.append("origen", origen);
   }
-  const res = await fetch(`${API_BASE_URL}/api/contenedores/importar-shipment`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/contenedores/importar-shipment`, {
     method: "POST",
-    headers: getMultipartAuthHeaders(),
     body: formData,
   });
   if (!res.ok) {
@@ -219,9 +205,8 @@ export async function importarPackingList(
   if (origen) {
     formData.append("origen", origen);
   }
-  const res = await fetch(`${API_BASE_URL}/api/contenedores/importar-packing-list`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/contenedores/importar-packing-list`, {
     method: "POST",
-    headers: getMultipartAuthHeaders(),
     body: formData,
   });
   if (!res.ok) {
@@ -248,7 +233,7 @@ export async function getContenedoresDisponibles(
   if (semana !== undefined) {
     qs.append("semana", String(semana));
   }
-  const res = await fetch(`${API_BASE_URL}/api/contenedores/disponibles?${qs.toString()}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/contenedores/disponibles?${qs.toString()}`, {
     headers: getAuthHeaders(),
   });
   if (!res.ok) {
@@ -264,7 +249,7 @@ export async function getConversionesPn(origen?: string): Promise<ContenedorPnCo
     qs.append("origen", origen);
   }
   const queryStr = qs.toString();
-  const res = await fetch(
+  const res = await apiFetch(
     `${API_BASE_URL}/api/contenedores/conversiones${queryStr ? `?${queryStr}` : ""}`,
     { headers: getAuthHeaders() }
   );
@@ -278,7 +263,7 @@ export async function getConversionesPn(origen?: string): Promise<ContenedorPnCo
 export async function guardarConversionPn(
   data: ContenedorPnConversionInput
 ): Promise<{ insertados: number; actualizados: number }> {
-  const res = await fetch(`${API_BASE_URL}/api/contenedores/conversiones`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/contenedores/conversiones`, {
     method: "POST",
     headers: getAuthHeaders(),
     body: JSON.stringify(data),
@@ -295,7 +280,7 @@ export async function simularPlanSemanal(params: {
   asignacion: Record<number, number[]>;
   origen?: string;
 }): Promise<SimulacionRundownOut> {
-  const res = await fetch(`${API_BASE_URL}/api/contenedores/simular`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/contenedores/simular`, {
     method: "POST",
     headers: getAuthHeaders(),
     body: JSON.stringify(params),
@@ -312,7 +297,7 @@ export async function sugerirPlanSemanal(params: {
   origen?: string;
   arribados_only: boolean;
 }): Promise<SimulacionRundownOut> {
-  const res = await fetch(`${API_BASE_URL}/api/contenedores/sugerir`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/contenedores/sugerir`, {
     method: "POST",
     headers: getAuthHeaders(),
     body: JSON.stringify(params),
@@ -332,7 +317,7 @@ export async function getPlanSemanal(
     anio: String(anio),
     semana: String(semana),
   });
-  const res = await fetch(`${API_BASE_URL}/api/contenedores/plan?${qs.toString()}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/contenedores/plan?${qs.toString()}`, {
     headers: getAuthHeaders(),
   });
   if (!res.ok) {
@@ -345,7 +330,7 @@ export async function getPlanSemanal(
 export async function guardarPlanSemanal(
   data: PlanTraccionSemanalInput
 ): Promise<PlanTraccionSemanalOut> {
-  const res = await fetch(`${API_BASE_URL}/api/contenedores/guardar-plan`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/contenedores/guardar-plan`, {
     method: "POST",
     headers: getAuthHeaders(),
     body: JSON.stringify(data),
@@ -360,7 +345,7 @@ export async function guardarPlanSemanal(
 export async function confirmarPlanSemanal(
   idPlan: number
 ): Promise<{ ok: boolean; mensaje: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/contenedores/confirmar-plan/${idPlan}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/contenedores/confirmar-plan/${idPlan}`, {
     method: "POST",
     headers: getAuthHeaders(),
   });
@@ -374,11 +359,10 @@ export async function confirmarPlanSemanal(
 export async function exportarPlanExcel(anio: number, semana: number, origen?: string): Promise<void> {
   const qs = new URLSearchParams({ anio: String(anio), semana: String(semana) });
   if (origen) qs.set("origen", origen);
-  const res = await fetch(
+  const res = await apiFetch(
     `${API_BASE_URL}/api/contenedores/plan/exportar-excel?${qs.toString()}`,
     {
       method: "GET",
-      headers: getMultipartAuthHeaders(),
     }
   );
   if (!res.ok) {
@@ -418,7 +402,7 @@ export interface ReglasTraccionOut {
 
 export async function getReglasTraccion(fechaLunes?: string): Promise<ReglasTraccionOut> {
   const qs = fechaLunes ? `?${new URLSearchParams({ fecha_lunes: fechaLunes }).toString()}` : "";
-  const res = await fetch(`${API_BASE_URL}/api/contenedores/reglas-traccion${qs}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/contenedores/reglas-traccion${qs}`, {
     headers: getAuthHeaders(),
   });
   if (!res.ok) {
@@ -429,7 +413,7 @@ export async function getReglasTraccion(fechaLunes?: string): Promise<ReglasTrac
 }
 
 export async function guardarReglasTraccion(reglas: ReglaTraccionOrigen[]): Promise<ReglasTraccionOut> {
-  const res = await fetch(`${API_BASE_URL}/api/contenedores/reglas-traccion`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/contenedores/reglas-traccion`, {
     method: "PUT",
     headers: getAuthHeaders(),
     body: JSON.stringify({ reglas }),
@@ -443,7 +427,7 @@ export async function guardarReglasTraccion(reglas: ReglaTraccionOrigen[]): Prom
 
 export async function getPlanesSemana(anio: number, semana: number): Promise<PlanTraccionSemanalOut[]> {
   const qs = new URLSearchParams({ anio: String(anio), semana: String(semana) });
-  const res = await fetch(`${API_BASE_URL}/api/contenedores/planes?${qs.toString()}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/contenedores/planes?${qs.toString()}`, {
     headers: getAuthHeaders(),
   });
   if (!res.ok) {

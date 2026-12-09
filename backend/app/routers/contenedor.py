@@ -1,8 +1,8 @@
 import datetime
-from typing import Dict, List, Optional
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Response, UploadFile, status
+from typing import Any, Dict, List, Optional
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 
-from app.core.security import verify_access_token
+from app.core.auth_deps import ROLES_EDICION_PLANIFICACION, id_usuario_de, require_roles
 from app.schemas.contenedor import (
     ContenedorOut,
     ContenedorPnConversionCreate,
@@ -23,39 +23,17 @@ from app.services.contenedor_service import ContenedorService
 router = APIRouter(prefix="/api/contenedores", tags=["Contenedores"])
 _service = ContenedorService()
 
-ROLES_PERMITIDOS = {"analista", "jefe", "administrador", "gerente"}
+require_planificacion = require_roles(ROLES_EDICION_PLANIFICACION)
 
 
 def get_contenedor_service() -> ContenedorService:
     return _service
 
 
-def require_authorized_user(authorization: Optional[str] = Header(None)) -> Dict[str, object]:
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token de autenticación requerido.",
-        )
-    token = authorization.split("Bearer ", 1)[1].strip()
-    payload = verify_access_token(token)
-    if not payload:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token inválido o expirado.",
-        )
-    rol = str(payload.get("rol", "")).lower()
-    if rol not in ROLES_PERMITIDOS:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Permisos insuficientes para el módulo de contenedores.",
-        )
-    return payload
-
-
 @router.post("/inspect-sheets", response_model=List[str])
 async def inspect_sheets(
     file: UploadFile = File(...),
-    _: Dict[str, object] = Depends(require_authorized_user),
+    _: Dict[str, Any] = Depends(require_planificacion),
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> List[str]:
     content = await file.read()
@@ -72,7 +50,7 @@ async def inspect_sheets(
 async def importar_conversion(
     file: UploadFile = File(...),
     origen: Optional[str] = Form(None),
-    _: Dict[str, object] = Depends(require_authorized_user),
+    _: Dict[str, Any] = Depends(require_planificacion),
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> ConversionImportResult:
     content = await file.read()
@@ -92,7 +70,7 @@ async def importar_shipment(
     sheet_name: Optional[str] = Form(None),
     origen: Optional[str] = Form(None),
     hojas: Optional[str] = Form(None),
-    _: Dict[str, object] = Depends(require_authorized_user),
+    _: Dict[str, Any] = Depends(require_planificacion),
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> ShipmentImportResult:
     content = await file.read()
@@ -111,7 +89,7 @@ async def importar_shipment(
 async def importar_packing_list(
     file: UploadFile = File(...),
     origen: Optional[str] = Form(None),
-    _: Dict[str, object] = Depends(require_authorized_user),
+    _: Dict[str, Any] = Depends(require_planificacion),
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> PackingListImportResult:
     content = await file.read()
@@ -131,7 +109,7 @@ def get_contenedores_disponibles(
     origen: Optional[str] = Query(None),
     anio: Optional[int] = Query(None),
     semana: Optional[int] = Query(None),
-    _: Dict[str, object] = Depends(require_authorized_user),
+    _: Dict[str, Any] = Depends(require_planificacion),
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> List[ContenedorOut]:
     return service.get_contenedores_disponibles(
@@ -145,7 +123,7 @@ def get_contenedores_disponibles(
 @router.get("/conversiones", response_model=List[ContenedorPnConversionOut])
 def get_conversiones(
     origen: Optional[str] = Query(None),
-    _: Dict[str, object] = Depends(require_authorized_user),
+    _: Dict[str, Any] = Depends(require_planificacion),
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> List[ContenedorPnConversionOut]:
     return service.get_pn_conversions(origen=origen)
@@ -154,7 +132,7 @@ def get_conversiones(
 @router.post("/conversiones")
 def save_conversion(
     data: ContenedorPnConversionCreate,
-    _: Dict[str, object] = Depends(require_authorized_user),
+    _: Dict[str, Any] = Depends(require_planificacion),
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> Dict[str, int]:
     return service.save_pn_conversion(data)
@@ -163,7 +141,7 @@ def save_conversion(
 @router.post("/simular", response_model=SimulacionRundownOut)
 def simular_plan(
     req: SimularPlanRequest,
-    _: Dict[str, object] = Depends(require_authorized_user),
+    _: Dict[str, Any] = Depends(require_planificacion),
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> SimulacionRundownOut:
     try:
@@ -182,7 +160,7 @@ def simular_plan(
 @router.post("/sugerir", response_model=SimulacionRundownOut)
 def sugerir_plan(
     req: SugerirPlanRequest,
-    _: Dict[str, object] = Depends(require_authorized_user),
+    _: Dict[str, Any] = Depends(require_planificacion),
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> SimulacionRundownOut:
     try:
@@ -201,7 +179,7 @@ def sugerir_plan(
 @router.get("/reglas-traccion", response_model=ReglasTraccionOut)
 def get_reglas_traccion(
     fecha_lunes: Optional[datetime.date] = Query(None),
-    _: Dict[str, object] = Depends(require_authorized_user),
+    _: Dict[str, Any] = Depends(require_planificacion),
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> ReglasTraccionOut:
     return service.obtener_reglas_traccion(fecha_lunes)
@@ -210,7 +188,7 @@ def get_reglas_traccion(
 @router.put("/reglas-traccion", response_model=ReglasTraccionOut)
 def put_reglas_traccion(
     req: ReglasTraccionUpdate,
-    _: Dict[str, object] = Depends(require_authorized_user),
+    _: Dict[str, Any] = Depends(require_planificacion),
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> ReglasTraccionOut:
     try:
@@ -224,7 +202,7 @@ def get_plan(
     anio: int = Query(...),
     semana: int = Query(...),
     origen: str = Query(..., min_length=1),
-    _: Dict[str, object] = Depends(require_authorized_user),
+    _: Dict[str, Any] = Depends(require_planificacion),
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> Optional[PlanTraccionSemanalOut]:
     return service.obtener_plan_semanal(anio=anio, semana=semana, origen=origen)
@@ -234,7 +212,7 @@ def get_plan(
 def get_planes_semana(
     anio: int = Query(...),
     semana: int = Query(...),
-    _: Dict[str, object] = Depends(require_authorized_user),
+    _: Dict[str, Any] = Depends(require_planificacion),
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> List[PlanTraccionSemanalOut]:
     return service.obtener_planes_semana(anio=anio, semana=semana)
@@ -243,10 +221,10 @@ def get_planes_semana(
 @router.post("/guardar-plan", response_model=PlanTraccionSemanalOut)
 def guardar_plan(
     plan: PlanTraccionSemanalCreate,
-    current_user: Dict[str, object] = Depends(require_authorized_user),
+    current_user: Dict[str, Any] = Depends(require_planificacion),
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> PlanTraccionSemanalOut:
-    id_usuario = int(current_user.get("id_usuario") or 0)
+    id_usuario = id_usuario_de(current_user) or 0
     try:
         return service.guardar_plan_semanal(plan=plan, id_usuario=id_usuario)
     except ValueError as ve:
@@ -258,10 +236,10 @@ def guardar_plan(
 @router.post("/confirmar-plan/{id_plan}")
 def confirmar_plan(
     id_plan: int,
-    current_user: Dict[str, object] = Depends(require_authorized_user),
+    current_user: Dict[str, Any] = Depends(require_planificacion),
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> Dict[str, object]:
-    id_usuario = int(current_user.get("id_usuario") or 0)
+    id_usuario = id_usuario_de(current_user) or 0
     try:
         success = service.confirmar_plan_semanal(id_plan=id_plan, id_usuario=id_usuario)
     except ValueError as ve:
@@ -279,7 +257,7 @@ def exportar_plan_excel(
     anio: int = Query(...),
     semana: int = Query(...),
     origen: Optional[str] = Query(None),
-    _: Dict[str, object] = Depends(require_authorized_user),
+    _: Dict[str, Any] = Depends(require_planificacion),
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> Response:
     try:

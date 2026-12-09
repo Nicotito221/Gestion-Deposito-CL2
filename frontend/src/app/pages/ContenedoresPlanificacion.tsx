@@ -560,7 +560,7 @@ export function ContenedoresPlanificacion() {
     setShipmentSheets([]);
     setShipmentOrigenSelect("");
     if (!file) return;
-    if (file.name.toLowerCase().endsWith(".xlsx") || file.name.toLowerCase().endsWith(".xls")) {
+    if (file.name.toLowerCase().endsWith(".xlsx")) {
       try {
         const sheets = await inspectExcelSheets(file);
         setShipmentSheets(sheets);
@@ -902,7 +902,7 @@ export function ContenedoresPlanificacion() {
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Archivo CSV / Excel</label>
                   <input
                     type="file"
-                    accept=".csv,.xlsx,.xls"
+                    accept=".csv,.xlsx"
                     onChange={(e) => setConvFile(e.target.files?.[0] || null)}
                     className="w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-slate-100 file:text-slate-800 hover:file:bg-slate-200"
                   />
@@ -955,7 +955,7 @@ export function ContenedoresPlanificacion() {
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Archivo CSV / Excel</label>
                   <input
                     type="file"
-                    accept=".csv,.xlsx,.xls"
+                    accept=".csv,.xlsx"
                     onChange={(e) => setPackingFile(e.target.files?.[0] || null)}
                     className="w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-slate-100 file:text-slate-800 hover:file:bg-slate-200"
                   />
@@ -1015,7 +1015,7 @@ export function ContenedoresPlanificacion() {
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Archivo CSV / Excel</label>
                   <input
                     type="file"
-                    accept=".csv,.xlsx,.xls"
+                    accept=".csv,.xlsx"
                     onChange={(e) => handleShipmentFileChange(e.target.files?.[0] || null)}
                     className="w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-slate-100 file:text-slate-800 hover:file:bg-slate-200"
                   />

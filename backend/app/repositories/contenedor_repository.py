@@ -1,7 +1,7 @@
 import datetime
 from decimal import Decimal
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import pyodbc
 
 from app.core.config import get_db_connection
@@ -22,6 +22,9 @@ def _norm_code(val: Optional[str]) -> str:
     if not val:
         return ""
     return re.sub(r"[\s\-_]+", "", val.strip().upper())
+
+
+_MAX_PARAMETROS_IN = 2000
 
 
 class ContenedorRepository:
@@ -128,7 +131,7 @@ class ContenedorRepository:
 
         cursor.execute("SELECT id_detalle, id_contenedor, pn_factura, id_material FROM dbo.contenedor_detalle")
         det_rows = cursor.fetchall()
-        updated_count = 0
+        cambios_material: List[Tuple[Optional[str], int]] = []
         cont_origen_detected: Dict[int, str] = {}
 
         for d in det_rows:
@@ -143,11 +146,7 @@ class ContenedorRepository:
                 or self._resolve_to_bom_code(pn_f, bom_mats)
             )
             if matched != current_mat:
-                cursor.execute(
-                    "UPDATE dbo.contenedor_detalle SET id_material = ? WHERE id_detalle = ?",
-                    (matched, id_det),
-                )
-                updated_count += 1
+                cambios_material.append((matched, int(id_det)))
 
             if id_cont not in cont_origen_detected:
                 orig_cand = origen_by_pn.get(_norm_code(pn_f)) or (
@@ -156,13 +155,21 @@ class ContenedorRepository:
                 if orig_cand:
                     cont_origen_detected[id_cont] = orig_cand
 
-        for id_cont, orig_val in cont_origen_detected.items():
-            cursor.execute(
-                "UPDATE dbo.contenedor SET origen = ? WHERE id_contenedor = ? AND origen IS NULL",
-                (orig_val, id_cont),
+        if cambios_material:
+            cursor.fast_executemany = True
+            cursor.executemany(
+                "UPDATE dbo.contenedor_detalle SET id_material = ? WHERE id_detalle = ?",
+                cambios_material,
             )
+        if cont_origen_detected:
+            cursor.fast_executemany = True
+            cursor.executemany(
+                "UPDATE dbo.contenedor SET origen = ? WHERE id_contenedor = ? AND origen IS NULL",
+                [(orig_val, id_cont) for id_cont, orig_val in cont_origen_detected.items()],
+            )
+        cursor.fast_executemany = False
 
-        return updated_count
+        return len(cambios_material)
 
     def get_pn_conversions(self, origen: Optional[str] = None) -> List[ContenedorPnConversionOut]:
         conn: pyodbc.Connection = self._get_connection()
@@ -447,6 +454,7 @@ class ContenedorRepository:
                   AND estado_tracking NOT IN ('CANCELL', 'CANCELLED', 'SIN EMBARQUE', 'NO SHIPMENT', 'VESSEL OMITE LCH');
                 """
             )
+            self._relink_all_contenedor_detalles(cursor)
             conn.commit()
             return {
                 "facturas_procesadas": facturas_nuevas + facturas_actualizadas,
@@ -653,6 +661,7 @@ class ContenedorRepository:
                         (detected_origen, id_cont),
                     )
 
+            self._relink_all_contenedor_detalles(cursor)
             conn.commit()
             return {
                 "contenedores_procesados": len(contenedor_map),
@@ -676,9 +685,6 @@ class ContenedorRepository:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
-            self._relink_all_contenedor_detalles(cursor)
-            conn.commit()
-
             cursor.execute("SELECT COUNT(1) FROM dbo.contenedor_detalle")
             has_packing_details = int(cursor.fetchone()[0] or 0) > 0
 
@@ -735,22 +741,8 @@ class ContenedorRepository:
                 )
                 """
             if origen:
-                sql += """
-                AND (
-                    c.origen = ?
-                    OR f.origen = ?
-                    OR EXISTS (
-                        SELECT 1
-                        FROM dbo.contenedor_detalle cd_o
-                        INNER JOIN dbo.contenedor_pn_conversion conv_o
-                            ON (conv_o.pn_factura = cd_o.pn_factura OR conv_o.id_material = cd_o.id_material)
-                        WHERE cd_o.id_contenedor = c.id_contenedor
-                          AND conv_o.origen = ?
-                          AND conv_o.activo = 1
-                    )
-                )
-                """
-                params.extend([origen, origen, origen])
+                sql += " AND UPPER(COALESCE(c.origen, f.origen)) = ?"
+                params.append(origen.strip().upper())
 
             sql += " ORDER BY f.arribada DESC, COALESCE(f.fecha_arribo_pais, c.fecha_eta, '2099-12-31') ASC, c.numero_contenedor ASC"
             cursor.execute(sql, params)
@@ -779,15 +771,20 @@ class ContenedorRepository:
                     detalles=[],
                 )
 
-            placeholders = ",".join("?" for _ in cont_ids)
-            sql_detalles = f"""
-            SELECT id_detalle, id_contenedor, pn_factura, id_material, cantidad
-            FROM dbo.contenedor_detalle
-            WHERE id_contenedor IN ({placeholders})
-            ORDER BY id_contenedor, COALESCE(id_material, pn_factura)
-            """
-            cursor.execute(sql_detalles, cont_ids)
-            for d in cursor.fetchall():
+            filas_detalle: List[Any] = []
+            for i in range(0, len(cont_ids), _MAX_PARAMETROS_IN):
+                lote = cont_ids[i:i + _MAX_PARAMETROS_IN]
+                cursor.execute(
+                    f"""
+                    SELECT id_detalle, id_contenedor, pn_factura, id_material, cantidad
+                    FROM dbo.contenedor_detalle
+                    WHERE id_contenedor IN ({",".join("?" for _ in lote)})
+                    ORDER BY id_contenedor, COALESCE(id_material, pn_factura)
+                    """,
+                    lote,
+                )
+                filas_detalle.extend(cursor.fetchall())
+            for d in filas_detalle:
                 c_id = int(d[1])
                 if c_id in cont_map:
                     cont_map[c_id].detalles.append(
@@ -973,10 +970,61 @@ class ContenedorRepository:
             conn.close()
             raise
 
-    def confirm_plan_semanal(self, id_plan: int, id_usuario: int) -> bool:
+    def get_cabecera_plan(self, id_plan: int) -> Optional[Tuple[int, int, datetime.date]]:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
+            cursor.execute(
+                "SELECT anio, semana, fecha_inicio_semana FROM dbo.plan_traccion_semanal WHERE id_plan = ?",
+                (id_plan,),
+            )
+            r = cursor.fetchone()
+            return (int(r[0]), int(r[1]), r[2]) if r else None
+        finally:
+            cursor.close()
+            conn.close()
+
+    def confirm_plan_semanal(
+        self,
+        id_plan: int,
+        id_usuario: int,
+        rango_uso: Tuple[datetime.date, datetime.date],
+        validar_cupos: Callable[
+            [List[Tuple[datetime.date, int, Optional[str]]], List[ReglaTraccionOrigen], List[UsoMensualOrigen]], None
+        ],
+    ) -> bool:
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                "EXEC sp_getapplock @Resource = 'confirmar_plan_traccion', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 15000"
+            )
+            cursor.execute(
+                "SELECT anio, semana FROM dbo.plan_traccion_semanal WITH (UPDLOCK) WHERE id_plan = ? AND estado = 'Borrador'",
+                (id_plan,),
+            )
+            cabecera = cursor.fetchone()
+            if not cabecera:
+                conn.rollback()
+                return False
+
+            cursor.execute(
+                """
+                SELECT pd.fecha_asignada, pd.orden_dia, UPPER(COALESCE(c.origen, f.origen))
+                FROM dbo.plan_traccion_detalle pd
+                INNER JOIN dbo.contenedor c ON c.id_contenedor = pd.id_contenedor
+                LEFT JOIN dbo.contenedor_factura f ON f.id_factura = c.id_factura
+                WHERE pd.id_plan = ?
+                """,
+                (id_plan,),
+            )
+            detalles = [(r[0], int(r[1]), str(r[2]).strip() if r[2] else None) for r in cursor.fetchall()]
+            validar_cupos(
+                detalles,
+                self._leer_reglas_traccion(cursor),
+                self._leer_uso_mensual_externo(cursor, int(cabecera[0]), int(cabecera[1]), rango_uso[0], rango_uso[1]),
+            )
+
             cursor.execute(
                 """
                 SELECT TOP 1 c.numero_contenedor, ps.semana, ps.anio
@@ -1146,22 +1194,26 @@ class ContenedorRepository:
             cursor.close()
             conn.close()
 
+    @staticmethod
+    def _leer_reglas_traccion(cursor: pyodbc.Cursor) -> List[ReglaTraccionOrigen]:
+        cursor.execute(
+            """
+            SELECT origen, periodo, cantidad_max
+            FROM dbo.regla_traccion_origen
+            ORDER BY origen,
+                     CASE periodo WHEN 'DIARIO' THEN 1 WHEN 'SEMANAL' THEN 2 ELSE 3 END
+            """
+        )
+        return [
+            ReglaTraccionOrigen(origen=str(r[0]).strip(), periodo=str(r[1]).strip(), cantidad_max=int(r[2]))
+            for r in cursor.fetchall()
+        ]
+
     def get_reglas_traccion(self) -> List[ReglaTraccionOrigen]:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
-            cursor.execute(
-                """
-                SELECT origen, periodo, cantidad_max
-                FROM dbo.regla_traccion_origen
-                ORDER BY origen,
-                         CASE periodo WHEN 'DIARIO' THEN 1 WHEN 'SEMANAL' THEN 2 ELSE 3 END
-                """
-            )
-            return [
-                ReglaTraccionOrigen(origen=str(r[0]).strip(), periodo=str(r[1]).strip(), cantidad_max=int(r[2]))
-                for r in cursor.fetchall()
-            ]
+            return self._leer_reglas_traccion(cursor)
         finally:
             cursor.close()
             conn.close()
@@ -1193,23 +1245,53 @@ class ContenedorRepository:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
-            placeholders = ",".join("?" for _ in ids)
-            cursor.execute(
-                f"""
-                SELECT c.id_contenedor, c.numero_contenedor, COALESCE(c.origen, f.origen)
-                FROM dbo.contenedor c
-                LEFT JOIN dbo.contenedor_factura f ON f.id_factura = c.id_factura
-                WHERE c.id_contenedor IN ({placeholders})
-                """,
-                ids,
-            )
-            return {
-                int(r[0]): (str(r[2]).strip().upper() if r[2] else None)
-                for r in cursor.fetchall()
-            }
+            origenes: Dict[int, Optional[str]] = {}
+            for i in range(0, len(ids), _MAX_PARAMETROS_IN):
+                lote = ids[i:i + _MAX_PARAMETROS_IN]
+                cursor.execute(
+                    f"""
+                    SELECT c.id_contenedor, COALESCE(c.origen, f.origen)
+                    FROM dbo.contenedor c
+                    LEFT JOIN dbo.contenedor_factura f ON f.id_factura = c.id_factura
+                    WHERE c.id_contenedor IN ({",".join("?" for _ in lote)})
+                    """,
+                    lote,
+                )
+                for r in cursor.fetchall():
+                    origenes[int(r[0])] = str(r[1]).strip().upper() if r[1] else None
+            return origenes
         finally:
             cursor.close()
             conn.close()
+
+    @staticmethod
+    def _leer_uso_mensual_externo(
+        cursor: pyodbc.Cursor,
+        anio: int,
+        semana: int,
+        fecha_desde: datetime.date,
+        fecha_hasta: datetime.date,
+    ) -> List[UsoMensualOrigen]:
+        cursor.execute(
+            """
+            SELECT UPPER(COALESCE(c.origen, f.origen)) AS origen,
+                   YEAR(pd.fecha_asignada), MONTH(pd.fecha_asignada), COUNT(*)
+            FROM dbo.plan_traccion_detalle pd
+            INNER JOIN dbo.plan_traccion_semanal ps ON ps.id_plan = pd.id_plan
+            INNER JOIN dbo.contenedor c ON c.id_contenedor = pd.id_contenedor
+            LEFT JOIN dbo.contenedor_factura f ON f.id_factura = c.id_factura
+            WHERE ps.estado = 'Confirmado'
+              AND (ps.anio <> ? OR ps.semana <> ?)
+              AND pd.fecha_asignada >= ? AND pd.fecha_asignada <= ?
+              AND COALESCE(c.origen, f.origen) IS NOT NULL
+            GROUP BY UPPER(COALESCE(c.origen, f.origen)), YEAR(pd.fecha_asignada), MONTH(pd.fecha_asignada)
+            """,
+            (anio, semana, fecha_desde, fecha_hasta),
+        )
+        return [
+            UsoMensualOrigen(origen=str(r[0]).strip(), anio=int(r[1]), mes=int(r[2]), cantidad=int(r[3]))
+            for r in cursor.fetchall()
+        ]
 
     def get_uso_mensual_externo(
         self,
@@ -1221,26 +1303,7 @@ class ContenedorRepository:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
-            cursor.execute(
-                """
-                SELECT UPPER(COALESCE(c.origen, f.origen)) AS origen,
-                       YEAR(pd.fecha_asignada), MONTH(pd.fecha_asignada), COUNT(*)
-                FROM dbo.plan_traccion_detalle pd
-                INNER JOIN dbo.plan_traccion_semanal ps ON ps.id_plan = pd.id_plan
-                INNER JOIN dbo.contenedor c ON c.id_contenedor = pd.id_contenedor
-                LEFT JOIN dbo.contenedor_factura f ON f.id_factura = c.id_factura
-                WHERE ps.estado = 'Confirmado'
-                  AND (ps.anio <> ? OR ps.semana <> ?)
-                  AND pd.fecha_asignada >= ? AND pd.fecha_asignada <= ?
-                  AND COALESCE(c.origen, f.origen) IS NOT NULL
-                GROUP BY UPPER(COALESCE(c.origen, f.origen)), YEAR(pd.fecha_asignada), MONTH(pd.fecha_asignada)
-                """,
-                (anio, semana, fecha_desde, fecha_hasta),
-            )
-            return [
-                UsoMensualOrigen(origen=str(r[0]).strip(), anio=int(r[1]), mes=int(r[2]), cantidad=int(r[3]))
-                for r in cursor.fetchall()
-            ]
+            return self._leer_uso_mensual_externo(cursor, anio, semana, fecha_desde, fecha_hasta)
         finally:
             cursor.close()
             conn.close()
