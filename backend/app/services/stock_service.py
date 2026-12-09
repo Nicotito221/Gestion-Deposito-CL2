@@ -1,8 +1,14 @@
 from math import ceil
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
+
+import openpyxl
+
+COLUMNA_MATERIAL = 0
+COLUMNA_PROVEEDOR = 9
 
 from app.repositories.stock_repository import StockRepository
 from app.schemas.stock import (
+    AsignacionProveedorResultado,
     StockAjusteInput,
     StockAjusteResponse,
     StockListResponse,
@@ -54,7 +60,7 @@ class StockService:
         )
 
         rs = self._get_rundown_service()
-        cierre_ayer_stocks = rs.get_cierre_ayer_stocks_map()
+        cierre_ayer_stocks = rs.get_cierre_ayer_stocks_map(materiales={it["id_material"] for it in items_raw})
 
         for it in items_raw:
             mat_id = it["id_material"]
@@ -174,6 +180,46 @@ class StockService:
             page=current_page,
             page_size=current_page_size,
             total_pages=total_pages,
+        )
+
+    @staticmethod
+    def _texto_celda(valor: Any) -> str:
+        if valor is None:
+            return ""
+        if isinstance(valor, float) and valor.is_integer():
+            return str(int(valor))
+        return str(valor).strip().upper()
+
+    def importar_asignacion_proveedores(self, ruta: str, nombre_archivo: str) -> AsignacionProveedorResultado:
+        wb = openpyxl.load_workbook(ruta, read_only=True, data_only=True)
+        try:
+            pares: List[Tuple[int, str, str]] = []
+            errores: List[str] = []
+            for numero, fila in enumerate(
+                wb.worksheets[0].iter_rows(min_row=2, max_col=COLUMNA_PROVEEDOR + 1, values_only=True), start=2
+            ):
+                material = self._texto_celda(fila[COLUMNA_MATERIAL] if len(fila) > COLUMNA_MATERIAL else None)
+                proveedor = self._texto_celda(fila[COLUMNA_PROVEEDOR] if len(fila) > COLUMNA_PROVEEDOR else None)
+                if not material and not proveedor:
+                    continue
+                if not material or not proveedor:
+                    errores.append(f"Fila {numero}: falta el material o el proveedor.")
+                    continue
+                pares.append((numero, material[:50], proveedor))
+        finally:
+            wb.close()
+
+        if not pares and not errores:
+            raise ValueError("El archivo no tiene filas con PN (columna A) y proveedor (columna J) desde la fila 2.")
+
+        asignados, sin_cambios, errores_repo, creados = self._repo.asignar_proveedores_masivo(pares)
+        return AsignacionProveedorResultado(
+            nombre_archivo=nombre_archivo,
+            total_filas=len(pares) + len(errores),
+            asignados=asignados,
+            sin_cambios=sin_cambios,
+            proveedores_creados=creados,
+            errores=errores + errores_repo,
         )
 
     def update_material_configuracion(self, data: MaterialConfigUpdate) -> None:

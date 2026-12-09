@@ -12,6 +12,7 @@ from app.schemas.conteo import (
     ConteoResponse,
     MaterialConteoItemResponse,
 )
+from app.core.errors import error_interno
 
 
 class ConteoService:
@@ -45,7 +46,7 @@ class ConteoService:
         )
 
         rs = self._get_rundown_service()
-        planta_stocks = rs.get_planta_stocks_map(t_date)
+        planta_stocks = rs.get_planta_cierre_map(t_date)
 
         for it in raw_items:
             mat_id = it["id_material"]
@@ -69,7 +70,7 @@ class ConteoService:
         user_id = id_usuario
 
         rs = self._get_rundown_service()
-        planta_stocks = rs.get_planta_stocks_map(target_date)
+        planta_stocks = rs.get_planta_cierre_map(target_date)
 
         items_dict = []
         for it in data.items:
@@ -99,11 +100,10 @@ class ConteoService:
                 total_items=res["total_items"],
                 items=[MaterialConteoItemResponse(**it) for it in res["items"]],
             )
+        except ValueError as e:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Error al registrar conteo y sincronizar Rundown: {e}")
         except Exception as e:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Error al registrar conteo y sincronizar Rundown: {str(e)}",
-            )
+            raise error_interno("Error al registrar conteo y sincronizar Rundown", e)
 
     def get_historico(
         self,

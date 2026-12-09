@@ -2,12 +2,11 @@ import argparse
 import csv
 import datetime
 import os
+import math
 import re
-import tkinter as tk
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
-from tkinter import filedialog, messagebox
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import openpyxl
@@ -188,7 +187,7 @@ def is_future_tentative_column(header: str, firm_month: int = 9) -> bool:
 
 def read_table_rows(filepath: str, preferred_sheet_hint: str = '') -> Tuple[List[str], List[Dict[str, Any]], int]:
     ext = os.path.splitext(filepath)[1].lower()
-    detected_year = datetime.datetime.now().year
+    detected_year = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=-3))).year
 
     if ext in ('.xlsx', '.xlsm', '.xltx', '.xltm'):
         wb = openpyxl.load_workbook(filepath, data_only=True, read_only=True)
@@ -340,11 +339,17 @@ class ProductionConsolidator:
         self.tentative_columns_f1: List[str] = []
         self.tentative_columns_f2: List[str] = []
         self.custom_tentative_dates: Dict[int, str] = dict(DEFAULT_TENTATIVE_DATES)
-        self.plan_year: int = datetime.datetime.now().year
+        self.plan_year: int = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=-3))).year
 
     def register_demand_item(self, item: ProductionItem) -> None:
         self.demand_items[item.canonical_pn] = item
         for key in (item.canonical_pn, clean_code(item.n_parte), clean_code(item.n_parte_sep), clean_code(item.codigo_tasa_tbar), clean_code(item.pn_tbar)):
+            if key:
+                self.demand_lookup[key] = item
+
+    def register_demand_por_codigo(self, item: ProductionItem) -> None:
+        self.demand_items[item.canonical_pn] = item
+        for key in (item.canonical_pn, clean_code(item.n_parte)):
             if key:
                 self.demand_lookup[key] = item
 
@@ -373,11 +378,8 @@ class ProductionConsolidator:
             self.register_demand_item(item)
 
     def load_bom_from_db(self) -> None:
-        try:
-            from app.core.config import get_db_connection
-            conn = get_db_connection()
-        except Exception:
-            return
+        from app.core.config import get_db_connection
+        conn = get_db_connection()
 
         cursor = None
         try:
@@ -936,7 +938,24 @@ class ProductionConsolidator:
             ('Consumo', self.calculate_consumption(recalcular_bom=False))
         ]
 
-        _, columnas_tentativas = self.get_sorted_columns()
+        columnas_diarias, columnas_tentativas = self.get_sorted_columns()
+        columnas_valor = set(columnas_diarias) | set(columnas_tentativas) | {'Total'}
+
+        def tiene_cantidad(fila: List[Union[str, float]], indices: List[int]) -> bool:
+            for i in indices:
+                v = fila[i] if i < len(fila) else None
+                if isinstance(v, (int, float)) and abs(v) >= 0.5:
+                    return True
+            return False
+
+        datasets_filtrados = []
+        for key, (headers, rows) in datasets:
+            indices = [i for i, h in enumerate(headers) if h in columnas_valor]
+            if indices:
+                rows = [r for r in rows if tiene_cantidad(r, indices)]
+            datasets_filtrados.append((key, (headers, rows)))
+        datasets = datasets_filtrados
+
         etiquetas_tentativas = {
             c: f"{c} ({self.resolve_date_str(c).replace('.', '/')})" for c in columnas_tentativas if 'TOTAL' not in c.upper()
         }
@@ -1008,6 +1027,14 @@ class ProductionConsolidator:
             for c in quitar_tentativas:
                 item.tentative_values.pop(c, None)
 
+    def aplicar_descuento_dia(self, fecha: datetime.date, porcentaje: float) -> None:
+        factor = max(0.0, 1.0 - porcentaje / 100.0)
+        columnas = [c for c in self.daily_columns if self.resolve_date_obj(c) == fecha]
+        for item in self.demand_items.values():
+            for c in columnas:
+                if c in item.daily_values:
+                    item.daily_values[c] = float(math.ceil(round(item.daily_values[c] * factor, 6)))
+
     def resolve_date_obj(self, col_name: str) -> Optional[datetime.date]:
         fecha_str = self.resolve_date_str(col_name)
         try:
@@ -1022,30 +1049,12 @@ class ProductionConsolidator:
         default_centro: str = '1000',
         default_version: str = '00',
         fecha_corte: Optional[datetime.date] = None,
-        corte_dt: Optional[datetime.datetime] = None,
     ) -> None:
         self.consolidate_bom()
 
         sorted_daily, all_tentative = self.get_sorted_columns()
         sap_tentative_cols = [c for c in all_tentative if 'TOTAL' not in c.upper()]
         all_val_cols = sorted_daily + sap_tentative_cols
-
-        try:
-            from app.core.time import get_argentina_today, get_avance_jornada_produccion
-            hoy = get_argentina_today()
-        except ImportError:
-            hoy = datetime.date.today()
-
-            def get_avance_jornada_produccion(dt=None):
-                now = dt or datetime.datetime.now()
-                h = now.hour + now.minute / 60.0 + now.second / 3600.0
-                if h < 6.0:
-                    return 0.0, 1.0
-                elapsed = h - 6.0
-                if elapsed >= 21.38:
-                    return 1.0, 0.0
-                frac = min(1.0, max(0.0, elapsed / 21.38))
-                return frac, 1.0 - frac
 
         headers = ['Radio button Material', 'Material', 'Centro', 'Versión de plan', 'fecha', 'Tipo formato fecha', 'Cantidad']
         output_rows: List[List[str]] = []
@@ -1082,19 +1091,6 @@ class ProductionConsolidator:
 
                 if fecha_corte is not None and col_date is not None and col_date < fecha_corte:
                     continue
-                elif col_date is not None and col_date == hoy:
-                    _, fraccion_restante = get_avance_jornada_produccion(corte_dt)
-                    cant_rem = int(round(cant * fraccion_restante))
-                    if cant_rem > 0:
-                        output_rows.append([
-                            'X',
-                            mat_code,
-                            centro,
-                            default_version,
-                            fecha_str,
-                            periodo_tipo,
-                            str(cant_rem)
-                        ])
                 else:
                     cant_int = int(round(cant))
                     if cant_int > 0:
@@ -1122,6 +1118,9 @@ def find_default_file(candidates: List[str]) -> Optional[str]:
 
 
 def prompt_user_for_files() -> Tuple[List[str], List[str], List[str], List[str], str]:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox
+
     root = tk.Tk()
     root.withdraw()
     root.attributes('-topmost', True)
@@ -1194,6 +1193,9 @@ def prompt_user_for_files() -> Tuple[List[str], List[str], List[str], List[str],
 
 
 def prompt_tentative_dates_dialog(tentative_info: List[Tuple[int, int, str, str]]) -> Dict[int, str]:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox
+
     if not tentative_info:
         return {}
 
@@ -1278,6 +1280,9 @@ def parse_tentative_dates_arg(raw_args: List[str], tentative_months_info: List[T
 
 
 def main() -> None:
+    import tkinter as tk
+    from tkinter import messagebox
+
     parser = argparse.ArgumentParser(description='Consolidador de Demanda, BOM y Consumo de Materiales')
     parser.add_argument('--bom', nargs='*', default=[], help='Ruta archivo de BOM (.xlsm / .xlsx)')
     parser.add_argument('--mapping', nargs='*', default=[], help='Ruta archivo de mapeo')

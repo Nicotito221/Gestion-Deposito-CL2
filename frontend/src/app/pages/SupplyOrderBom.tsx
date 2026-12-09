@@ -3,6 +3,7 @@ import { DateInputAR } from "../components/DateInputAR";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
+import { getTodayISODate } from "../components/ui/format";
 import { Badge } from "../components/ui/badge";
 import {
   Table,
@@ -61,6 +62,9 @@ import {
   toggleSetComponente,
   importSetComponentesFile,
   uploadBomFile,
+  getConversionesResumen,
+  importarConversiones,
+  type ConversionOrdenResumen,
   getSupplySummary,
   consolidateSupply,
   downloadExcelConsolidado,
@@ -72,6 +76,7 @@ import {
   type DemandItemApi,
 } from "../services/api";
 import { useAuth } from "../context/AuthContext";
+import { coincideCodigo, coincideTexto, normalizarTermino } from "../busqueda";
 
 const TENTATIVE_MONTHS_LOOKUP: Record<string, number> = {
   ene: 1, enero: 1, jan: 1,
@@ -127,7 +132,11 @@ export function SupplyOrderBom() {
   const [dateMap, setDateMap] = useState<Record<string, string>>({});
   const [editingCell, setEditingCell] = useState<{ partNumber: string; col: string; value: string } | null>(null);
   const [savingCell, setSavingCell] = useState<boolean>(false);
-  const [periodo, setPeriodo] = useState<string>("Octubre 2026");
+  const [periodo, setPeriodo] = useState<string>(() => {
+    const hoy = new Date();
+    const nombre = hoy.toLocaleDateString("es-AR", { month: "long" });
+    return `${nombre.charAt(0).toUpperCase()}${nombre.slice(1)} ${hoy.getFullYear()}`;
+  });
   const [relations, setRelations] = useState<SetComponenteItem[]>([]);
   const [versions, setVersions] = useState<BomVersionItem[]>([]);
   const [bomEstructura, setBomEstructura] = useState<BomEstructuraItem[]>([]);
@@ -162,9 +171,18 @@ export function SupplyOrderBom() {
     return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
   });
   const [sapFechasTentativas, setSapFechasTentativas] = useState<Record<string, string>>({});
+  const [descontarHoy, setDescontarHoy] = useState<boolean>(false);
+  const [porcentajeHoy, setPorcentajeHoy] = useState<string>("");
 
   const [bomFile, setBomFile] = useState<File | null>(null);
   const [isUploadingBom, setIsUploadingBom] = useState<boolean>(false);
+  const conversionInputRef = useRef<HTMLInputElement>(null);
+  const [isUploadingConversion, setIsUploadingConversion] = useState<boolean>(false);
+  const [conversionResumen, setConversionResumen] = useState<ConversionOrdenResumen | null>(null);
+
+  useEffect(() => {
+    getConversionesResumen().then(setConversionResumen).catch(() => setConversionResumen(null));
+  }, []);
 
   const [relationDialogOpen, setRelationDialogOpen] = useState<boolean>(false);
   const [editingRelation, setEditingRelation] = useState<SetComponenteItem | null>(null);
@@ -197,6 +215,9 @@ export function SupplyOrderBom() {
     }
   }, [pageSizeEstructura]);
 
+  const estructuraParamsRef = useRef({ page: pageEstructura, search: searchEstructura });
+  estructuraParamsRef.current = { page: pageEstructura, search: searchEstructura };
+
   useEffect(() => {
     const timer = setTimeout(() => {
       fetchEstructura(pageEstructura, searchEstructura);
@@ -209,17 +230,9 @@ export function SupplyOrderBom() {
     setErrorMsg(null);
     try {
       const [versionsData, relationsData, supplyData] = await Promise.all([
-        getBomVersions().catch(() => []),
-        getSetComponentes({ limit: 500 }).catch(() => ({ items: [], total: 0 })),
-        getSupplySummary().catch(() => ({
-          periodo: "Septiembre 2026",
-          total_demanda: 0,
-          piezas_validadas: 0,
-          total_piezas: 0,
-          columnas_diarias: [],
-          columnas_tentativas: [],
-          items: [],
-        })),
+        getBomVersions(),
+        getSetComponentes({ limit: 500 }),
+        getSupplySummary(),
       ]);
 
       setVersions(versionsData);
@@ -229,7 +242,7 @@ export function SupplyOrderBom() {
       setDailyColumns(supplyData.columnas_diarias || []);
       setTentativeColumns(supplyData.columnas_tentativas || []);
       setDateMap(supplyData.columnas_fechas_map || {});
-      await fetchEstructura(pageEstructura, searchEstructura);
+      await fetchEstructura(estructuraParamsRef.current.page, estructuraParamsRef.current.search);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Error al conectar con el servidor";
       setErrorMsg(msg);
@@ -237,7 +250,7 @@ export function SupplyOrderBom() {
     } finally {
       setLoading(false);
     }
-  }, [fetchEstructura, pageEstructura, searchEstructura]);
+  }, [fetchEstructura]);
 
   const parsePeriodoToAnioMes = useCallback((pStr: string): { anio: number; mes: number } => {
     const MESES: Record<string, number> = {
@@ -266,11 +279,12 @@ export function SupplyOrderBom() {
   }, [fetchData]);
 
   const filteredDemand = useMemo(() => {
+    const term = normalizarTermino(searchDemand);
     return demandItems.filter((item) => {
       const matchSearch =
-        item.part_number.toLowerCase().includes(searchDemand.toLowerCase()) ||
-        item.tasa_code.toLowerCase().includes(searchDemand.toLowerCase()) ||
-        item.description.toLowerCase().includes(searchDemand.toLowerCase());
+        coincideCodigo(item.part_number, term) ||
+        coincideCodigo(item.tasa_code, term) ||
+        coincideTexto(item.description, term);
       const matchStatus =
         filterStatus === "todos" ? true : item.status === filterStatus;
       return matchSearch && matchStatus;
@@ -327,15 +341,15 @@ export function SupplyOrderBom() {
   const tableContainerRef = useRef<HTMLDivElement>(null);
 
   const filteredRelations = useMemo(() => {
-    const q = searchRelation.toLowerCase();
+    const q = normalizarTermino(searchRelation);
     return relations.filter((rel) => {
       const matchSearch =
-        (rel.sd && rel.sd.toLowerCase().includes(q)) ||
-        (rel.sector && rel.sector.toLowerCase().includes(q)) ||
-        rel.codigo_tasa.toLowerCase().includes(q) ||
-        rel.codigo_sap_padre.toLowerCase().includes(q) ||
-        rel.id_material_hijo.toLowerCase().includes(q) ||
-        (rel.descripcion_hijo && rel.descripcion_hijo.toLowerCase().includes(q));
+        coincideTexto(rel.sd, q) ||
+        coincideTexto(rel.sector, q) ||
+        coincideCodigo(rel.codigo_tasa, q) ||
+        coincideCodigo(rel.codigo_sap_padre, q) ||
+        coincideCodigo(rel.id_material_hijo, q) ||
+        coincideTexto(rel.descripcion_hijo, q);
       const matchSector =
         filterSector === "todos" ? true : rel.sector === filterSector;
       return matchSearch && matchSector;
@@ -382,6 +396,11 @@ export function SupplyOrderBom() {
     const parsed = parseFloat(newValStr);
     const newQty = isNaN(parsed) || parsed < 0 ? 0 : Math.round(parsed);
     const isoDate = dateMap[col];
+    const valorActual = demandItems.find((d) => d.part_number === partNumber)?.daily_values?.[col] ?? 0;
+    if (Math.round(valorActual) === newQty) {
+      setEditingCell(null);
+      return;
+    }
 
     if (!isoDate) {
       toast.error(`No se encontró fecha mapeada para la columna ${col}`);
@@ -423,11 +442,23 @@ export function SupplyOrderBom() {
     }
   };
 
+  const descuentoHoyValor = (): number | undefined | null => {
+    if (!descontarHoy) return undefined;
+    const valor = parseFloat(porcentajeHoy.replace(",", "."));
+    if (!Number.isFinite(valor) || valor < 0 || valor > 100) {
+      toast.error("Ingresá un porcentaje a descontar entre 0 y 100");
+      return null;
+    }
+    return valor;
+  };
+
   const handleConfirmDownloadExcel = async () => {
+    const descuento = descuentoHoyValor();
+    if (descuento === null) return;
     setIsDownloadingExcel(true);
     try {
       const corteParam = sapAplicarCorte && sapFechaCorte ? sapFechaCorte : undefined;
-      await downloadExcelConsolidado(corteParam, sapFechasTentativas);
+      await downloadExcelConsolidado(corteParam, sapFechasTentativas, descuento);
       toast.success(
         corteParam
           ? `Libro Excel descargado (desde ${isoADdMmAaaa(corteParam)})`
@@ -479,10 +510,12 @@ export function SupplyOrderBom() {
   };
 
   const handleConfirmDownloadSapPir = async () => {
+    const descuento = descuentoHoyValor();
+    if (descuento === null) return;
     setIsDownloadingSap(true);
     try {
       const corteParam = sapAplicarCorte && sapFechaCorte ? sapFechaCorte : undefined;
-      await downloadSapPirTxt(corteParam, sapFechasTentativas);
+      await downloadSapPirTxt(corteParam, sapFechasTentativas, descuento);
       toast.success(
         corteParam
           ? `Archivo SAP PIR descargado (desde ${isoADdMmAaaa(corteParam)}, solo valores > 0)`
@@ -504,7 +537,10 @@ export function SupplyOrderBom() {
     setIsUploadingBom(true);
     try {
       const result = await uploadBomFile(bomFile);
-      toast.success(`Versión #${result.id_version} importada: ${result.total_relaciones_creadas} relaciones creadas.`);
+      toast.success(
+        `Versión #${result.id_version} importada: ${result.total_relaciones_creadas} relaciones` +
+          (result.total_sd > 0 ? ` y ${result.total_sd} SD.` : ".")
+      );
       setBomFile(null);
       await fetchData();
     } catch (err) {
@@ -512,6 +548,29 @@ export function SupplyOrderBom() {
       toast.error(msg);
     } finally {
       setIsUploadingBom(false);
+    }
+  };
+
+  const handleUploadConversion = async (file: File) => {
+    setIsUploadingConversion(true);
+    try {
+      const result = await importarConversiones(file);
+      toast.success(
+        `${result.total_conversiones} conversiones cargadas (${result.con_codigo_sap} con Codigo SAP). Reconsolidá la orden para aplicarlas.`
+      );
+      if (result.sin_codigo_sap.length > 0) {
+        toast.warning(
+          `${result.sin_codigo_sap.length} Codigo TASA+TBAR sin Codigo SAP: ${result.sin_codigo_sap.slice(0, 15).join(", ")}${
+            result.sin_codigo_sap.length > 15 ? "…" : ""
+          }`,
+          { duration: 15000 }
+        );
+      }
+      setConversionResumen(await getConversionesResumen());
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error al importar conversiones");
+    } finally {
+      setIsUploadingConversion(false);
     }
   };
 
@@ -632,6 +691,43 @@ export function SupplyOrderBom() {
     }
   };
 
+  const descuentoHoyEditor = (color: "emerald" | "blue") => (
+    <div className="space-y-2 p-3.5 bg-slate-50 border border-slate-200 rounded-lg">
+      <label className="flex items-start gap-2.5 cursor-pointer">
+        <input
+          type="checkbox"
+          checked={descontarHoy}
+          onChange={(e) => setDescontarHoy(e.target.checked)}
+          className={`mt-0.5 rounded border-slate-300 h-4 w-4 ${
+            color === "emerald" ? "text-emerald-600 focus:ring-emerald-500" : "text-blue-600 focus:ring-blue-500"
+          }`}
+        />
+        <div className="space-y-0.5">
+          <span className="font-semibold text-slate-900 text-xs block">Descontar lo consumido hoy</span>
+          <span className="text-[11px] text-slate-500 block">
+            Resta el porcentaje solo a la cantidad del día de hoy ({isoADdMmAaaa(getTodayISODate())}). Los demás días no cambian.
+          </span>
+        </div>
+      </label>
+      {descontarHoy && (
+        <div className="pl-6 flex items-center gap-2">
+          <Label className="text-xs font-semibold text-slate-700 whitespace-nowrap">Porcentaje a descontar:</Label>
+          <Input
+            type="number"
+            min={0}
+            max={100}
+            step="0.1"
+            value={porcentajeHoy}
+            onChange={(e) => setPorcentajeHoy(e.target.value)}
+            placeholder="ej. 40"
+            className="h-8 text-xs font-mono max-w-[100px] bg-white"
+          />
+          <span className="text-xs text-slate-600">%</span>
+        </div>
+      )}
+    </div>
+  );
+
   const fechasTentativasEditor = tentativeColumns.length > 0 && (
     <div className="space-y-2.5 p-3.5 bg-slate-50 border border-slate-200 rounded-lg">
       <div className="flex items-center justify-between gap-2">
@@ -696,16 +792,44 @@ export function SupplyOrderBom() {
             Ingesta de demandas de producción, gestión de recetas activas y relaciones de componentes
           </p>
         </div>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={fetchData}
-          disabled={loading}
-          className="flex items-center gap-2"
-        >
-          <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
-          Recargar datos
-        </Button>
+        <div className="flex items-center gap-2">
+          <input
+            ref={conversionInputRef}
+            type="file"
+            accept=".xlsx,.xlsm"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              e.target.value = "";
+              if (f) void handleUploadConversion(f);
+            }}
+          />
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => conversionInputRef.current?.click()}
+            disabled={!canEdit || isUploadingConversion}
+            title={
+              conversionResumen && conversionResumen.total_conversiones > 0
+                ? `Vigente: ${conversionResumen.total_conversiones} conversiones · ${conversionResumen.nombre_archivo ?? ""} · ${conversionResumen.fecha_carga ?? ""}`
+                : "Excel con hojas OSum y Conversion tasa sap"
+            }
+            className="flex items-center gap-2"
+          >
+            <Upload className={`w-4 h-4 ${isUploadingConversion ? "animate-pulse" : ""}`} />
+            Importar conversiones
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={fetchData}
+            disabled={loading}
+            className="flex items-center gap-2"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
+            Recargar datos
+          </Button>
+        </div>
       </div>
 
       {errorMsg && (
@@ -713,7 +837,7 @@ export function SupplyOrderBom() {
           <CardContent className="pt-4 pb-4 flex items-center gap-3">
             <AlertCircle className="w-5 h-5 text-red-600 flex-shrink-0" />
             <div className="flex-1 text-sm text-red-800">
-              <span className="font-semibold">Aviso de conexión:</span> {errorMsg}. Asegúrese de que el servidor FastAPI esté en ejecución en <code>http://127.0.0.1:8000</code>.
+              <span className="font-semibold">Aviso de conexión:</span> {errorMsg}. Verifique que el servidor de la planta esté en ejecución.
             </div>
             <Button size="sm" variant="outline" onClick={fetchData}>
               Reintentar
@@ -954,7 +1078,7 @@ export function SupplyOrderBom() {
                 <div className="flex items-center gap-2">
                   <Button
                     onClick={handleProcessDemand}
-                    disabled={isProcessingDemand || (f1Files.length === 0 && f2Files.length === 0)}
+                    disabled={!canEdit || isProcessingDemand || (f1Files.length === 0 && f2Files.length === 0)}
                     className="flex items-center gap-2"
                   >
                     <RefreshCw className={`w-4 h-4 ${isProcessingDemand ? "animate-spin" : ""}`} />
@@ -1326,7 +1450,8 @@ export function SupplyOrderBom() {
                   Actualización masiva de estructura de materiales
                 </p>
                 <p className="text-xs text-slate-500 mt-0.5 mb-3">
-                  El sistema genera una nueva versión inmutable en <code>dbo.bom_version</code> y recalcula la explosión plana de factores de consumo unitario en SQL Server.
+                  Un solo archivo: SD en la columna A, PN de B a H (la columna indica el nivel), descripción en I, consumo en J y unidad en K.
+                  Cada carga reemplaza la BOM y los SD anteriores.
                 </p>
                 <div className="flex flex-col sm:flex-row items-center gap-3">
                   <Input
@@ -1340,7 +1465,7 @@ export function SupplyOrderBom() {
                   />
                   <Button
                     onClick={handleUploadBom}
-                    disabled={isUploadingBom}
+                    disabled={!canEdit || isUploadingBom}
                     className="flex items-center gap-2 w-full sm:w-auto"
                   >
                     <RefreshCw className={`w-4 h-4 ${isUploadingBom ? "animate-spin" : ""}`} />
@@ -1437,13 +1562,13 @@ export function SupplyOrderBom() {
                   <Button
                     variant="outline"
                     onClick={() => setsFileInputRef.current?.click()}
-                    disabled={isImportingSets}
+                    disabled={!canEdit || isImportingSets}
                     className="flex items-center gap-2"
                   >
                     <Upload className={`w-4 h-4 ${isImportingSets ? "animate-spin" : ""}`} />
                     Importar Excel / CSV
                   </Button>
-                  <Button onClick={openNewRelationDialog} className="flex items-center gap-2">
+                  <Button onClick={openNewRelationDialog} disabled={!canEdit} className="flex items-center gap-2">
                     <Plus className="w-4 h-4" />
                     Nueva Relación
                   </Button>
@@ -1638,8 +1763,8 @@ export function SupplyOrderBom() {
                               <TableCell className="text-xs">{rel.unidad}</TableCell>
                               <TableCell className="text-center">
                                 <span
-                                  onClick={() => handleToggleRelationActive(rel.id_set_componente)}
-                                  className="cursor-pointer"
+                                  onClick={canEdit ? () => handleToggleRelationActive(rel.id_set_componente) : undefined}
+                                  className={canEdit ? "cursor-pointer" : ""}
                                 >
                                   {rel.activo ? (
                                     <Badge className="bg-green-100 text-green-700" variant="outline">
@@ -1658,6 +1783,7 @@ export function SupplyOrderBom() {
                                     variant="ghost"
                                     size="sm"
                                     onClick={() => openEditRelationDialog(rel)}
+                                    disabled={!canEdit}
                                     className="h-8 w-8 p-0"
                                   >
                                     <Edit2 className="w-3.5 h-3.5 text-slate-600" />
@@ -1666,6 +1792,7 @@ export function SupplyOrderBom() {
                                     variant="ghost"
                                     size="sm"
                                     onClick={() => handleToggleRelationActive(rel.id_set_componente)}
+                                    disabled={!canEdit}
                                     className="h-8 w-8 p-0 text-red-600"
                                   >
                                     <Trash2 className="w-3.5 h-3.5" />
@@ -1840,6 +1967,7 @@ export function SupplyOrderBom() {
                 </div>
               )}
             </div>
+            {descuentoHoyEditor("emerald")}
             {fechasTentativasEditor}
           </div>
 
@@ -1921,6 +2049,8 @@ export function SupplyOrderBom() {
                 </div>
               )}
             </div>
+
+            {descuentoHoyEditor("blue")}
 
             {fechasTentativasEditor}
           </div>

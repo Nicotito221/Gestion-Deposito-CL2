@@ -1,14 +1,18 @@
+import unicodedata
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
 import pyodbc
 
 from app.core.config import get_db_connection
 from app.core.time import get_argentina_now, get_argentina_today
+from app.repositories.auditoria_repository import AuditoriaRepository
+from app.core.auditoria_detalle import construir_detalle
 
 
 class StockRepository:
     def __init__(self, connection_factory=get_db_connection) -> None:
         self._get_connection = connection_factory
+        self._auditoria = AuditoriaRepository()
 
     def get_stock_deposito_paginated(
         self,
@@ -27,8 +31,9 @@ class StockRepository:
 
             if search and search.strip():
                 term = f"%{search.strip()}%"
-                where_clauses.append("(m.id_material LIKE ? OR m.nombre LIKE ?)")
-                params.extend([term, term])
+                compacto = "%" + "".join(c for c in search.strip() if c not in "- ") + "%"
+                where_clauses.append("(m.id_material LIKE ? OR m.nombre LIKE ? OR REPLACE(REPLACE(m.id_material, '-', ''), ' ', '') LIKE ?)")
+                params.extend([term, term, compacto])
 
             if id_proveedor and id_proveedor > 0:
                 where_clauses.append("prov.id_proveedor = ?")
@@ -278,6 +283,8 @@ class StockRepository:
 
             dep_en_planta = mat_info["deposito_en_planta"]
             ant_total = mat_info["stock_total"]
+            planta_anterior = mat_info["stock_planta"]
+            cl2_anterior = mat_info["stock_cl2"]
             user_id = id_usuario
             if not user_id:
                 cursor.execute("SELECT TOP 1 id_usuario FROM dbo.usuario WHERE activo = 1 ORDER BY id_usuario ASC")
@@ -307,10 +314,10 @@ class StockRepository:
                         USING (SELECT ? AS id_material, ? AS stock_actual) AS source
                         ON (target.id_material = source.id_material)
                         WHEN MATCHED THEN
-                            UPDATE SET stock_actual = source.stock_actual, fecha_actualizacion = SYSUTCDATETIME()
+                            UPDATE SET stock_actual = source.stock_actual, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                         WHEN NOT MATCHED THEN
                             INSERT (id_material, stock_actual, stock_warehouse, fecha_actualizacion)
-                            VALUES (source.id_material, source.stock_actual, 0.0, SYSUTCDATETIME());
+                            VALUES (source.id_material, source.stock_actual, 0.0, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2));
                         """,
                         (id_material, target_cl2),
                     )
@@ -320,7 +327,7 @@ class StockRepository:
                             id_material, tipo, cantidad, stock_anterior, stock_posterior,
                             id_usuario, fecha, observacion
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, SYSUTCDATETIME(), ?);
+                        VALUES (?, ?, ?, ?, ?, ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2), ?);
                         """,
                         (
                             id_material,
@@ -350,10 +357,10 @@ class StockRepository:
                         USING (SELECT ? AS id_material, ? AS stock_planta) AS source
                         ON (target.id_material = source.id_material)
                         WHEN MATCHED THEN
-                            UPDATE SET stock_planta = source.stock_planta, fecha_actualizacion = SYSUTCDATETIME()
+                            UPDATE SET stock_planta = source.stock_planta, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                         WHEN NOT MATCHED THEN
                             INSERT (id_material, stock_actual, stock_planta, stock_warehouse, fecha_actualizacion)
-                            VALUES (source.id_material, 0.0, source.stock_planta, 0.0, SYSUTCDATETIME());
+                            VALUES (source.id_material, 0.0, source.stock_planta, 0.0, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2));
                         """,
                         (id_material, target_planta),
                     )
@@ -374,7 +381,7 @@ class StockRepository:
                                 USING (SELECT ? AS id_parametro, ? AS fecha, ? AS tipo_stock) AS source
                                 ON (target.id_parametro = source.id_parametro AND target.fecha = source.fecha AND target.tipo_stock = source.tipo_stock)
                                 WHEN MATCHED THEN
-                                    UPDATE SET stock_ajustado = ?, observacion = ?, fecha_creacion = SYSUTCDATETIME()
+                                    UPDATE SET stock_ajustado = ?, observacion = ?, fecha_creacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                                 WHEN NOT MATCHED THEN
                                     INSERT (id_parametro, id_proveedor, id_material, fecha, tipo_stock, stock_ajustado, observacion)
                                     VALUES (?, ?, ?, ?, ?, ?, ?);
@@ -392,7 +399,7 @@ class StockRepository:
                             id_material, tipo, cantidad, stock_anterior, stock_posterior,
                             id_usuario, fecha, observacion
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, SYSUTCDATETIME(), ?);
+                        VALUES (?, ?, ?, ?, ?, ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2), ?);
                         """,
                         (
                             id_material,
@@ -430,7 +437,7 @@ class StockRepository:
                         USING (SELECT ? AS id_parametro, ? AS fecha, 'total' AS tipo_stock) AS source
                         ON (target.id_parametro = source.id_parametro AND target.fecha = source.fecha AND target.tipo_stock = source.tipo_stock)
                         WHEN MATCHED THEN
-                            UPDATE SET stock_ajustado = ?, observacion = ?, fecha_creacion = SYSUTCDATETIME()
+                            UPDATE SET stock_ajustado = ?, observacion = ?, fecha_creacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                         WHEN NOT MATCHED THEN
                             INSERT (id_parametro, id_proveedor, id_material, fecha, tipo_stock, stock_ajustado, observacion)
                             VALUES (?, ?, ?, ?, 'total', ?, ?);
@@ -441,18 +448,33 @@ class StockRepository:
                             rpm_id, p_id, id_material, target_date, cur_total, observacion or "Ajuste manual desde Gestión de Stock",
                         ),
                     )
-                    if r[2] and r[2] == target_date:
+                    if r[2] and target_date <= r[2]:
                         cursor.execute(
                             """
                             UPDATE dbo.rundown_parametro_material
-                            SET stock_inicial_planta = ?,
+                            SET fecha_stock_inicial = ?,
+                                stock_inicial_planta = ?,
                                 stock_inicial_total = ?,
                                 stock_inicial_referencia = ?
                             WHERE id_parametro = ?
                             """,
-                            (cur_planta, cur_total, cur_total, rpm_id),
+                            (target_date, cur_planta, cur_total, cur_total, rpm_id),
                         )
 
+            self._auditoria.registrar_evento(
+                "stock",
+                id_material,
+                "ajuste",
+                user_id,
+                construir_detalle({
+                    "planta_anterior": planta_anterior,
+                    "planta_nueva": mat_info["stock_planta"],
+                    "cl2_anterior": cl2_anterior,
+                    "cl2_nuevo": mat_info["stock_cl2"],
+                    "observacion": observacion,
+                }),
+                cursor=cursor,
+            )
             conn.commit()
             return {
                 "id_material": id_material,
@@ -484,8 +506,11 @@ class StockRepository:
 
             if search and search.strip():
                 term = f"%{search.strip()}%"
-                where_clauses.append("(ms.id_material LIKE ? OR m.nombre LIKE ? OR ms.observacion LIKE ?)")
-                params.extend([term, term, term])
+                compacto = "%" + "".join(c for c in search.strip() if c not in "- ") + "%"
+                where_clauses.append(
+                    "(ms.id_material LIKE ? OR m.nombre LIKE ? OR ms.observacion LIKE ? OR REPLACE(REPLACE(ms.id_material, '-', ''), ' ', '') LIKE ?)"
+                )
+                params.extend([term, term, term, compacto])
 
             if tipo and tipo.strip() and tipo != "all":
                 where_clauses.append("ms.tipo = ?")
@@ -570,16 +595,19 @@ class StockRepository:
 
             if search and search.strip():
                 term = f"%{search.strip()}%"
-                where_clauses.append("(m.id_material LIKE ? OR m.nombre LIKE ?)")
-                params.extend([term, term])
+                compacto = "".join(c for c in search.strip() if c not in "- ")
+                where_clauses.append(
+                    "(m.id_material LIKE ? OR m.nombre LIKE ? OR REPLACE(REPLACE(m.id_material, '-', ''), ' ', '') LIKE ?)"
+                )
+                params.extend([term, term, f"%{compacto}%"])
 
             if id_proveedor and id_proveedor > 0:
                 where_clauses.append("prov.id_proveedor = ?")
                 params.append(id_proveedor)
 
             if tipo_empaque and tipo_empaque != "all":
-                where_clauses.append("COALESCE(rpm.tipo_empaque, m.tipo_empaque, 'pallet') = ?")
-                params.append(tipo_empaque)
+                where_clauses.append("LOWER(COALESCE(rpm.tipo_empaque, m.tipo_empaque, 'pallet')) = ?")
+                params.append(tipo_empaque.lower())
 
             if en_cl2 is not None:
                 where_clauses.append("COALESCE(rpm.en_cl2, m.en_cl2, 0) = ?")
@@ -701,6 +729,173 @@ class StockRepository:
                 for r in rows
             ]
             return items, total
+        finally:
+            cursor.close()
+            conn.close()
+
+    @staticmethod
+    def _codigo_desde_nombre(nombre: str, usados: set) -> str:
+        sin_acentos = unicodedata.normalize("NFKD", nombre.upper()).encode("ascii", "ignore").decode("ascii")
+        base = "".join(c for c in sin_acentos if c.isalnum())[:30] or "PROV"
+        codigo = base
+        sufijo = 2
+        while codigo in usados:
+            extra = f"-{sufijo}"
+            codigo = f"{base[:30 - len(extra)]}{extra}"
+            sufijo += 1
+        return codigo
+
+    def asignar_proveedores_masivo(
+        self, pares: List[Tuple[int, str, str]]
+    ) -> Tuple[int, int, List[str], List[str]]:
+        conn: pyodbc.Connection = self._get_connection()
+        conn.autocommit = False
+        cursor = conn.cursor()
+        asignados = 0
+        sin_cambios = 0
+        errores: List[str] = []
+        creados: List[str] = []
+        columnas_copia = (
+            "descripcion, unidad, lote_mts, scrap_porcentaje, factor_conversion, categoria_cabina, "
+            "stock_inicial_referencia, fecha_stock_inicial, stock_inicial_planta, stock_inicial_total, "
+            "doh_sugerido_planta, tipo_empaque, unidad_por_bulto, bultos_por_pallet, en_cl2"
+        )
+        try:
+            cursor.execute(
+                "SELECT id_proveedor, UPPER(LTRIM(RTRIM(ISNULL(codigo_proveedor, '')))), UPPER(LTRIM(RTRIM(nombre))), activo FROM dbo.proveedor"
+            )
+            proveedores_por_clave: Dict[str, Tuple[int, bool]] = {}
+            codigos_usados: set = set()
+            for id_p, codigo, nombre, activo in cursor.fetchall():
+                proveedores_por_clave[nombre] = (int(id_p), bool(activo))
+                if codigo:
+                    codigos_usados.add(codigo)
+                    proveedores_por_clave.setdefault(codigo, (int(id_p), bool(activo)))
+
+            cursor.execute("SELECT TOP 1 id_version FROM dbo.bom_version WHERE es_vigente = 1")
+            fila_version = cursor.fetchone()
+            id_version_vigente = int(fila_version[0]) if fila_version else None
+
+            for fila, id_material, clave_proveedor in pares:
+                proveedor = proveedores_por_clave.get(clave_proveedor)
+                if proveedor is None:
+                    codigo_nuevo = self._codigo_desde_nombre(clave_proveedor, codigos_usados)
+                    cursor.execute(
+                        """
+                        INSERT INTO dbo.proveedor (codigo_proveedor, nombre, activo)
+                        OUTPUT INSERTED.id_proveedor
+                        VALUES (?, ?, 1)
+                        """,
+                        (codigo_nuevo, clave_proveedor[:100]),
+                    )
+                    proveedor = (int(cursor.fetchone()[0]), True)
+                    proveedores_por_clave[clave_proveedor] = proveedor
+                    codigos_usados.add(codigo_nuevo)
+                    creados.append(f"{clave_proveedor} (código {codigo_nuevo})")
+                id_proveedor, proveedor_activo = proveedor
+                if not proveedor_activo:
+                    errores.append(f"Fila {fila}: el proveedor '{clave_proveedor}' está inactivo.")
+                    continue
+                cursor.execute(
+                    "SELECT id_proveedor_principal FROM dbo.material WHERE id_material = ?",
+                    (id_material,),
+                )
+                material = cursor.fetchone()
+                if material is None:
+                    errores.append(f"Fila {fila}: el material '{id_material}' no existe.")
+                    continue
+
+                cursor.execute(
+                    """
+                    SELECT id_parametro, id_proveedor, activo
+                    FROM dbo.rundown_parametro_material WITH (UPDLOCK, HOLDLOCK)
+                    WHERE id_material = ?
+                    """,
+                    (id_material,),
+                )
+                parametros = [(int(r[0]), int(r[1]), bool(r[2])) for r in cursor.fetchall()]
+                activos_otro = [pid for pid, prov, act in parametros if act and prov != id_proveedor]
+                propio = next((pid for pid, prov, _ in parametros if prov == id_proveedor), None)
+                cambio = material[0] is None or int(material[0]) != id_proveedor
+
+                if activos_otro:
+                    cambio = True
+                    origen = activos_otro[0]
+                    cursor.execute(
+                        "UPDATE dbo.rundown_parametro_material SET activo = 0 WHERE id_material = ? AND id_proveedor <> ?",
+                        (id_material, id_proveedor),
+                    )
+                    if propio is not None:
+                        cursor.execute("UPDATE dbo.rundown_parametro_material SET activo = 1 WHERE id_parametro = ?", (propio,))
+                    else:
+                        cursor.execute(
+                            f"""
+                            INSERT INTO dbo.rundown_parametro_material (id_proveedor, id_material, {columnas_copia}, activo)
+                            OUTPUT INSERTED.id_parametro
+                            SELECT ?, id_material, {columnas_copia}, 1
+                            FROM dbo.rundown_parametro_material WHERE id_parametro = ?
+                            """,
+                            (id_proveedor, origen),
+                        )
+                        propio = int(cursor.fetchone()[0])
+
+                    cursor.execute(
+                        """
+                        INSERT INTO dbo.rundown_parametro_producto (id_parametro, id_producto, factor_uso)
+                        SELECT ?, rpp.id_producto, rpp.factor_uso
+                        FROM dbo.rundown_parametro_producto rpp
+                        WHERE rpp.id_parametro = ?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM dbo.rundown_parametro_producto x
+                              WHERE x.id_parametro = ? AND x.id_producto = rpp.id_producto
+                          )
+                        """,
+                        (propio, origen, propio),
+                    )
+                    if id_version_vigente is not None:
+                        cursor.execute(
+                            """
+                            INSERT INTO dbo.rundown_parametro_producto (id_parametro, id_producto, factor_uso)
+                            SELECT ?, e.id_producto_raiz, e.factor_consumo_total
+                            FROM dbo.bom_explosion_plana e
+                            WHERE e.id_version = ? AND e.id_material_insumo = ?
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM dbo.rundown_parametro_producto x
+                                  WHERE x.id_parametro = ? AND x.id_producto = e.id_producto_raiz
+                              )
+                            """,
+                            (propio, id_version_vigente, id_material, propio),
+                        )
+
+                if cambio:
+                    asignados += 1
+                else:
+                    sin_cambios += 1
+
+                cursor.execute(
+                    "UPDATE dbo.material SET id_proveedor_principal = ? WHERE id_material = ?",
+                    (id_proveedor, id_material),
+                )
+                cursor.execute(
+                    """
+                    MERGE dbo.proveedor_material AS target
+                    USING (SELECT ? AS id_proveedor, ? AS id_material) AS source
+                    ON (target.id_proveedor = source.id_proveedor AND target.id_material = source.id_material)
+                    WHEN MATCHED THEN UPDATE SET activo = 1
+                    WHEN NOT MATCHED THEN INSERT (id_proveedor, id_material, activo) VALUES (source.id_proveedor, source.id_material, 1);
+                    """,
+                    (id_proveedor, id_material),
+                )
+                cursor.execute(
+                    "UPDATE dbo.proveedor_material SET activo = 0 WHERE id_material = ? AND id_proveedor <> ?",
+                    (id_material, id_proveedor),
+                )
+
+            conn.commit()
+            return asignados, sin_cambios, errores, creados
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             cursor.close()
             conn.close()
@@ -835,7 +1030,7 @@ class StockRepository:
                     codigo_caja VARCHAR(50) NOT NULL UNIQUE,
                     nombre VARCHAR(150) NOT NULL,
                     activo BIT NOT NULL DEFAULT 1,
-                    fecha_creacion DATETIME2 NOT NULL DEFAULT SYSDATETIME()
+                    fecha_creacion DATETIME2 NOT NULL DEFAULT CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                 );
             END;
             IF OBJECT_ID('dbo.caja_pedido_item', 'U') IS NULL

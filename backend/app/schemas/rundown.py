@@ -1,5 +1,5 @@
 from datetime import date
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -10,7 +10,7 @@ class RundownTransitoCreate(BaseModel):
     tipo_via: str = Field(pattern=r"^(Maritimo|Aereo|Local|AjusteScrap)$")
     po_numero: Optional[str] = Field(default=None, max_length=50)
     factura_numero: Optional[str] = Field(default=None, max_length=50)
-    cantidad: float
+    cantidad: float = Field(ge=0)
     observacion: Optional[str] = Field(default=None, max_length=255)
     estado: str = Field(default="planificado", pattern=r"^(planificado|confirmado)$")
     destino: str = Field(default="total", pattern=r"^(total|planta)$")
@@ -35,7 +35,8 @@ class RundownTransitoOut(BaseModel):
 class RundownStockInicialUpdate(BaseModel):
     id_parametro: int
     stock_inicial: float = Field(ge=0)
-    tipo_stock: str = Field(default="total", pattern=r"^(total|planta)$")
+    fecha: date
+    tipo_stock: Literal["total", "planta"] = "total"
 
 
 class RundownStockAjusteUpdate(BaseModel):
@@ -43,7 +44,7 @@ class RundownStockAjusteUpdate(BaseModel):
     id_proveedor: int
     id_material: str = Field(min_length=1, max_length=50)
     fecha: date
-    tipo_stock: str = Field(default="total", pattern=r"^(total|planta)$")
+    tipo_stock: Literal["total", "planta"] = "total"
     stock_ajustado: float = Field(ge=0)
     stock_planta: Optional[float] = Field(default=None, ge=0)
     stock_cl2: Optional[float] = Field(default=None, ge=0)
@@ -60,13 +61,15 @@ class RundownIngresoDiaUpdate(BaseModel):
     id_material: str = Field(min_length=1, max_length=50)
     fecha_eta: date
     tipo_via: str = Field(pattern=r"^(Maritimo|Aereo|Local|AjusteScrap)$")
-    cantidad: float
+    cantidad: float = Field(ge=0)
     po_numero: Optional[str] = Field(default=None, max_length=50)
     factura_numero: Optional[str] = Field(default=None, max_length=50)
+    factura_origen: Optional[str] = Field(default=None, max_length=50)
     observacion: Optional[str] = Field(default=None, max_length=255)
     fecha_origen: Optional[date] = None
     estado: str = Field(default="planificado", pattern=r"^(planificado|confirmado)$")
     destino: str = Field(default="total", pattern=r"^(total|planta)$")
+    solo_mover: bool = False
 
 
 class RundownConsumoDiaUpdate(BaseModel):
@@ -86,21 +89,25 @@ class RundownDayCell(BaseModel):
     maritimo_factura: Optional[str] = None
     maritimo_obs: Optional[str] = None
     maritimo_estado: Optional[str] = None
+    maritimo_varias_facturas: bool = False
     pedidos_aereos: float
     aereo_po: Optional[str] = None
     aereo_factura: Optional[str] = None
     aereo_obs: Optional[str] = None
     aereo_estado: Optional[str] = None
+    aereo_varias_facturas: bool = False
     entregas_locales: float
     local_po: Optional[str] = None
     local_factura: Optional[str] = None
     local_obs: Optional[str] = None
     local_estado: Optional[str] = None
+    local_varias_facturas: bool = False
+    local_por_remito: bool = False
     ajuste_scrap: float
     stock_final: float
     stock_planta: float = 0.0
     stock_cl2: float = 0.0
-    dias_cobertura: float
+    dias_cobertura: Optional[float] = None
     alerta_quiebre: bool
     tiene_ajuste: bool = False
     desvio_ajuste: float = 0.0
@@ -124,6 +131,7 @@ class RundownMaterialGrid(BaseModel):
     total_ingresos: float
     id_proveedor: Optional[int] = None
     nombre_proveedor: Optional[str] = None
+    deposito_en_planta: bool = False
 
 
 class RundownPeriodoItem(BaseModel):
@@ -136,6 +144,7 @@ class RundownPeriodoItem(BaseModel):
     es_proyectado_manual: bool = False
     periodo_copia: Optional[str] = None
     total_volumen: float = 0.0
+    tiene_detalle_diario: bool = False
 
 
 class RundownSupplierReport(BaseModel):
@@ -196,11 +205,29 @@ class RundownProveedorCreate(BaseModel):
     dias_alerta_amarillo: Optional[float] = Field(default=15.0, ge=0)
     deposito_en_planta: bool = False
     doh_sugerido_planta: Optional[float] = Field(default=1.0, ge=0)
+    secciones: Optional[List[int]] = None
+
+
+class ProveedorAdminItem(BaseModel):
+    id_proveedor: int
+    codigo_proveedor: str
+    nombre: str
+    pais: Optional[str] = None
+    secciones: List[int] = []
+    nombres_secciones: List[str] = []
+    activo: bool
+    dias_alerta_rojo: float
+    dias_alerta_amarillo: float
+    deposito_en_planta: bool
+    doh_sugerido_planta: float
+    materiales_activos: int
 
 
 class RundownProveedorUpdate(BaseModel):
     nombre: Optional[str] = Field(default=None, max_length=80)
+    pais: Optional[str] = Field(default=None, max_length=30)
     id_seccion: Optional[int] = None
+    secciones: Optional[List[int]] = None
     activo: Optional[bool] = None
     dias_alerta_rojo: Optional[float] = Field(default=None, ge=0)
     dias_alerta_amarillo: Optional[float] = Field(default=None, ge=0)
@@ -261,15 +288,20 @@ class MaterialCatalogoItem(BaseModel):
 class RundownParametroMaterialCreate(BaseModel):
     id_material: str = Field(min_length=1, max_length=50)
     descripcion: Optional[str] = Field(default=None, max_length=150)
-    unidad: str = Field(default="MTS", max_length=10)
+    unidad: Optional[str] = Field(default=None, max_length=10)
     lote_mts: Optional[float] = Field(default=None, ge=0)
-    tipo_empaque: str = Field(default="pallet", max_length=20)
-    scrap_porcentaje: float = Field(default=0.0, ge=0, le=1.0)
-    factor_conversion: float = Field(default=1.0, gt=0)
+    tipo_empaque: Optional[str] = Field(default=None, max_length=20)
+    scrap_porcentaje: Optional[float] = Field(default=None, ge=0, le=1.0)
+    factor_conversion: Optional[float] = Field(default=None, gt=0)
     categoria_cabina: Optional[str] = Field(default=None, max_length=30)
-    stock_inicial_planta: float = Field(default=0.0, ge=0)
-    stock_inicial_total: float = Field(default=0.0, ge=0)
+    stock_inicial_planta: Optional[float] = Field(default=None, ge=0)
+    stock_inicial_total: Optional[float] = Field(default=None, ge=0)
     doh_sugerido_planta: Optional[float] = Field(default=None, ge=0)
+    id_seccion: Optional[int] = Field(default=None, ge=0)
+
+
+class RundownMaterialLineaUpdate(BaseModel):
+    id_seccion: Optional[int] = Field(default=None, gt=0)
 
 
 class RundownParametroMaterialItem(BaseModel):
@@ -288,6 +320,8 @@ class RundownParametroMaterialItem(BaseModel):
     doh_sugerido_planta: Optional[float] = None
     cant_productos: int
     activo: bool
+    id_seccion: Optional[int] = None
+    id_seccion_efectiva: Optional[int] = None
 
 
 class RundownLoteMaterialUpdate(BaseModel):

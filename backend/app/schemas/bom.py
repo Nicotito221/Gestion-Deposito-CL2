@@ -34,6 +34,25 @@ class BomParseResult:
     relaciones: List[BomRelationRecord]
     total_lineas_archivo: int
     hijos_por_padre: Dict[str, List[BomComponenteDirecto]] = field(default_factory=dict)
+    sd_raices: List["SdSetRecord"] = field(default_factory=list)
+    formato_con_sd: bool = False
+
+
+@dataclass(slots=True)
+class SdSetRecord:
+    codigo_sd: str
+    id_set: str
+    descripcion_sd: str
+    cantidad: Decimal
+    unidad: str
+
+
+@dataclass(slots=True)
+class SdParseResult:
+    materiales: Dict[str, MaterialRecord]
+    sd_sets: List[SdSetRecord]
+    set_productos: Dict[str, List[BomComponenteDirecto]]
+    total_lineas_archivo: int
 
 
 @dataclass(slots=True)
@@ -45,6 +64,7 @@ class BomImportResult:
     total_relaciones_creadas: int
     tiempo_segundos: float
     mensaje: str
+    total_sd: int = 0
 
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -95,6 +115,17 @@ class BomExtensionImportResult(BaseModel):
     lineas_importadas: int
     nuevos_materiales_registrados: int
     filas_explosion: int
+
+
+class SdSetImportResult(BaseModel):
+    nombre_archivo: str
+    total_sd: int
+    total_sets: int
+    total_set_producto: int
+    nuevos_materiales_registrados: int
+    filas_explosion: int
+    sets_sin_estructura: List[str]
+    productos_sin_bom: List[str]
 
 
 class BomVersionOut(BaseModel):

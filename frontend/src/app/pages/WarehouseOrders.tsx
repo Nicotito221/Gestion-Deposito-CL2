@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { Link } from "react-router";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
 import { Button } from "../components/ui/button";
@@ -36,6 +36,7 @@ import { toast } from "sonner";
 import { getPedidos, type PedidoOut } from "../services/api";
 import { formatSoloFechaAR, formatFechaHoraAR, getTodayISODate } from "../components/ui/format";
 import { DeliveryNoteModal } from "../components/DeliveryNoteModal";
+import { coincideCodigo, coincideNumero, coincideTexto, normalizarTermino } from "../busqueda";
 
 const statusConfig: Record<string, { label: string; color: string }> = {
   pendiente: { label: "Pendiente", color: "bg-amber-100 text-amber-800 border-amber-200" },
@@ -70,7 +71,10 @@ export function WarehouseOrders() {
   const [isRemitoModalOpen, setIsRemitoModalOpen] = useState<boolean>(false);
   const [selectedRemitoId, setSelectedRemitoId] = useState<string | null>(null);
 
+  const ordersRequestRef = useRef(0);
+
   const fetchOrders = useCallback(async () => {
+    const requestId = ++ordersRequestRef.current;
     setLoading(true);
     try {
       const res = await getPedidos({
@@ -78,11 +82,13 @@ export function WarehouseOrders() {
         estado: (statusFilter === "all" || statusFilter === "tarde") ? undefined : statusFilter,
         sector: sectorFilter === "TODOS" ? undefined : sectorFilter,
       });
+      if (requestId !== ordersRequestRef.current) return;
       setOrders(res.items);
     } catch {
+      if (requestId !== ordersRequestRef.current) return;
       toast.error("Error al cargar los pedidos del depósito");
     } finally {
-      setLoading(false);
+      if (requestId === ordersRequestRef.current) setLoading(false);
     }
   }, [statusFilter, sectorFilter]);
 
@@ -95,15 +101,16 @@ export function WarehouseOrders() {
     if (statusFilter === "tarde") {
       list = list.filter((o) => o.es_demorado && o.estado !== "completo" && o.estado !== "cancelado");
     }
-    if (!search.trim()) return list;
-    const term = search.toLowerCase();
-    return list.filter((o) => {
-      const idMatch = String(o.id_pedido).includes(term);
-      const sectorMatch = o.sector.toLowerCase().includes(term);
-      const userMatch = (o.usuario_solicitante || "").toLowerCase().includes(term);
-      const commentMatch = (o.comentario || "").toLowerCase().includes(term);
-      return idMatch || sectorMatch || userMatch || commentMatch;
-    });
+    const term = normalizarTermino(search);
+    if (!term) return list;
+    return list.filter(
+      (o) =>
+        coincideNumero(o.id_pedido, term) ||
+        coincideTexto(o.sector, term) ||
+        coincideTexto(o.usuario_solicitante, term) ||
+        coincideTexto(o.comentario, term) ||
+        (o.items ?? []).some((it) => coincideCodigo(it.id_material, term) || coincideTexto(it.nombre_material, term))
+    );
   }, [orders, search, statusFilter]);
 
   const todayIso = getTodayISODate();

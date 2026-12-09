@@ -1,93 +1,150 @@
-from datetime import date
-from typing import Any, Dict, List, Optional, Tuple, Union
+from dataclasses import dataclass
+from datetime import date, timedelta
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import pyodbc
 
 from app.core.config import get_db_connection
+from app.core.time import get_argentina_today, get_fecha_operativa_stock
+from app.core.auditoria_detalle import construir_detalle, eventos_upsert_arribo
+from app.repositories.auditoria_repository import AuditoriaRepository
+from app.repositories.stock_movimientos import (
+    aplicar_ingreso_confirmado,
+    delta_confirmado,
+    efecto_stock_confirmado,
+    signo_stock,
+)
+from app.schemas.plan import PlanMes
 from app.schemas.rundown import (
     PlanSemanalItemConfirm,
     RundownTransitoCreate,
     RundownTransitoOut,
 )
 
+_RANGO_MES = "fecha >= DATEFROMPARTS(?, ?, 1) AND fecha < DATEADD(month, 1, DATEFROMPARTS(?, ?, 1))"
+_NO_SEMANAL = "ISNULL(ia.nombre_archivo, '') NOT LIKE 'Plan Semanal%'"
+
+
+def _rango_mes(anio: int, mes: int) -> Tuple[int, int, int, int]:
+    return (anio, mes, anio, mes)
+
+
+def base_a_restaurar(tipo_borrado: str, restantes: Dict[str, float]) -> Dict[str, float]:
+    return {tipo: valor for tipo, valor in restantes.items() if tipo != tipo_borrado}
+
+
+PREDICADO_FACTURA = "LTRIM(RTRIM(ISNULL(factura_numero, ''))) = ?"
+
+
+def lineas_plan_semanal(items: List[Any]) -> List[Tuple[str, str, date, float]]:
+    grupos: Dict[Tuple[str, str, date], float] = {}
+    for item in items:
+        clave = (item.sd, item.id_producto, item.fecha)
+        grupos[clave] = grupos.get(clave, 0.0) + float(item.cantidad)
+    return [(sd, pid, f, cant) for (sd, pid, f), cant in grupos.items()]
+
+
+def sumas_plan_semanal(items: List[Any]) -> List[Tuple[str, date, float]]:
+    grupos: Dict[Tuple[str, date], float] = {}
+    for item in items:
+        clave = (item.id_producto, item.fecha)
+        grupos[clave] = grupos.get(clave, 0.0) + float(item.cantidad)
+    return [(pid, f, cant) for (pid, f), cant in grupos.items()]
+
+
+def clave_factura(factura_numero: Optional[str]) -> str:
+    return (factura_numero or "").strip()
+
+
+def clave_busqueda_factura(factura_numero: Optional[str], factura_origen: Optional[str]) -> str:
+    return clave_factura(factura_origen if factura_origen is not None else factura_numero)
+
+
+def cantidad_en_destino(
+    cantidad: float, fila_destino: Optional[Tuple[str, float, str]], estado: str, sumar: bool
+) -> float:
+    if sumar and fila_destino is not None and fila_destino[0] == estado:
+        return cantidad + fila_destino[1]
+    return cantidad
+
+
+@dataclass(frozen=True)
+class FilaArribo:
+    id: int
+    fecha: date
+    tipo_via: str
+    estado: str
+    cantidad: float
+
+
+@dataclass(frozen=True)
+class MovimientoArribos:
+    reubicados: Tuple[int, ...]
+    absorbidos: Tuple[Tuple[int, int], ...]
+    cantidades: Dict[int, float]
+
+
+def planificar_arrastre(origen: List[FilaArribo], destino: List[FilaArribo]) -> MovimientoArribos:
+    por_clave: Dict[Tuple[str, str], Tuple[int, float]] = {
+        (f.tipo_via, f.estado): (f.id, f.cantidad) for f in destino
+    }
+    reubicados: List[int] = []
+    absorbidos: List[Tuple[int, int]] = []
+    cantidades: Dict[int, float] = {}
+    for fila in origen:
+        clave = (fila.tipo_via, fila.estado)
+        if clave in por_clave:
+            id_destino, acumulado = por_clave[clave]
+            por_clave[clave] = (id_destino, acumulado + fila.cantidad)
+            cantidades[id_destino] = acumulado + fila.cantidad
+            absorbidos.append((fila.id, id_destino))
+        else:
+            por_clave[clave] = (fila.id, fila.cantidad)
+            reubicados.append(fila.id)
+    return MovimientoArribos(tuple(reubicados), tuple(absorbidos), cantidades)
+
+
+def filas_tras_arrastre(
+    origen: List[FilaArribo], destino: List[FilaArribo], movimiento: MovimientoArribos, fecha_destino: date
+) -> List[FilaArribo]:
+    eliminados = {id_origen for id_origen, _ in movimiento.absorbidos}
+    reubicados = set(movimiento.reubicados)
+    resultado: List[FilaArribo] = []
+    for fila in [*destino, *origen]:
+        if fila.id in eliminados:
+            continue
+        resultado.append(FilaArribo(
+            id=fila.id,
+            fecha=fecha_destino if fila.id in reubicados else fila.fecha,
+            tipo_via=fila.tipo_via,
+            estado=fila.estado,
+            cantidad=movimiento.cantidades.get(fila.id, fila.cantidad),
+        ))
+    return resultado
+
+
+def efecto_stock_filas(filas: List[FilaArribo]) -> float:
+    return sum(efecto_stock_confirmado(f.estado, f.cantidad, f.tipo_via) for f in filas)
+
+
+def total_base_con_planta(
+    planta: float, base_total: Optional[float], base_planta: Optional[float]
+) -> Optional[float]:
+    if base_total is None:
+        return None
+    return planta + max(0.0, base_total - (base_planta or 0.0))
+
+
+def elegir_filas_arribo(filas: List[Tuple[int, str]], estado_objetivo: str) -> Tuple[Optional[int], List[int]]:
+    if not filas:
+        return None, []
+    ordenadas = sorted(filas, key=lambda f: 0 if f[1] == estado_objetivo else 1)
+    return ordenadas[0][0], [f[0] for f in ordenadas[1:]]
+
 
 class RundownRepository:
     def __init__(self, connection_factory=get_db_connection) -> None:
         self._get_connection = connection_factory
-        self._ensure_alert_columns()
-
-    def _ensure_alert_columns(self) -> None:
-        try:
-            conn = self._get_connection()
-        except Exception:
-            return
-
-        cursor = conn.cursor()
-        try:
-            cursor.execute("""
-                IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='proveedor' AND COLUMN_NAME='dias_alerta_rojo')
-                BEGIN
-                    ALTER TABLE dbo.proveedor ADD dias_alerta_rojo FLOAT NULL;
-                END
-            """)
-            cursor.execute("""
-                IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='proveedor' AND COLUMN_NAME='dias_alerta_amarillo')
-                BEGIN
-                    ALTER TABLE dbo.proveedor ADD dias_alerta_amarillo FLOAT NULL;
-                END
-            """)
-            cursor.execute("""
-                IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='proveedor' AND COLUMN_NAME='deposito_en_planta')
-                BEGIN
-                    ALTER TABLE dbo.proveedor ADD deposito_en_planta BIT NOT NULL DEFAULT 0;
-                END
-            """)
-            cursor.execute("""
-                IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='proveedor' AND COLUMN_NAME='doh_sugerido_planta')
-                BEGIN
-                    ALTER TABLE dbo.proveedor ADD doh_sugerido_planta FLOAT NOT NULL DEFAULT 1.0;
-                END
-            """)
-            cursor.execute("""
-                IF COL_LENGTH('dbo.rundown_transito_arribo', 'destino') IS NULL
-                BEGIN
-                    ALTER TABLE dbo.rundown_transito_arribo
-                        ADD destino VARCHAR(10) NOT NULL
-                            CONSTRAINT DF_rundown_transito_arribo_destino DEFAULT 'total'
-                            CONSTRAINT CK_rundown_transito_arribo_destino CHECK (destino IN ('total', 'planta'));
-                END
-            """)
-            cursor.execute("SELECT COL_LENGTH('dbo.material', 'id_material')")
-            largo_material = int(cursor.fetchone()[0] or 50)
-            cursor.execute(f"""
-                IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name = 'rundown_diario')
-                BEGIN
-                    CREATE TABLE dbo.rundown_diario (
-                        id_material VARCHAR({largo_material}) NOT NULL FOREIGN KEY REFERENCES dbo.material(id_material),
-                        fecha DATE NOT NULL,
-                        stock_teorico_inicio DECIMAL(18,4) NOT NULL DEFAULT 0,
-                        conteo_real DECIMAL(18,4) NULL,
-                        desvio DECIMAL(18,4) NULL,
-                        consumo_estimado DECIMAL(18,4) NULL DEFAULT 0,
-                        consumo_real DECIMAL(18,4) NULL,
-                        entregas_recibidas DECIMAL(18,4) NULL DEFAULT 0,
-                        produccion_dia_siguiente DECIMAL(18,4) NULL DEFAULT 0,
-                        cantidad_sugerida_pedir DECIMAL(18,4) NULL DEFAULT 0,
-                        cantidad_editada_pedir DECIMAL(18,4) NULL,
-                        id_conteo INT NULL,
-                        id_pedido_generado INT NULL,
-                        semana_produccion_cargada DATE NULL,
-                        fecha_actualizacion DATETIME2 NULL DEFAULT SYSDATETIME(),
-                        id_usuario_actualizacion INT NOT NULL,
-                        CONSTRAINT PK_rundown_diario PRIMARY KEY (id_material, fecha)
-                    );
-                END
-            """)
-            conn.commit()
-        except Exception:
-            conn.rollback()
-        finally:
-            cursor.close()
-            conn.close()
+        self._auditoria = AuditoriaRepository()
 
     def get_proveedor(self, identifier: str) -> Optional[Dict[str, Any]]:
         conn: pyodbc.Connection = self._get_connection()
@@ -131,32 +188,67 @@ class RundownRepository:
             cursor.close()
             conn.close()
 
-    def get_parametros_proveedor(self, id_proveedor: int) -> List[Dict[str, Any]]:
+    def get_ids_proveedores_con_parametros(self) -> List[int]:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
             cursor.execute(
-                """
+                "SELECT DISTINCT id_proveedor FROM dbo.rundown_parametro_material WHERE activo = 1 ORDER BY id_proveedor"
+            )
+            return [int(r[0]) for r in cursor.fetchall()]
+        finally:
+            cursor.close()
+            conn.close()
+
+    def get_parametros_proveedores(self, ids_proveedor: List[int]) -> List[Dict[str, Any]]:
+        if not ids_proveedor:
+            return []
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            placeholders = ",".join("?" for _ in ids_proveedor)
+            cursor.execute(
+                f"""
                 SELECT m.id_parametro, m.id_proveedor, m.id_material, m.descripcion, m.unidad,
                        m.lote_mts, m.scrap_porcentaje, m.factor_conversion, m.categoria_cabina,
                        m.stock_inicial_referencia, m.fecha_stock_inicial,
                        m.stock_inicial_planta, m.stock_inicial_total,
                        p.id_producto, p.factor_uso,
                        CAST(ISNULL(sd.stock_actual, 0.0) AS FLOAT) AS stock_cl2,
-                       ISNULL(m.tipo_empaque, 'pallet') AS tipo_empaque
+                       ISNULL(m.tipo_empaque, 'pallet') AS tipo_empaque,
+                       ef.id_seccion_efectiva,
+                       ISNULL(pr.deposito_en_planta, 0) AS deposito_en_planta
                 FROM dbo.rundown_parametro_material m
+                INNER JOIN dbo.proveedor pr ON pr.id_proveedor = m.id_proveedor
                 LEFT JOIN dbo.rundown_parametro_producto p ON m.id_parametro = p.id_parametro
                 LEFT JOIN dbo.stock_deposito sd ON m.id_material = sd.id_material
-                WHERE m.id_proveedor = ? AND m.activo = 1
-                ORDER BY m.id_parametro, p.id_producto
+                OUTER APPLY (
+                    SELECT CASE
+                        WHEN m.id_seccion IS NOT NULL AND EXISTS (
+                            SELECT 1 FROM dbo.proveedor_seccion ps
+                            INNER JOIN dbo.rundown_seccion s ON s.id_seccion = ps.id_seccion
+                            WHERE ps.id_proveedor = m.id_proveedor AND ps.id_seccion = m.id_seccion AND s.activo = 1
+                        ) THEN m.id_seccion
+                        ELSE (
+                            SELECT TOP 1 ps.id_seccion FROM dbo.proveedor_seccion ps
+                            INNER JOIN dbo.rundown_seccion s ON s.id_seccion = ps.id_seccion
+                            WHERE ps.id_proveedor = m.id_proveedor AND s.activo = 1
+                            ORDER BY s.orden, s.nombre
+                        )
+                    END AS id_seccion_efectiva
+                ) ef
+                WHERE m.id_proveedor IN ({placeholders}) AND m.activo = 1
+                ORDER BY m.id_proveedor, m.id_parametro, p.id_producto
                 """,
-                (id_proveedor,),
+                tuple(ids_proveedor),
             )
-            rows = cursor.fetchall()
             params_dict: Dict[int, Dict[str, Any]] = {}
-            for r in rows:
+            for r in cursor.fetchall():
                 p_id = int(r[0])
                 if p_id not in params_dict:
+                    referencia = float(r[9]) if r[9] is not None else None
+                    stock_total = float(r[12]) if r[12] is not None else (referencia if referencia is not None else 0.0)
+                    stock_planta = float(r[11]) if r[11] is not None else stock_total
                     params_dict[p_id] = {
                         "id_parametro": p_id,
                         "id_proveedor": int(r[1]),
@@ -167,12 +259,14 @@ class RundownRepository:
                         "scrap_porcentaje": float(r[6]),
                         "factor_conversion": float(r[7]),
                         "categoria_cabina": str(r[8]) if r[8] else None,
-                        "stock_inicial_referencia": float(r[9]),
+                        "stock_inicial_referencia": referencia if referencia is not None else 0.0,
                         "fecha_stock_inicial": r[10],
-                        "stock_inicial_planta": float(r[11]) if r[11] is not None else 0.0,
-                        "stock_inicial_total": float(r[12]) if r[12] is not None else float(r[9]),
-                        "stock_cl2": float(r[15]) if len(r) > 15 and r[15] is not None else 0.0,
-                        "tipo_empaque": str(r[16]) if len(r) > 16 and r[16] else "pallet",
+                        "stock_inicial_planta": stock_planta,
+                        "stock_inicial_total": stock_total,
+                        "stock_cl2": float(r[15]) if r[15] is not None else 0.0,
+                        "tipo_empaque": str(r[16]) if r[16] else "pallet",
+                        "id_seccion_efectiva": int(r[17]) if r[17] is not None else None,
+                        "deposito_en_planta": bool(r[18]),
                         "productos": [],
                     }
                 if r[13]:
@@ -180,58 +274,7 @@ class RundownRepository:
                         "id_producto": str(r[13]),
                         "factor_uso": float(r[14]),
                     })
-
-            missing_ids = [p_id for p_id, p_data in params_dict.items() if not p_data["productos"]]
-            if missing_ids:
-                for p_id in missing_ids:
-                    mat_id = params_dict[p_id]["id_material"]
-                    self.auto_link_bom_productos(p_id, mat_id)
-                placeholders = ",".join(["?"] * len(missing_ids))
-                cursor.execute(
-                    f"""
-                    SELECT id_parametro, id_producto, factor_uso
-                    FROM dbo.rundown_parametro_producto
-                    WHERE id_parametro IN ({placeholders})
-                    """,
-                    tuple(missing_ids),
-                )
-                for rp in cursor.fetchall():
-                    pid = int(rp[0])
-                    if pid in params_dict:
-                        params_dict[pid]["productos"].append({
-                            "id_producto": str(rp[1]),
-                            "factor_uso": float(rp[2]),
-                        })
-
             return list(params_dict.values())
-        finally:
-            cursor.close()
-            conn.close()
-
-    def get_produccion_planificada(
-        self, product_ids: List[str], fecha_desde: date, fecha_hasta: date
-    ) -> Dict[str, Dict[date, float]]:
-        if not product_ids:
-            return {}
-        conn: pyodbc.Connection = self._get_connection()
-        cursor = conn.cursor()
-        try:
-            placeholders = ",".join("?" for _ in product_ids)
-            sql = f"""
-                SELECT id_producto, fecha, CAST(cantidad_planificada AS FLOAT)
-                FROM dbo.produccion_planificada
-                WHERE id_producto IN ({placeholders})
-                  AND fecha >= ? AND fecha <= ?
-                ORDER BY fecha
-            """
-            params: List[Any] = list(product_ids) + [fecha_desde, fecha_hasta]
-            cursor.execute(sql, params)
-            rows = cursor.fetchall()
-            result: Dict[str, Dict[date, float]] = {pid: {} for pid in product_ids}
-            for pid, f_val, cant in rows:
-                if pid in result:
-                    result[pid][f_val] = float(cant)
-            return result
         finally:
             cursor.close()
             conn.close()
@@ -310,12 +353,19 @@ class RundownRepository:
                     u_row = cursor.fetchone()
                     user_id = int(u_row[0]) if u_row else 1
 
+            cursor.execute(
+                "SELECT CAST(consumo_real AS FLOAT) FROM dbo.rundown_diario WHERE id_material = ? AND fecha = ?",
+                (id_material, fecha),
+            )
+            fila_previa = cursor.fetchone()
+            consumo_anterior = float(fila_previa[0]) if fila_previa and fila_previa[0] is not None else None
+
             if cantidad is None:
                 cursor.execute(
                     """
                     UPDATE dbo.rundown_diario
                     SET consumo_real = NULL,
-                        fecha_actualizacion = SYSDATETIME(),
+                        fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2),
                         id_usuario_actualizacion = ?
                     WHERE id_material = ? AND fecha = ?
                     """,
@@ -332,7 +382,7 @@ class RundownRepository:
                         UPDATE SET
                             target.consumo_estimado = src.val,
                             target.consumo_real = src.val,
-                            target.fecha_actualizacion = SYSDATETIME(),
+                            target.fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2),
                             target.id_usuario_actualizacion = src.id_usuario
                     WHEN NOT MATCHED BY TARGET THEN
                         INSERT (
@@ -343,13 +393,28 @@ class RundownRepository:
                         VALUES (
                             src.id_material, src.fecha, 0,
                             src.val, src.val,
-                            SYSDATETIME(), src.id_usuario
+                            CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2), src.id_usuario
                         );
                     """,
                     (id_material, fecha, val, user_id),
                 )
+            self._auditoria.registrar_evento(
+                "rundown",
+                id_material,
+                "modificacion",
+                user_id,
+                construir_detalle({
+                    "fecha": fecha,
+                    "consumo_anterior": consumo_anterior,
+                    "consumo_nuevo": None if cantidad is None else float(cantidad),
+                }),
+                cursor=cursor,
+            )
             conn.commit()
             return True
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             cursor.close()
             conn.close()
@@ -431,6 +496,8 @@ class RundownRepository:
                 where_clause = "rpm.id_proveedor = ?"
                 prov_params = (id_proveedor,)
 
+            fecha_hasta_exclusiva = fecha_hasta + timedelta(days=1)
+
             cursor.execute("SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'caja_pedido'")
             has_cajas = bool(cursor.fetchone())
 
@@ -446,9 +513,9 @@ class RundownRepository:
                                r.id_pedido
                         FROM dbo.material_remito mr
                         INNER JOIN dbo.remito r ON mr.id_remito = r.id_remito
-                        WHERE r.estado = 'emitido'
-                          AND CAST(r.fecha_entrega AS DATE) >= ?
-                          AND CAST(r.fecha_entrega AS DATE) <= ?
+                        WHERE r.estado IN ('emitido', 'entregado')
+                          AND r.fecha_entrega >= ?
+                          AND r.fecha_entrega < ?
                         UNION ALL
                         SELECT cpi.id_material AS id_material,
                                CAST(r.fecha_entrega AS DATE) AS fecha_ent,
@@ -459,29 +526,45 @@ class RundownRepository:
                         INNER JOIN dbo.remito r ON mr.id_remito = r.id_remito
                         INNER JOIN dbo.caja_pedido cp ON mr.id_material = cp.codigo_caja AND cp.activo = 1
                         INNER JOIN dbo.caja_pedido_item cpi ON cp.id_caja = cpi.id_caja
-                        WHERE r.estado = 'emitido'
-                          AND CAST(r.fecha_entrega AS DATE) >= ?
-                          AND CAST(r.fecha_entrega AS DATE) <= ?
+                        WHERE r.estado IN ('emitido', 'entregado')
+                          AND r.fecha_entrega >= ?
+                          AND r.fecha_entrega < ?
                     ) src
-                    INNER JOIN dbo.rundown_parametro_material rpm ON src.id_material = rpm.id_material AND rpm.activo = 1
-                    WHERE {where_clause}
+                    WHERE EXISTS (
+                        SELECT 1
+                        FROM dbo.rundown_parametro_material rpm
+                        WHERE rpm.id_material = src.id_material
+                          AND rpm.activo = 1
+                          AND {where_clause}
+                    )
                     GROUP BY src.id_material, src.fecha_ent
                 """
-                query_params = (fecha_desde, fecha_hasta, fecha_desde, fecha_hasta, *prov_params)
+                query_params = (
+                    fecha_desde,
+                    fecha_hasta_exclusiva,
+                    fecha_desde,
+                    fecha_hasta_exclusiva,
+                    *prov_params,
+                )
             else:
                 sql = f"""
                     SELECT mr.id_material, CAST(r.fecha_entrega AS DATE), CAST(SUM(mr.cantidad) AS FLOAT),
                            MAX(r.id_remito), MAX(r.id_pedido)
                     FROM dbo.material_remito mr
                     INNER JOIN dbo.remito r ON mr.id_remito = r.id_remito
-                    INNER JOIN dbo.rundown_parametro_material rpm ON mr.id_material = rpm.id_material AND rpm.activo = 1
-                    WHERE {where_clause}
-                      AND r.estado = 'emitido'
-                      AND CAST(r.fecha_entrega AS DATE) >= ?
-                      AND CAST(r.fecha_entrega AS DATE) <= ?
+                    WHERE r.estado IN ('emitido', 'entregado')
+                      AND r.fecha_entrega >= ?
+                      AND r.fecha_entrega < ?
+                      AND EXISTS (
+                          SELECT 1
+                          FROM dbo.rundown_parametro_material rpm
+                          WHERE rpm.id_material = mr.id_material
+                            AND rpm.activo = 1
+                            AND {where_clause}
+                      )
                     GROUP BY mr.id_material, CAST(r.fecha_entrega AS DATE)
                 """
-                query_params = (*prov_params, fecha_desde, fecha_hasta)
+                query_params = (fecha_desde, fecha_hasta_exclusiva, *prov_params)
 
             cursor.execute(sql, query_params)
             rows = cursor.fetchall()
@@ -498,7 +581,7 @@ class RundownRepository:
             cursor.close()
             conn.close()
 
-    def create_transito(self, data: RundownTransitoCreate) -> int:
+    def create_transito(self, data: RundownTransitoCreate, id_usuario: Optional[int] = None) -> int:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
@@ -532,82 +615,33 @@ class RundownRepository:
                 p_row = cursor.fetchone()
                 dep_planta = bool(p_row[0]) if p_row else False
 
-                if dep_planta:
-                    cursor.execute(
-                        "SELECT id_parametro FROM dbo.rundown_parametro_material WHERE id_material = ? AND activo = 1",
-                        (data.id_material,),
-                    )
-                    rpm_rows = cursor.fetchall()
-                    for rpm in rpm_rows:
-                        rpm_id = int(rpm[0])
-                        cursor.execute(
-                            """
-                            SELECT stock_ajustado FROM dbo.rundown_stock_ajuste
-                            WHERE id_parametro = ? AND fecha = ? AND tipo_stock = 'planta'
-                            """,
-                            (rpm_id, data.fecha_eta),
-                        )
-                        adj_row = cursor.fetchone()
-                        if adj_row:
-                            new_adj = float(adj_row[0] or 0.0) + data.cantidad
-                            cursor.execute(
-                                """
-                                UPDATE dbo.rundown_stock_ajuste
-                                SET stock_ajustado = ?, observacion = ?, fecha_creacion = SYSUTCDATETIME()
-                                WHERE id_parametro = ? AND fecha = ? AND tipo_stock = 'planta'
-                                """,
-                                (new_adj, f"Ingreso confirmado #{new_id} ({data.factura_numero or 'S/F'})", rpm_id, data.fecha_eta),
-                            )
-                        else:
-                            cursor.execute(
-                                """
-                                INSERT INTO dbo.rundown_stock_ajuste (
-                                    id_parametro, id_proveedor, id_material, fecha, tipo_stock,
-                                    stock_ajustado, observacion, fecha_creacion
-                                ) VALUES (?, ?, ?, ?, 'planta', ?, ?, SYSUTCDATETIME())
-                                """,
-                                (rpm_id, data.id_proveedor, data.id_material, data.fecha_eta, data.cantidad, f"Ingreso confirmado #{new_id} ({data.factura_numero or 'S/F'})"),
-                            )
-                else:
-                    cursor.execute(
-                        "SELECT stock_actual FROM dbo.stock_deposito WHERE id_material = ?",
-                        (data.id_material,),
-                    )
-                    stk_row = cursor.fetchone()
-                    stk_ant = float(stk_row[0] or 0.0) if stk_row else 0.0
-                    stk_post = round(stk_ant + data.cantidad, 2)
-                    if stk_row:
-                        cursor.execute(
-                            "UPDATE dbo.stock_deposito SET stock_actual = ?, fecha_actualizacion = SYSUTCDATETIME() WHERE id_material = ?",
-                            (stk_post, data.id_material),
-                        )
-                    else:
-                        cursor.execute(
-                            "INSERT INTO dbo.stock_deposito (id_material, stock_actual, fecha_actualizacion) VALUES (?, ?, SYSUTCDATETIME())",
-                            (data.id_material, stk_post),
-                        )
+                cursor.execute("SELECT TOP 1 id_usuario FROM dbo.usuario WHERE activo = 1 ORDER BY id_usuario ASC")
+                u_row = cursor.fetchone()
+                default_uid = int(u_row[0]) if u_row else 1
+                aplicar_ingreso_confirmado(
+                    cursor,
+                    data.id_material,
+                    data.cantidad * signo_stock(data.tipo_via),
+                    dep_planta,
+                    default_uid,
+                    f"Ingreso confirmado desde Rundown #{new_id} | PO {data.po_numero or 'S/P'} | Factura {data.factura_numero or 'S/F'}",
+                )
 
-                    cursor.execute("SELECT TOP 1 id_usuario FROM dbo.usuario WHERE activo = 1 ORDER BY id_usuario ASC")
-                    u_row = cursor.fetchone()
-                    default_uid = int(u_row[0]) if u_row else 1
-
-                    cursor.execute(
-                        """
-                        INSERT INTO dbo.movimiento_stock (
-                            id_material, tipo, cantidad, stock_anterior, stock_posterior,
-                            id_usuario, fecha, observacion
-                        ) VALUES (?, 'ingreso_proveedor', ?, ?, ?, ?, SYSUTCDATETIME(), ?)
-                        """,
-                        (
-                            data.id_material,
-                            data.cantidad,
-                            stk_ant,
-                            stk_post,
-                            default_uid,
-                            f"Ingreso confirmado desde Rundown #{new_id} | PO {data.po_numero or 'S/P'} | Factura {data.factura_numero or 'S/F'}",
-                        ),
-                    )
-
+            self._auditoria.registrar_evento(
+                "arribo",
+                str(new_id),
+                "alta",
+                id_usuario,
+                construir_detalle({
+                    "material": data.id_material,
+                    "fecha_eta": data.fecha_eta,
+                    "via": data.tipo_via,
+                    "cantidad": float(data.cantidad),
+                    "factura": data.factura_numero,
+                    "estado": data.estado,
+                }),
+                cursor=cursor,
+            )
             conn.commit()
             return new_id
         except Exception:
@@ -617,14 +651,14 @@ class RundownRepository:
             cursor.close()
             conn.close()
 
-    def delete_transito(self, id_transito: int) -> bool:
+    def delete_transito(self, id_transito: int, id_usuario: Optional[int] = None) -> bool:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
             cursor.execute(
                 """
                 SELECT t.id_material, t.id_proveedor, CAST(t.cantidad AS FLOAT), t.estado,
-                       ISNULL(p.deposito_en_planta, 0), t.destino
+                       ISNULL(p.deposito_en_planta, 0), t.destino, t.tipo_via, t.fecha_eta
                 FROM dbo.rundown_transito_arribo t
                 JOIN dbo.proveedor p ON t.id_proveedor = p.id_proveedor
                 WHERE t.id_transito = ?
@@ -637,52 +671,41 @@ class RundownRepository:
 
             id_mat, id_prov, cant, est, dep_planta = str(t_row[0]), int(t_row[1]), float(t_row[2] or 0.0), str(t_row[3]), bool(t_row[4])
 
+            via = str(t_row[6])
+
             if est == "confirmado" and cant > 0 and str(t_row[5]) == "total":
                 cursor.execute("SELECT TOP 1 id_usuario FROM dbo.usuario WHERE activo = 1 ORDER BY id_usuario ASC")
                 u_row = cursor.fetchone()
                 default_uid = int(u_row[0]) if u_row else 1
 
-                if not dep_planta:
-                    cursor.execute("SELECT stock_actual FROM dbo.stock_deposito WHERE id_material = ?", (id_mat,))
-                    s_row = cursor.fetchone()
-                    stk_ant = float(s_row[0] or 0.0) if s_row else 0.0
-                    stk_post = round(max(0.0, stk_ant - cant), 2)
-                    cursor.execute(
-                        "UPDATE dbo.stock_deposito SET stock_actual = ?, fecha_actualizacion = SYSUTCDATETIME() WHERE id_material = ?",
-                        (stk_post, id_mat),
-                    )
-                    cursor.execute(
-                        """
-                        INSERT INTO dbo.movimiento_stock (
-                            id_material, tipo, cantidad, stock_anterior, stock_posterior,
-                            id_usuario, fecha, observacion
-                        ) VALUES (?, 'ajuste_manual', ?, ?, ?, ?, SYSUTCDATETIME(), ?)
-                        """,
-                        (id_mat, cant, stk_ant, stk_post, default_uid, f"Reversión por eliminación de arribo confirmado #{id_transito}"),
-                    )
-                else:
-                    cursor.execute(
-                        "SELECT TOP 1 id_parametro FROM dbo.rundown_parametro_material WHERE id_material = ? AND activo = 1",
-                        (id_mat,),
-                    )
-                    pm_row = cursor.fetchone()
-                    if pm_row:
-                        pm_id = int(pm_row[0])
-                        cursor.execute(
-                            """
-                            UPDATE dbo.rundown_stock_ajuste
-                            SET stock_ajustado = CASE WHEN stock_ajustado >= ? THEN stock_ajustado - ? ELSE 0.0 END,
-                                observacion = ?, fecha_creacion = SYSUTCDATETIME()
-                            WHERE id_parametro = ? AND tipo_stock = 'planta'
-                            """,
-                            (cant, cant, f"Reversión arribo confirmado #{id_transito}", pm_id),
-                        )
+                aplicar_ingreso_confirmado(
+                    cursor,
+                    id_mat,
+                    -cant * signo_stock(via),
+                    dep_planta,
+                    default_uid,
+                    f"Reversión por eliminación de arribo confirmado #{id_transito}",
+                )
 
             cursor.execute(
                 "DELETE FROM dbo.rundown_transito_arribo WHERE id_transito = ?",
                 (id_transito,),
             )
             affected = cursor.rowcount
+            if affected > 0:
+                self._auditoria.registrar_evento(
+                    "arribo",
+                    str(id_transito),
+                    "eliminacion",
+                    id_usuario,
+                    construir_detalle({
+                        "material": id_mat,
+                        "fecha_eta": t_row[7],
+                        "cantidad": cant,
+                        "estado": est,
+                    }),
+                    cursor=cursor,
+                )
             conn.commit()
             return affected > 0
         except Exception:
@@ -692,13 +715,17 @@ class RundownRepository:
             cursor.close()
             conn.close()
 
-    def update_stock_inicial(self, id_parametro: int, stock_inicial: float, tipo_stock: str = "total") -> bool:
+    def update_stock_inicial(
+        self, id_parametro: int, stock_inicial: float, tipo_stock: str, fecha: date,
+        id_usuario: Optional[int] = None,
+    ) -> bool:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
             cursor.execute(
                 """
-                SELECT ISNULL(p.deposito_en_planta, 0), ISNULL(sd.stock_actual, 0.0)
+                SELECT ISNULL(p.deposito_en_planta, 0), ISNULL(sd.stock_actual, 0.0), m.id_material,
+                       CAST(m.stock_inicial_planta AS FLOAT), CAST(m.stock_inicial_total AS FLOAT)
                 FROM dbo.rundown_parametro_material m
                 JOIN dbo.proveedor p ON m.id_proveedor = p.id_proveedor
                 LEFT JOIN dbo.stock_deposito sd ON m.id_material = sd.id_material
@@ -709,26 +736,46 @@ class RundownRepository:
             row = cursor.fetchone()
             dep_en_planta = bool(row[0]) if row else False
             stock_cl2 = float(row[1]) if row and row[1] is not None else 0.0
+            id_material_param = str(row[2]) if row else None
+            usa_planta = dep_en_planta or tipo_stock == "planta"
+            valor_anterior = (row[3] if usa_planta else row[4]) if row else None
 
             if dep_en_planta:
                 cursor.execute(
-                    "UPDATE dbo.rundown_parametro_material SET stock_inicial_planta = ?, stock_inicial_total = ?, stock_inicial_referencia = ? WHERE id_parametro = ?",
-                    (stock_inicial, stock_inicial, stock_inicial, id_parametro),
+                    "UPDATE dbo.rundown_parametro_material SET stock_inicial_planta = ?, stock_inicial_total = ?, stock_inicial_referencia = ?, fecha_stock_inicial = ? WHERE id_parametro = ?",
+                    (stock_inicial, stock_inicial, stock_inicial, fecha, id_parametro),
                 )
             elif tipo_stock == "planta":
                 nuevo_total = stock_inicial + stock_cl2
                 cursor.execute(
-                    "UPDATE dbo.rundown_parametro_material SET stock_inicial_planta = ?, stock_inicial_total = ?, stock_inicial_referencia = ? WHERE id_parametro = ?",
-                    (stock_inicial, nuevo_total, nuevo_total, id_parametro),
+                    "UPDATE dbo.rundown_parametro_material SET stock_inicial_planta = ?, stock_inicial_total = ?, stock_inicial_referencia = ?, fecha_stock_inicial = ? WHERE id_parametro = ?",
+                    (stock_inicial, nuevo_total, nuevo_total, fecha, id_parametro),
                 )
             else:
                 cursor.execute(
-                    "UPDATE dbo.rundown_parametro_material SET stock_inicial_total = ?, stock_inicial_referencia = ? WHERE id_parametro = ?",
-                    (stock_inicial, stock_inicial, id_parametro),
+                    "UPDATE dbo.rundown_parametro_material SET stock_inicial_total = ?, stock_inicial_referencia = ?, fecha_stock_inicial = ? WHERE id_parametro = ?",
+                    (stock_inicial, stock_inicial, fecha, id_parametro),
                 )
             affected = cursor.rowcount
+            if affected > 0 and id_material_param:
+                self._auditoria.registrar_evento(
+                    "stock",
+                    id_material_param,
+                    "stock_inicial",
+                    id_usuario,
+                    construir_detalle({
+                        "fecha": fecha,
+                        "tipo_stock": "planta" if usa_planta else "total",
+                        "valor_anterior": None if valor_anterior is None else float(valor_anterior),
+                        "valor_nuevo": float(stock_inicial),
+                    }),
+                    cursor=cursor,
+                )
             conn.commit()
             return affected > 0
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             cursor.close()
             conn.close()
@@ -736,26 +783,21 @@ class RundownRepository:
     def get_stock_ajustes(
         self, id_proveedor: Union[int, List[int]], fecha_desde: date, fecha_hasta: date
     ) -> Dict[Tuple[int, date, str], float]:
+        ids = list(id_proveedor) if isinstance(id_proveedor, (list, tuple)) else [id_proveedor]
+        if not ids:
+            return {}
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
-            if isinstance(id_proveedor, (list, tuple)):
-                if not id_proveedor:
-                    return {}
-                placeholders = ",".join("?" for _ in id_proveedor)
-                where_clause = f"id_proveedor IN ({placeholders})"
-                query_params = (*id_proveedor, fecha_desde, fecha_hasta)
-            else:
-                where_clause = "id_proveedor = ?"
-                query_params = (id_proveedor, fecha_desde, fecha_hasta)
-
+            placeholders = ",".join("?" for _ in ids)
             cursor.execute(
                 f"""
-                SELECT id_parametro, fecha, tipo_stock, CAST(stock_ajustado AS FLOAT)
-                FROM dbo.rundown_stock_ajuste
-                WHERE {where_clause} AND fecha >= ? AND fecha <= ?
+                SELECT a.id_parametro, a.fecha, a.tipo_stock, CAST(a.stock_ajustado AS FLOAT)
+                FROM dbo.rundown_stock_ajuste a
+                INNER JOIN dbo.rundown_parametro_material m ON m.id_parametro = a.id_parametro
+                WHERE m.id_proveedor IN ({placeholders}) AND a.fecha >= ? AND a.fecha <= ?
                 """,
-                query_params,
+                (*ids, fecha_desde, fecha_hasta),
             )
             return {
                 (int(r[0]), r[1], str(r[2])): float(r[3])
@@ -776,13 +818,15 @@ class RundownRepository:
         stock_planta: Optional[float] = None,
         stock_cl2: Optional[float] = None,
         observacion: Optional[str] = None,
+        id_usuario: Optional[int] = None,
     ) -> bool:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
             cursor.execute(
                 """
-                SELECT m.fecha_stock_inicial, ISNULL(p.deposito_en_planta, 0)
+                SELECT m.fecha_stock_inicial, ISNULL(p.deposito_en_planta, 0),
+                       CAST(m.stock_inicial_total AS FLOAT), CAST(m.stock_inicial_planta AS FLOAT)
                 FROM dbo.rundown_parametro_material m
                 JOIN dbo.proveedor p ON m.id_proveedor = p.id_proveedor
                 WHERE m.id_parametro = ?
@@ -792,6 +836,8 @@ class RundownRepository:
             row = cursor.fetchone()
             fecha_init = row[0] if row else None
             dep_en_planta = bool(row[1]) if row else False
+            base_total = float(row[2]) if row and row[2] is not None else None
+            base_planta = float(row[3]) if row and row[3] is not None else None
 
             cursor.execute(
                 "SELECT ISNULL(stock_actual, 0.0), ISNULL(stock_planta, 0.0) FROM dbo.stock_deposito WHERE id_material = ?",
@@ -841,22 +887,32 @@ class RundownRepository:
                 target_total = float(stock_ajustado)
                 valores_a_guardar = [("total", target_total)]
 
-            if fecha_init and fecha == fecha_init:
+            if fecha_init and fecha <= fecha_init:
+                if target_planta is not None and target_total is None:
+                    target_total = total_base_con_planta(target_planta, base_total, base_planta)
                 if target_planta is not None and target_total is not None:
                     cursor.execute(
-                        "UPDATE dbo.rundown_parametro_material SET stock_inicial_planta = ?, stock_inicial_total = ?, stock_inicial_referencia = ? WHERE id_parametro = ?",
-                        (target_planta, target_total, target_total, id_parametro),
+                        "UPDATE dbo.rundown_parametro_material SET fecha_stock_inicial = ?, stock_inicial_planta = ?, stock_inicial_total = ?, stock_inicial_referencia = ? WHERE id_parametro = ?",
+                        (fecha, target_planta, target_total, target_total, id_parametro),
                     )
                 elif target_planta is not None:
                     cursor.execute(
-                        "UPDATE dbo.rundown_parametro_material SET stock_inicial_planta = ? WHERE id_parametro = ?",
-                        (target_planta, id_parametro),
+                        "UPDATE dbo.rundown_parametro_material SET fecha_stock_inicial = ?, stock_inicial_planta = ? WHERE id_parametro = ?",
+                        (fecha, target_planta, id_parametro),
                     )
                 elif target_total is not None:
                     cursor.execute(
-                        "UPDATE dbo.rundown_parametro_material SET stock_inicial_total = ?, stock_inicial_referencia = ? WHERE id_parametro = ?",
-                        (target_total, target_total, id_parametro),
+                        "UPDATE dbo.rundown_parametro_material SET fecha_stock_inicial = ?, stock_inicial_total = ?, stock_inicial_referencia = ? WHERE id_parametro = ?",
+                        (fecha, target_total, target_total, id_parametro),
                     )
+
+            tipo_evento_stock = tipo_stock if tipo_stock in dict(valores_a_guardar) else valores_a_guardar[0][0]
+            cursor.execute(
+                "SELECT CAST(stock_ajustado AS FLOAT) FROM dbo.rundown_stock_ajuste WHERE id_parametro = ? AND fecha = ? AND tipo_stock = ?",
+                (id_parametro, fecha, tipo_evento_stock),
+            )
+            previo = cursor.fetchone()
+            valor_anterior_ajuste = float(previo[0]) if previo and previo[0] is not None else None
 
             for t_stock, val in valores_a_guardar:
                 cursor.execute(
@@ -865,7 +921,7 @@ class RundownRepository:
                     USING (SELECT ? AS id_parametro, ? AS fecha, ? AS tipo_stock) AS source
                     ON (target.id_parametro = source.id_parametro AND target.fecha = source.fecha AND target.tipo_stock = source.tipo_stock)
                     WHEN MATCHED THEN
-                        UPDATE SET stock_ajustado = ?, observacion = ?, fecha_creacion = SYSUTCDATETIME()
+                        UPDATE SET stock_ajustado = ?, observacion = ?, fecha_creacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                     WHEN NOT MATCHED THEN
                         INSERT (id_parametro, id_proveedor, id_material, fecha, tipo_stock, stock_ajustado, observacion)
                         VALUES (?, ?, ?, ?, ?, ?, ?);
@@ -877,84 +933,104 @@ class RundownRepository:
                     ),
                 )
 
-            cursor.execute("SELECT TOP 1 id_usuario FROM dbo.usuario WHERE activo = 1 ORDER BY id_usuario ASC")
-            u_row = cursor.fetchone()
-            user_id = int(u_row[0]) if u_row else 1
+            es_stock_actual = fecha == get_fecha_operativa_stock()
+            if es_stock_actual:
+                cursor.execute("SELECT TOP 1 id_usuario FROM dbo.usuario WHERE activo = 1 ORDER BY id_usuario ASC")
+                u_row = cursor.fetchone()
+                user_id = int(u_row[0]) if u_row else 1
 
-            if target_cl2 is not None:
-                cursor.execute(
-                    """
-                    MERGE dbo.stock_deposito AS target
-                    USING (SELECT ? AS id_material, ? AS stock_actual) AS source
-                    ON (target.id_material = source.id_material)
-                    WHEN MATCHED THEN
-                        UPDATE SET stock_actual = source.stock_actual, fecha_actualizacion = SYSUTCDATETIME()
-                    WHEN NOT MATCHED THEN
-                        INSERT (id_material, stock_actual, stock_planta, stock_warehouse, fecha_actualizacion)
-                        VALUES (source.id_material, source.stock_actual, 0.0, 0.0, SYSUTCDATETIME());
-                    """,
-                    (id_material, target_cl2),
-                )
-                if abs(target_cl2 - ant_cl2) > 0.0001:
+                if target_cl2 is not None:
                     cursor.execute(
                         """
-                        INSERT INTO dbo.movimiento_stock (
-                            id_material, tipo, cantidad, stock_anterior, stock_posterior,
-                            id_usuario, fecha, observacion
-                        )
-                        VALUES (?, 'ajuste_manual', ?, ?, ?, ?, SYSUTCDATETIME(), ?);
+                        MERGE dbo.stock_deposito AS target
+                        USING (SELECT ? AS id_material, ? AS stock_actual) AS source
+                        ON (target.id_material = source.id_material)
+                        WHEN MATCHED THEN
+                            UPDATE SET stock_actual = source.stock_actual, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
+                        WHEN NOT MATCHED THEN
+                            INSERT (id_material, stock_actual, stock_planta, stock_warehouse, fecha_actualizacion)
+                            VALUES (source.id_material, source.stock_actual, 0.0, 0.0, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2));
                         """,
-                        (
-                            id_material,
-                            abs(target_cl2 - ant_cl2),
-                            ant_cl2,
-                            target_cl2,
-                            user_id,
-                            observacion or f"Ajuste manual CL2 desde Rundown TBAR ({fecha})",
-                        ),
+                        (id_material, target_cl2),
                     )
+                    if abs(target_cl2 - ant_cl2) > 0.0001:
+                        cursor.execute(
+                            """
+                            INSERT INTO dbo.movimiento_stock (
+                                id_material, tipo, cantidad, stock_anterior, stock_posterior,
+                                id_usuario, fecha, observacion
+                            )
+                            VALUES (?, 'ajuste_manual', ?, ?, ?, ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2), ?);
+                            """,
+                            (
+                                id_material,
+                                abs(target_cl2 - ant_cl2),
+                                ant_cl2,
+                                target_cl2,
+                                user_id,
+                                observacion or f"Ajuste manual CL2 desde Rundown TBAR ({fecha})",
+                            ),
+                        )
 
-            if target_planta is not None:
-                cursor.execute(
-                    """
-                    MERGE dbo.stock_deposito AS target
-                    USING (SELECT ? AS id_material, ? AS stock_planta) AS source
-                    ON (target.id_material = source.id_material)
-                    WHEN MATCHED THEN
-                        UPDATE SET stock_planta = source.stock_planta, fecha_actualizacion = SYSUTCDATETIME()
-                    WHEN NOT MATCHED THEN
-                        INSERT (id_material, stock_actual, stock_planta, stock_warehouse, fecha_actualizacion)
-                        VALUES (source.id_material, 0.0, source.stock_planta, 0.0, SYSUTCDATETIME());
-                    """,
-                    (id_material, target_planta),
-                )
-                if abs(target_planta - ant_planta) > 0.0001:
+                if target_planta is not None:
                     cursor.execute(
                         """
-                        INSERT INTO dbo.movimiento_stock (
-                            id_material, tipo, cantidad, stock_anterior, stock_posterior,
-                            id_usuario, fecha, observacion
-                        )
-                        VALUES (?, 'ajuste_manual', ?, ?, ?, ?, SYSUTCDATETIME(), ?);
+                        MERGE dbo.stock_deposito AS target
+                        USING (SELECT ? AS id_material, ? AS stock_planta) AS source
+                        ON (target.id_material = source.id_material)
+                        WHEN MATCHED THEN
+                            UPDATE SET stock_planta = source.stock_planta, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
+                        WHEN NOT MATCHED THEN
+                            INSERT (id_material, stock_actual, stock_planta, stock_warehouse, fecha_actualizacion)
+                            VALUES (source.id_material, 0.0, source.stock_planta, 0.0, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2));
                         """,
-                        (
-                            id_material,
-                            abs(target_planta - ant_planta),
-                            ant_planta,
-                            target_planta,
-                            user_id,
-                            observacion or f"Ajuste manual Planta desde Rundown ({fecha})",
-                        ),
+                        (id_material, target_planta),
                     )
+                    if abs(target_planta - ant_planta) > 0.0001:
+                        cursor.execute(
+                            """
+                            INSERT INTO dbo.movimiento_stock (
+                                id_material, tipo, cantidad, stock_anterior, stock_posterior,
+                                id_usuario, fecha, observacion
+                            )
+                            VALUES (?, 'ajuste_manual', ?, ?, ?, ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2), ?);
+                            """,
+                            (
+                                id_material,
+                                abs(target_planta - ant_planta),
+                                ant_planta,
+                                target_planta,
+                                user_id,
+                                observacion or f"Ajuste manual Planta desde Rundown ({fecha})",
+                            ),
+                        )
 
+            self._auditoria.registrar_evento(
+                "stock",
+                id_material,
+                "ajuste",
+                id_usuario,
+                construir_detalle({
+                    "fecha": fecha,
+                    "tipo_stock": tipo_evento_stock,
+                    "valor_anterior": valor_anterior_ajuste,
+                    "valor_nuevo": dict(valores_a_guardar)[tipo_evento_stock],
+                    "observacion": observacion,
+                }),
+                cursor=cursor,
+            )
             conn.commit()
             return True
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             cursor.close()
             conn.close()
 
     def delete_stock_ajuste(
-        self, id_parametro: int, fecha: date, tipo_stock: str = "total"
+        self, id_parametro: int, fecha: date, tipo_stock: str = "total",
+        id_usuario: Optional[int] = None,
     ) -> bool:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
@@ -962,14 +1038,59 @@ class RundownRepository:
             cursor.execute(
                 """
                 DELETE FROM dbo.rundown_stock_ajuste
-                WHERE id_parametro = ? AND fecha = ?
+                OUTPUT DELETED.id_material, CAST(DELETED.stock_ajustado AS FLOAT)
+                WHERE id_parametro = ? AND fecha = ? AND tipo_stock = ?
                 """,
-                (id_parametro, fecha),
+                (id_parametro, fecha, tipo_stock),
             )
-            affected = cursor.rowcount
+            borrado = cursor.fetchall()
+            affected = len(borrado)
 
+            cursor.execute(
+                "SELECT fecha_stock_inicial FROM dbo.rundown_parametro_material WHERE id_parametro = ?",
+                (id_parametro,),
+            )
+            row = cursor.fetchone()
+            if row and row[0] is not None and row[0] == fecha:
+                cursor.execute(
+                    """
+                    SELECT tipo_stock, CAST(stock_ajustado AS FLOAT)
+                    FROM dbo.rundown_stock_ajuste
+                    WHERE id_parametro = ? AND fecha = ?
+                    """,
+                    (id_parametro, fecha),
+                )
+                restantes = {str(r[0]): float(r[1]) for r in cursor.fetchall()}
+                restaurar = base_a_restaurar(tipo_stock, restantes)
+                if "planta" in restaurar:
+                    cursor.execute(
+                        "UPDATE dbo.rundown_parametro_material SET stock_inicial_planta = ? WHERE id_parametro = ?",
+                        (restaurar["planta"], id_parametro),
+                    )
+                if "total" in restaurar:
+                    cursor.execute(
+                        "UPDATE dbo.rundown_parametro_material SET stock_inicial_total = ?, stock_inicial_referencia = ? WHERE id_parametro = ?",
+                        (restaurar["total"], restaurar["total"], id_parametro),
+                    )
+
+            for fila_borrada in borrado:
+                self._auditoria.registrar_evento(
+                    "stock",
+                    str(fila_borrada[0]),
+                    "anulacion",
+                    id_usuario,
+                    construir_detalle({
+                        "fecha": fecha,
+                        "tipo_stock": tipo_stock,
+                        "valor": float(fila_borrada[1]) if fila_borrada[1] is not None else None,
+                    }),
+                    cursor=cursor,
+                )
             conn.commit()
             return affected > 0
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             cursor.close()
             conn.close()
@@ -1002,53 +1123,113 @@ class RundownRepository:
         fecha_origen: Optional[date] = None,
         estado: str = "planificado",
         destino: str = "total",
+        factura_origen: Optional[str] = None,
+        id_usuario: Optional[int] = None,
+        solo_mover: bool = False,
     ) -> bool:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
-            if fecha_origen and fecha_origen != fecha_eta:
-                cursor.execute(
-                    """
-                    DELETE FROM dbo.rundown_transito_arribo
-                    WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND tipo_via = ? AND destino = ?
-                    """,
-                    (id_proveedor, id_material, fecha_origen, tipo_via, destino),
-                )
-                if cursor.rowcount == 0:
-                    cursor.execute(
-                        """
-                        DELETE FROM dbo.rundown_transito_arribo
-                        WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND destino = ?
-                        """,
-                        (id_proveedor, id_material, fecha_origen, destino),
-                    )
+            borrados: List[Tuple[str, float, str]] = []
+            filas_borradas: List[Dict[str, Any]] = []
+            anterior: Optional[Tuple[str, float, str]] = None
+            factura_clave = clave_factura(factura_numero)
+            factura_busqueda = clave_busqueda_factura(factura_numero, factura_origen)
 
-            if cantidad == 0:
+            def borrar(where: str, params: Tuple[Any, ...]) -> int:
                 cursor.execute(
-                    """
+                    f"""
                     DELETE FROM dbo.rundown_transito_arribo
-                    WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND tipo_via = ? AND destino = ?
+                    OUTPUT DELETED.estado, CAST(DELETED.cantidad AS FLOAT), DELETED.tipo_via, DELETED.id_transito,
+                           DELETED.fecha_eta, DELETED.factura_numero
+                    WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND destino = ?
+                      AND {PREDICADO_FACTURA}{where}
                     """,
-                    (id_proveedor, id_material, fecha_eta, tipo_via, destino),
+                    params,
                 )
-                if cursor.rowcount == 0:
-                    cursor.execute(
-                        """
-                        DELETE FROM dbo.rundown_transito_arribo
-                        WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND destino = ?
-                        """,
-                        (id_proveedor, id_material, fecha_eta, destino),
+                filas = cursor.fetchall()
+                borrados.extend((str(f[0]), float(f[1] or 0.0), str(f[2])) for f in filas)
+                filas_borradas.extend(
+                    {
+                        "id": int(f[3]), "fecha": f[4], "cantidad": float(f[1] or 0.0),
+                        "estado": str(f[0]), "factura": str(f[5]) if f[5] else None,
+                    }
+                    for f in filas
+                )
+                return len(filas)
+
+            def borrar_por_via_o_dia(fecha: date) -> None:
+                base = (id_proveedor, id_material, fecha, destino, factura_busqueda)
+                if borrar(" AND tipo_via = ?", (*base, tipo_via)) == 0:
+                    borrar("", base)
+
+            mover = fecha_origen is not None and fecha_origen != fecha_eta
+            if mover and not solo_mover:
+                try:
+                    self._arrastrar_arribos(
+                        cursor, id_proveedor, id_material, fecha_origen, fecha_eta, tipo_via, destino,
+                        factura_busqueda, id_usuario,
                     )
-            else:
-                cursor.execute(
-                    """
-                    SELECT id_transito FROM dbo.rundown_transito_arribo
-                    WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND tipo_via = ? AND destino = ?
-                    """,
-                    (id_proveedor, id_material, fecha_eta, tipo_via, destino),
+                except ValueError:
+                    pass
+
+            if mover and solo_mover:
+                delta = self._arrastrar_arribos(
+                    cursor, id_proveedor, id_material, fecha_origen, fecha_eta, tipo_via, destino,
+                    factura_busqueda, id_usuario,
                 )
-                row = cursor.fetchone()
-                if row:
+            elif cantidad == 0:
+                borrar_por_via_o_dia(fecha_eta)
+                for tipo_evento, id_entidad, campos in eventos_upsert_arribo(
+                    id_material, fecha_eta, fecha_origen, tipo_via, 0.0, factura_clave or None,
+                    estado, None, None, filas_borradas,
+                ):
+                    self._auditoria.registrar_evento(
+                        "arribo", id_entidad, tipo_evento, id_usuario, construir_detalle(campos), cursor=cursor
+                    )
+                delta = delta_confirmado(borrados, None, "planificado", 0.0, tipo_via)
+            else:
+                def leer_existentes(factura: str) -> Dict[int, Tuple[str, float, str]]:
+                    cursor.execute(
+                        f"""
+                        SELECT id_transito, estado, CAST(cantidad AS FLOAT), tipo_via FROM dbo.rundown_transito_arribo
+                        WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND tipo_via = ? AND destino = ?
+                          AND {PREDICADO_FACTURA}
+                        """,
+                        (id_proveedor, id_material, fecha_eta, tipo_via, destino, factura),
+                    )
+                    return {int(r[0]): (str(r[1]), float(r[2] or 0.0), str(r[3])) for r in cursor.fetchall()}
+
+                existentes = leer_existentes(factura_busqueda)
+                fusion_destino: Dict[int, Tuple[str, float, str]] = {}
+                if factura_busqueda != factura_clave:
+                    fusion_destino = leer_existentes(factura_clave)
+                if fusion_destino:
+                    if any(fila[0] != estado for fila in fusion_destino.values()):
+                        raise ValueError(f"No se puede unir con la factura {factura_clave or 'S/F'}: tiene otro estado")
+                    for id_origen, fila_origen in existentes.items():
+                        cursor.execute("DELETE FROM dbo.rundown_transito_arribo WHERE id_transito = ?", (id_origen,))
+                        borrados.append(fila_origen)
+                        filas_borradas.append({
+                            "id": id_origen, "fecha": fecha_eta, "cantidad": fila_origen[1],
+                            "estado": fila_origen[0], "factura": factura_busqueda or None,
+                        })
+                    existentes = fusion_destino
+                id_destino, ids_sobrantes = elegir_filas_arribo(
+                    [(i, v[0]) for i, v in existentes.items()], estado
+                )
+                for id_sobrante in ids_sobrantes:
+                    cursor.execute(
+                        "DELETE FROM dbo.rundown_transito_arribo WHERE id_transito = ?", (id_sobrante,)
+                    )
+                    borrados.append(existentes[id_sobrante])
+                    filas_borradas.append({
+                        "id": id_sobrante, "fecha": fecha_eta, "cantidad": existentes[id_sobrante][1],
+                        "estado": existentes[id_sobrante][0], "factura": factura_clave or None,
+                    })
+                if id_destino is not None:
+                    cantidad = cantidad_en_destino(cantidad, existentes[id_destino], estado, bool(fusion_destino))
+                    anterior = existentes[id_destino]
                     cursor.execute(
                         """
                         UPDATE dbo.rundown_transito_arribo
@@ -1059,22 +1240,123 @@ class RundownRepository:
                             estado = ?
                         WHERE id_transito = ?
                         """,
-                        (cantidad, po_numero, factura_numero, observacion, estado, row[0]),
+                        (cantidad, po_numero, factura_clave or None, observacion, estado, id_destino),
                     )
+                    id_evento_destino = id_destino
                 else:
                     cursor.execute(
                         """
                         INSERT INTO dbo.rundown_transito_arribo
                         (id_proveedor, id_material, fecha_eta, tipo_via, po_numero, factura_numero, cantidad, observacion, estado, destino)
+                        OUTPUT INSERTED.id_transito
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (id_proveedor, id_material, fecha_eta, tipo_via, po_numero, factura_numero, cantidad, observacion, estado, destino),
+                        (id_proveedor, id_material, fecha_eta, tipo_via, po_numero, factura_clave or None, cantidad, observacion, estado, destino),
                     )
+                    id_evento_destino = int(cursor.fetchone()[0])
+                for tipo_evento, id_entidad, campos in eventos_upsert_arribo(
+                    id_material, fecha_eta, fecha_origen, tipo_via, cantidad, factura_clave or None,
+                    estado, str(id_evento_destino), anterior[1] if anterior else None, filas_borradas,
+                ):
+                    self._auditoria.registrar_evento(
+                        "arribo", id_entidad, tipo_evento, id_usuario, construir_detalle(campos), cursor=cursor
+                    )
+                delta = delta_confirmado(borrados, anterior, estado, cantidad, tipo_via)
+
+            if destino == "total" and delta != 0:
+                cursor.execute(
+                    "SELECT ISNULL(deposito_en_planta, 0) FROM dbo.proveedor WHERE id_proveedor = ?",
+                    (id_proveedor,),
+                )
+                p_row = cursor.fetchone()
+                cursor.execute("SELECT TOP 1 id_usuario FROM dbo.usuario WHERE activo = 1 ORDER BY id_usuario ASC")
+                u_row = cursor.fetchone()
+                aplicar_ingreso_confirmado(
+                    cursor,
+                    id_material,
+                    delta,
+                    bool(p_row[0]) if p_row else False,
+                    int(u_row[0]) if u_row else 1,
+                    f"Arribo confirmado desde Rundown | {fecha_eta.isoformat()} | PO {po_numero or 'S/P'} | Factura {factura_numero or 'S/F'}",
+                )
             conn.commit()
             return True
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             cursor.close()
             conn.close()
+
+    def _arrastrar_arribos(
+        self,
+        cursor: pyodbc.Cursor,
+        id_proveedor: int,
+        id_material: str,
+        fecha_origen: date,
+        fecha_eta: date,
+        tipo_via: str,
+        destino: str,
+        factura: str,
+        id_usuario: Optional[int],
+    ) -> float:
+        def leer(fecha: date, via: Optional[str]) -> List[FilaArribo]:
+            filtro_via = " AND tipo_via = ?" if via is not None else ""
+            params: Tuple[Any, ...] = (id_proveedor, id_material, fecha, destino, factura)
+            cursor.execute(
+                f"""
+                SELECT id_transito, fecha_eta, tipo_via, estado, CAST(cantidad AS FLOAT)
+                FROM dbo.rundown_transito_arribo WITH (UPDLOCK, HOLDLOCK)
+                WHERE id_proveedor = ? AND id_material = ? AND fecha_eta = ? AND destino = ?
+                  AND {PREDICADO_FACTURA}{filtro_via}
+                ORDER BY id_transito
+                """,
+                (*params, via) if via is not None else params,
+            )
+            return [
+                FilaArribo(int(r[0]), r[1], str(r[2]), str(r[3]), float(r[4] or 0.0))
+                for r in cursor.fetchall()
+            ]
+
+        origen = leer(fecha_origen, tipo_via) or leer(fecha_origen, None)
+        if not origen:
+            raise ValueError("No se encontró el arribo a mover: actualizar la pantalla")
+        destino_filas = leer(fecha_eta, None)
+        movimiento = planificar_arrastre(origen, destino_filas)
+
+        for id_origen, _ in movimiento.absorbidos:
+            cursor.execute("DELETE FROM dbo.rundown_transito_arribo WHERE id_transito = ?", (id_origen,))
+        for id_reubicado in movimiento.reubicados:
+            cursor.execute(
+                "UPDATE dbo.rundown_transito_arribo SET fecha_eta = ? WHERE id_transito = ?",
+                (fecha_eta, id_reubicado),
+            )
+        for id_fila, cantidad_final in movimiento.cantidades.items():
+            cursor.execute(
+                "UPDATE dbo.rundown_transito_arribo SET cantidad = ? WHERE id_transito = ?",
+                (cantidad_final, id_fila),
+            )
+
+        resultado = filas_tras_arrastre(origen, destino_filas, movimiento, fecha_eta)
+        por_id = {f.id: f for f in resultado}
+        destinos_de: Dict[int, int] = {id_o: id_d for id_o, id_d in movimiento.absorbidos}
+        destinos_de.update({id_r: id_r for id_r in movimiento.reubicados})
+        for id_destino in dict.fromkeys(destinos_de[f.id] for f in origen):
+            fila_destino = por_id[id_destino]
+            movidas = [f for f in origen if destinos_de[f.id] == id_destino]
+            for tipo_evento, id_entidad, campos in eventos_upsert_arribo(
+                id_material, fecha_eta, fecha_origen, fila_destino.tipo_via, fila_destino.cantidad,
+                factura or None, fila_destino.estado, str(id_destino), None,
+                [
+                    {"id": f.id, "fecha": f.fecha, "cantidad": f.cantidad, "estado": f.estado, "factura": factura or None}
+                    for f in movidas
+                ],
+            ):
+                self._auditoria.registrar_evento(
+                    "arribo", id_entidad, tipo_evento, id_usuario, construir_detalle(campos), cursor=cursor
+                )
+
+        return efecto_stock_filas(resultado) - efecto_stock_filas([*origen, *destino_filas])
 
     def get_secciones_con_proveedores(self) -> List[Dict[str, Any]]:
         conn: pyodbc.Connection = self._get_connection()
@@ -1090,7 +1372,8 @@ class RundownRepository:
                        ISNULL(p.deposito_en_planta, 0) AS deposito_en_planta,
                        ISNULL(p.doh_sugerido_planta, 1.0) AS doh_sugerido_planta
                 FROM dbo.rundown_seccion s
-                LEFT JOIN dbo.proveedor p ON s.id_seccion = p.id_seccion
+                LEFT JOIN dbo.proveedor_seccion ps ON ps.id_seccion = s.id_seccion
+                LEFT JOIN dbo.proveedor p ON p.id_proveedor = ps.id_proveedor
                 LEFT JOIN (
                     SELECT id_proveedor, COUNT(*) AS cant_params
                     FROM dbo.rundown_parametro_material
@@ -1160,21 +1443,99 @@ class RundownRepository:
         pais: Optional[str],
         deposito_en_planta: bool = False,
         doh_sugerido_planta: float = 1.0,
+        dias_alerta_rojo: float = 5.0,
+        dias_alerta_amarillo: float = 15.0,
+        secciones: Optional[List[int]] = None,
     ) -> int:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
             cursor.execute(
                 """
-                INSERT INTO dbo.proveedor (codigo_proveedor, nombre, pais, activo, id_seccion, deposito_en_planta, doh_sugerido_planta)
+                INSERT INTO dbo.proveedor (
+                    codigo_proveedor, nombre, pais, activo, id_seccion, deposito_en_planta,
+                    doh_sugerido_planta, dias_alerta_rojo, dias_alerta_amarillo
+                )
                 OUTPUT INSERTED.id_proveedor
-                VALUES (?, ?, ?, 1, ?, ?, ?)
+                VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)
                 """,
-                (codigo_proveedor.strip().upper(), nombre.strip(), pais, id_seccion, 1 if deposito_en_planta else 0, doh_sugerido_planta),
+                (
+                    codigo_proveedor.strip().upper(), nombre.strip(), pais, id_seccion,
+                    1 if deposito_en_planta else 0, doh_sugerido_planta, dias_alerta_rojo, dias_alerta_amarillo,
+                ),
             )
             new_id = int(cursor.fetchone()[0])
+            lineas = secciones if secciones is not None else ([id_seccion] if id_seccion else [])
+            self._reemplazar_secciones_proveedor(cursor, new_id, lineas)
             conn.commit()
             return new_id
+        finally:
+            cursor.close()
+            conn.close()
+
+    @staticmethod
+    def _reemplazar_secciones_proveedor(cursor: Any, id_proveedor: int, secciones: List[int]) -> None:
+        cursor.execute("DELETE FROM dbo.proveedor_seccion WHERE id_proveedor = ?", (id_proveedor,))
+        unicas = list(dict.fromkeys(s for s in secciones if s and s > 0))
+        if unicas:
+            cursor.executemany(
+                "INSERT INTO dbo.proveedor_seccion (id_proveedor, id_seccion) VALUES (?, ?)",
+                [(id_proveedor, s) for s in unicas],
+            )
+            cursor.execute("UPDATE dbo.proveedor SET id_seccion = ? WHERE id_proveedor = ?", (unicas[0], id_proveedor))
+        else:
+            cursor.execute("UPDATE dbo.proveedor SET id_seccion = NULL WHERE id_proveedor = ?", (id_proveedor,))
+        cursor.execute(
+            """
+            UPDATE rpm SET id_seccion = NULL
+            FROM dbo.rundown_parametro_material rpm
+            WHERE rpm.id_proveedor = ? AND rpm.id_seccion IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM dbo.proveedor_seccion ps
+                  WHERE ps.id_proveedor = rpm.id_proveedor AND ps.id_seccion = rpm.id_seccion
+              )
+            """,
+            (id_proveedor,),
+        )
+
+    def list_proveedores_admin(self) -> List[Dict[str, Any]]:
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                """
+                SELECT p.id_proveedor, ISNULL(p.codigo_proveedor, ''), p.nombre, p.pais,
+                       (SELECT STRING_AGG(CAST(ps.id_seccion AS VARCHAR(10)), ',') WITHIN GROUP (ORDER BY s.orden, s.nombre)
+                        FROM dbo.proveedor_seccion ps INNER JOIN dbo.rundown_seccion s ON s.id_seccion = ps.id_seccion
+                        WHERE ps.id_proveedor = p.id_proveedor),
+                       (SELECT STRING_AGG(s.nombre, '|') WITHIN GROUP (ORDER BY s.orden, s.nombre)
+                        FROM dbo.proveedor_seccion ps INNER JOIN dbo.rundown_seccion s ON s.id_seccion = ps.id_seccion
+                        WHERE ps.id_proveedor = p.id_proveedor),
+                       p.activo, ISNULL(p.dias_alerta_rojo, 5.0), ISNULL(p.dias_alerta_amarillo, 15.0),
+                       ISNULL(p.deposito_en_planta, 0), ISNULL(p.doh_sugerido_planta, 1.0),
+                       (SELECT COUNT(*) FROM dbo.rundown_parametro_material rpm
+                        WHERE rpm.id_proveedor = p.id_proveedor AND rpm.activo = 1)
+                FROM dbo.proveedor p
+                ORDER BY p.activo DESC, p.nombre
+                """
+            )
+            return [
+                {
+                    "id_proveedor": int(r[0]),
+                    "codigo_proveedor": str(r[1]),
+                    "nombre": str(r[2]),
+                    "pais": str(r[3]) if r[3] else None,
+                    "secciones": [int(x) for x in str(r[4]).split(",")] if r[4] else [],
+                    "nombres_secciones": str(r[5]).split("|") if r[5] else [],
+                    "activo": bool(r[6]),
+                    "dias_alerta_rojo": float(r[7]),
+                    "dias_alerta_amarillo": float(r[8]),
+                    "deposito_en_planta": bool(r[9]),
+                    "doh_sugerido_planta": float(r[10]),
+                    "materiales_activos": int(r[11] or 0),
+                }
+                for r in cursor.fetchall()
+            ]
         finally:
             cursor.close()
             conn.close()
@@ -1189,18 +1550,34 @@ class RundownRepository:
         dias_alerta_amarillo: Optional[float] = None,
         deposito_en_planta: Optional[bool] = None,
         doh_sugerido_planta: Optional[float] = None,
+        pais: Optional[str] = None,
+        secciones: Optional[List[int]] = None,
     ) -> bool:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
+            cursor.execute(
+                "SELECT ISNULL(deposito_en_planta, 0) FROM dbo.proveedor WITH (UPDLOCK) WHERE id_proveedor = ?",
+                (id_proveedor,),
+            )
+            fila_actual = cursor.fetchone()
+            pasa_a_deposito_planta = bool(deposito_en_planta) and fila_actual is not None and not bool(fila_actual[0])
             updates: List[str] = []
             params: List[Any] = []
             if nombre is not None:
                 updates.append("nombre = ?")
                 params.append(nombre.strip())
-            if id_seccion is not None:
+            if pais is not None:
+                updates.append("pais = ?")
+                params.append(pais.strip() or None)
+            lineas: Optional[List[int]] = None
+            if secciones is not None:
+                lineas = [s for s in secciones if s > 0]
+            elif id_seccion is not None:
+                lineas = [id_seccion] if id_seccion > 0 else []
+            if lineas is not None:
                 updates.append("id_seccion = ?")
-                params.append(id_seccion if id_seccion > 0 else None)
+                params.append(lineas[0] if lineas else None)
             if activo is not None:
                 updates.append("activo = ?")
                 params.append(1 if activo else 0)
@@ -1220,12 +1597,15 @@ class RundownRepository:
             if not updates:
                 return False
 
+            if lineas is not None:
+                self._reemplazar_secciones_proveedor(cursor, id_proveedor, lineas)
+
             params.append(id_proveedor)
             sql = f"UPDATE dbo.proveedor SET {', '.join(updates)} WHERE id_proveedor = ?"
             cursor.execute(sql, params)
             affected = cursor.rowcount
 
-            if deposito_en_planta:
+            if pasa_a_deposito_planta:
                 cursor.execute(
                     """
                     UPDATE dbo.rundown_parametro_material
@@ -1252,10 +1632,10 @@ class RundownRepository:
                     ) AS source
                     ON (target.id_material = source.id_material)
                     WHEN MATCHED THEN
-                        UPDATE SET stock_actual = 0.0, fecha_actualizacion = SYSUTCDATETIME()
+                        UPDATE SET stock_actual = 0.0, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                     WHEN NOT MATCHED THEN
                         INSERT (id_material, stock_actual, fecha_actualizacion)
-                        VALUES (source.id_material, 0.0, SYSUTCDATETIME());
+                        VALUES (source.id_material, 0.0, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2));
                     """,
                     (id_proveedor, id_proveedor, id_proveedor),
                 )
@@ -1267,56 +1647,43 @@ class RundownRepository:
             conn.close()
 
     def _get_fecha_inicio_firme_cursor(self, cursor: pyodbc.Cursor) -> date:
-        from app.core.time import get_argentina_today
-        today = get_argentina_today()
+        hoy = get_argentina_today()
+        return date(hoy.year, hoy.month, 1)
 
-        cursor.execute(
-            """
-            SELECT COUNT(*)
-            FROM dbo.produccion_planificada
-            WHERE YEAR(fecha) = ? AND MONTH(fecha) = ?
-            """,
-            (today.year, today.month),
-        )
-        r = cursor.fetchone()
-        if r and int(r[0]) > 0:
-            return date(today.year, today.month, 1)
-
-        cursor.execute(
-            """
-            SELECT TOP 1 YEAR(fecha) AS anio, MONTH(fecha) AS mes
-            FROM dbo.produccion_planificada
-            GROUP BY YEAR(fecha), MONTH(fecha)
-            ORDER BY YEAR(fecha) DESC, MONTH(fecha) DESC
-            """
-        )
-        f_row = cursor.fetchone()
-        if f_row:
-            return date(int(f_row[0]), int(f_row[1]), 1)
-        return date(today.year, today.month, 1)
-
-    def get_fecha_inicio_firme(self) -> date:
-        conn = self._get_connection()
+    def get_meses_con_detalle_diario(self) -> Set[Tuple[int, int]]:
+        conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
-            return self._get_fecha_inicio_firme_cursor(cursor)
+            return self._meses_con_detalle_diario_cursor(cursor)
         finally:
             cursor.close()
             conn.close()
+
+    @staticmethod
+    def _meses_con_detalle_diario_cursor(cursor: pyodbc.Cursor) -> Set[Tuple[int, int]]:
+        cursor.execute("SELECT anio, mes FROM dbo.plan_mes_diario")
+        return {(int(r[0]), int(r[1])) for r in cursor.fetchall()}
 
     def get_meses_disponibles(self) -> List[Dict[str, Any]]:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
-            d_firme = self._get_fecha_inicio_firme_cursor(cursor)
-            firme_tuple = (d_firme.year, d_firme.month)
+            hoy = get_argentina_today()
+            actual = (hoy.year, hoy.month)
+            con_detalle = self._meses_con_detalle_diario_cursor(cursor)
+
+            def _tiene_detalle(anio: int, mes: int) -> bool:
+                return (anio, mes) in con_detalle or (anio, mes) <= actual
 
             cursor.execute(
-                """
-                SELECT YEAR(fecha) AS anio, MONTH(fecha) AS mes, COUNT(DISTINCT fecha) AS cant_dias, SUM(cantidad_planificada) AS total_volumen
-                FROM dbo.produccion_planificada
-                GROUP BY YEAR(fecha), MONTH(fecha)
-                ORDER BY YEAR(fecha), MONTH(fecha)
+                f"""
+                SELECT YEAR(pp.fecha) AS anio, MONTH(pp.fecha) AS mes, COUNT(DISTINCT pp.fecha) AS cant_dias,
+                       SUM(pp.cantidad_planificada) AS total_volumen,
+                       SUM(CASE WHEN {_NO_SEMANAL} THEN 1 ELSE 0 END) AS filas_no_semanales
+                FROM dbo.produccion_planificada pp
+                LEFT JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
+                GROUP BY YEAR(pp.fecha), MONTH(pp.fecha)
+                ORDER BY YEAR(pp.fecha), MONTH(pp.fecha)
                 """
             )
             meses_nombres = (
@@ -1324,34 +1691,34 @@ class RundownRepository:
                 "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"
             )
             result_map: Dict[Tuple[int, int], Dict[str, Any]] = {}
+            filas_no_semanales: Dict[Tuple[int, int], int] = {}
             for r in cursor.fetchall():
                 anio = int(r[0])
                 mes = int(r[1])
-                cant_dias = int(r[2])
-                volumen = float(r[3] or 0.0)
+                filas_no_semanales[(anio, mes)] = int(r[4] or 0)
 
-                is_current_firme = (firme_tuple is not None and (anio, mes) == firme_tuple)
-                is_finalizado = (firme_tuple is not None and (anio, mes) < firme_tuple)
-                periodo = f"{anio:04d}-{mes:02d}"
+                es_firme = (anio, mes) == actual
+                es_finalizado = (anio, mes) < actual
                 nombre = meses_nombres[mes] if 1 <= mes <= 12 else str(mes)
-                if is_current_firme:
+                if es_firme:
                     label = f"{nombre} {anio} (En Firme)"
-                elif is_finalizado:
+                elif es_finalizado:
                     label = f"{nombre} {anio} (Finalizado)"
                 else:
                     label = f"{nombre} {anio}"
 
                 result_map[(anio, mes)] = {
-                    "periodo": periodo,
+                    "periodo": f"{anio:04d}-{mes:02d}",
                     "anio": anio,
                     "mes": mes,
-                    "cant_dias_datos": cant_dias,
-                    "total_volumen": volumen,
-                    "es_firme": is_current_firme,
-                    "es_finalizado": is_finalizado,
+                    "cant_dias_datos": int(r[2]),
+                    "total_volumen": float(r[3] or 0.0),
+                    "es_firme": es_firme,
+                    "es_finalizado": es_finalizado,
                     "es_proyectado_manual": False,
                     "periodo_copia": None,
                     "label": label,
+                    "tiene_detalle_diario": _tiene_detalle(anio, mes),
                 }
 
             cursor.execute(
@@ -1366,9 +1733,8 @@ class RundownRepository:
                 p_anio = int(r[1])
                 p_mes = int(r[2])
                 p_copia = str(r[3])
-                periodo = f"{p_anio:04d}-{p_mes:02d}"
 
-                if (p_anio, p_mes) in result_map:
+                if filas_no_semanales.get((p_anio, p_mes), 0) > 0:
                     continue
 
                 try:
@@ -1380,22 +1746,38 @@ class RundownRepository:
                     c_volumen = 0.0
 
                 nombre = meses_nombres[p_mes] if 1 <= p_mes <= 12 else str(p_mes)
-                label = f"{nombre} {p_anio} (Proy. de {c_nom})"
-
+                existente = result_map.get((p_anio, p_mes))
                 result_map[(p_anio, p_mes)] = {
-                    "periodo": periodo,
+                    "periodo": f"{p_anio:04d}-{p_mes:02d}",
                     "anio": p_anio,
                     "mes": p_mes,
-                    "cant_dias_datos": 0,
+                    "cant_dias_datos": existente["cant_dias_datos"] if existente else 0,
                     "total_volumen": c_volumen,
-                    "es_firme": False,
+                    "es_firme": (p_anio, p_mes) == actual,
+                    "es_finalizado": (p_anio, p_mes) < actual,
                     "es_proyectado_manual": True,
                     "periodo_copia": p_copia,
-                    "label": label,
+                    "label": f"{nombre} {p_anio} (Proy. de {c_nom})",
+                    "tiene_detalle_diario": _tiene_detalle(p_anio, p_mes),
                 }
 
-            sorted_keys = sorted(result_map.keys())
-            return [result_map[k] for k in sorted_keys]
+            if actual not in result_map:
+                nombre = meses_nombres[actual[1]]
+                result_map[actual] = {
+                    "periodo": f"{actual[0]:04d}-{actual[1]:02d}",
+                    "anio": actual[0],
+                    "mes": actual[1],
+                    "cant_dias_datos": 0,
+                    "total_volumen": 0.0,
+                    "es_firme": True,
+                    "es_finalizado": False,
+                    "es_proyectado_manual": False,
+                    "periodo_copia": None,
+                    "label": f"{nombre} {actual[0]} (En Firme)",
+                    "tiene_detalle_diario": True,
+                }
+
+            return [result_map[k] for k in sorted(result_map.keys())]
         finally:
             cursor.close()
             conn.close()
@@ -1437,7 +1819,7 @@ class RundownRepository:
                     USING (SELECT ? AS fecha) AS source
                     ON (target.fecha = source.fecha)
                     WHEN MATCHED THEN
-                        UPDATE SET es_laboral = ?, observacion = ?, fecha_actualizacion = SYSUTCDATETIME()
+                        UPDATE SET es_laboral = ?, observacion = ?, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                     WHEN NOT MATCHED THEN
                         INSERT (fecha, es_laboral, observacion) VALUES (?, ?, ?);
                     """,
@@ -1454,12 +1836,24 @@ class RundownRepository:
         anio: int,
         mes: int,
         dias: List[Tuple[date, bool, Optional[str], float]],
+        id_usuario: Optional[int] = None,
     ) -> bool:
         if not dias:
             return True
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
+            cursor.execute(
+                "SELECT fecha, es_laboral FROM dbo.rundown_calendario_laboral WHERE fecha >= ? AND fecha <= ?",
+                (min(d[0] for d in dias), max(d[0] for d in dias)),
+            )
+            previos = {r[0]: bool(r[1]) for r in cursor.fetchall()}
+            cambios = [
+                f"{f.isoformat()}:{'laboral' if es_lab else 'no_laboral'}"
+                for f, es_lab, _, _ in dias
+                if previos.get(f, f.weekday() < 5) != es_lab
+            ]
+
             for f, es_lab, obs, _ in dias:
                 cursor.execute(
                     """
@@ -1467,148 +1861,270 @@ class RundownRepository:
                     USING (SELECT ? AS fecha) AS source
                     ON (target.fecha = source.fecha)
                     WHEN MATCHED THEN
-                        UPDATE SET es_laboral = ?, observacion = ?, fecha_actualizacion = SYSUTCDATETIME()
+                        UPDATE SET es_laboral = ?, observacion = ?, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                     WHEN NOT MATCHED THEN
                         INSERT (fecha, es_laboral, observacion) VALUES (?, ?, ?);
                     """,
                     (f, 1 if es_lab else 0, obs, f, 1 if es_lab else 0, obs),
                 )
 
+            if cambios:
+                self._auditoria.registrar_evento(
+                    "calendario",
+                    f"{anio}-{mes:02d}",
+                    "calendario",
+                    id_usuario,
+                    construir_detalle({"dias": ",".join(cambios)}),
+                    cursor=cursor,
+                )
+
+            if (anio, mes) not in self._meses_con_detalle_diario_cursor(cursor):
+                conn.commit()
+                return True
+
             cursor.execute(
-                """
+                f"""
                 SELECT DISTINCT fecha
                 FROM dbo.produccion_planificada
-                WHERE YEAR(fecha) = ? AND MONTH(fecha) = ?
+                WHERE {_RANGO_MES}
                 """,
-                (anio, mes),
+                _rango_mes(anio, mes),
             )
             fechas_existentes = {r[0] for r in cursor.fetchall()}
 
             for f, es_lab, _, factor in dias:
-                if not es_lab:
-                    if f in fechas_existentes:
+                if not es_lab or f in fechas_existentes or not fechas_existentes:
+                    continue
+                cursor.execute(
+                    f"""
+                    SELECT
+                        pp.id_producto,
+                        SUM(pp.cantidad_planificada) AS total_cant,
+                        COUNT(DISTINCT pp.fecha) AS cant_dias,
+                        MAX(pp.id_importacion) AS id_imp,
+                        MAX(pp.id_usuario) AS id_usr
+                    FROM dbo.produccion_planificada pp
+                    LEFT JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
+                    WHERE pp.fecha >= DATEFROMPARTS(?, ?, 1)
+                      AND pp.fecha < DATEADD(month, 1, DATEFROMPARTS(?, ?, 1))
+                      AND pp.fecha != ?
+                      AND ISNULL(ia.nombre_archivo, '') NOT LIKE 'Plan Semanal%'
+                    GROUP BY pp.id_producto
+                    """,
+                    (*_rango_mes(anio, mes), f),
+                )
+                prods = cursor.fetchall()
+                eff_factor = factor if (factor and 0 < factor <= 1.0) else 1.0
+                for p_row in prods:
+                    pid = str(p_row[0])
+                    total_c = float(p_row[1] or 0.0)
+                    dias_c = int(p_row[2] or 1)
+                    id_imp = int(p_row[3] or 1)
+                    id_usr = int(p_row[4] or 1)
+                    prom = (total_c / dias_c) if dias_c > 0 else 0.0
+                    nueva_cant = int(round(prom * eff_factor))
+                    if nueva_cant > 0:
                         cursor.execute(
                             """
-                            DELETE FROM dbo.produccion_planificada
-                            WHERE fecha = ?
+                            INSERT INTO dbo.produccion_planificada
+                            (id_producto, fecha, cantidad_planificada, id_importacion, id_usuario, fecha_carga)
+                            VALUES (?, ?, ?, ?, ?, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2))
                             """,
-                            (f,),
+                            (pid, f, nueva_cant, id_imp, id_usr),
                         )
-                else:
-                    if f not in fechas_existentes and len(fechas_existentes) > 0:
-                        cursor.execute(
-                            """
-                            SELECT 
-                                id_producto,
-                                SUM(cantidad_planificada) AS total_cant,
-                                COUNT(DISTINCT fecha) AS cant_dias,
-                                MAX(id_importacion) AS id_imp,
-                                MAX(id_usuario) AS id_usr
-                            FROM dbo.produccion_planificada
-                            WHERE YEAR(fecha) = ? AND MONTH(fecha) = ? AND fecha != ?
-                            GROUP BY id_producto
-                            """,
-                            (anio, mes, f),
-                        )
-                        prods = cursor.fetchall()
-                        eff_factor = factor if (factor and 0 < factor <= 1.0) else 1.0
-                        for p_row in prods:
-                            pid = str(p_row[0])
-                            total_c = float(p_row[1] or 0.0)
-                            dias_c = int(p_row[2] or 1)
-                            id_imp = int(p_row[3] or 1)
-                            id_usr = int(p_row[4] or 1)
-                            prom = (total_c / dias_c) if dias_c > 0 else 0.0
-                            nueva_cant = int(round(prom * eff_factor))
-                            if nueva_cant > 0:
-                                cursor.execute(
-                                    """
-                                    INSERT INTO dbo.produccion_planificada
-                                    (id_producto, fecha, cantidad_planificada, id_importacion, id_usuario, fecha_carga)
-                                    VALUES (?, ?, ?, ?, ?, SYSUTCDATETIME())
-                                    """,
-                                    (pid, f, nueva_cant, id_imp, id_usr),
-                                )
-                        fechas_existentes.add(f)
+                fechas_existentes.add(f)
 
             conn.commit()
             return True
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             cursor.close()
             conn.close()
 
-    def get_produccion_mensual_productos(
-        self, product_ids: List[str], anio: int, mes: int
-    ) -> Dict[str, float]:
-        if not product_ids:
-            return {}
+    @staticmethod
+    def _rangos_sql(meses: List[Tuple[int, int]], columna: str) -> Tuple[str, List[Any]]:
+        condiciones = " OR ".join(
+            f"({columna} >= DATEFROMPARTS(?, ?, 1) AND {columna} < DATEADD(month, 1, DATEFROMPARTS(?, ?, 1)))"
+            for _ in meses
+        )
+        params: List[Any] = [v for anio, mes in meses for v in _rango_mes(anio, mes)]
+        return f"({condiciones})", params
+
+    def _filas_plan(
+        self, cursor: pyodbc.Cursor, product_ids: List[str], meses: List[Tuple[int, int]]
+    ) -> List[Tuple[str, date, float, bool]]:
+        placeholders = ",".join("?" for _ in product_ids)
+        rangos, params_rangos = self._rangos_sql(meses, "pp.fecha")
+        cursor.execute(
+            f"""
+            SELECT pp.id_producto, pp.fecha,
+                   SUM(CAST(pp.cantidad_planificada AS FLOAT)) AS cantidad,
+                   CASE WHEN {_NO_SEMANAL} THEN 0 ELSE 1 END AS es_semanal
+            FROM dbo.produccion_planificada pp
+            LEFT JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
+            WHERE pp.id_producto IN ({placeholders}) AND {rangos}
+            GROUP BY pp.id_producto, pp.fecha, CASE WHEN {_NO_SEMANAL} THEN 0 ELSE 1 END
+            """,
+            list(product_ids) + params_rangos,
+        )
+        return [(str(r[0]), r[1], float(r[2] or 0.0), bool(r[3])) for r in cursor.fetchall()]
+
+    @staticmethod
+    def _copia_como_mes(copia: str) -> Optional[Tuple[int, int]]:
+        try:
+            anio_str, mes_str = copia.split("-")
+            return int(anio_str), int(mes_str)
+        except ValueError:
+            return None
+
+    @classmethod
+    def resolver_mes_raiz(
+        cls,
+        mes: Tuple[int, int],
+        meses_con_datos: Set[Tuple[int, int]],
+        proyecciones: Dict[Tuple[int, int], str],
+        max_depth: int = 10,
+    ) -> Optional[Tuple[int, int]]:
+        visitados: Set[str] = set()
+        actual: Optional[Tuple[int, int]] = mes
+        for _ in range(max_depth):
+            if actual is None:
+                return None
+            if actual in meses_con_datos:
+                return actual
+            copia = proyecciones.get(actual)
+            if not copia or copia in visitados:
+                return None
+            visitados.add(copia)
+            actual = cls._copia_como_mes(copia)
+        return None
+
+    def _meses_raiz(
+        self, cursor: pyodbc.Cursor, meses: List[Tuple[int, int]], hoy: date, max_depth: int = 10
+    ) -> Dict[Tuple[int, int], Tuple[int, int]]:
+        cursor.execute("SELECT anio, mes, periodo_copia FROM dbo.rundown_periodo_proyeccion WHERE activo = 1")
+        proyecciones = {
+            (int(r[0]), int(r[1])): str(r[2]).strip() for r in cursor.fetchall() if r[2]
+        }
+
+        candidatos: Set[Tuple[int, int]] = set()
+        for mes in meses:
+            visitados: Set[str] = set()
+            actual: Optional[Tuple[int, int]] = mes
+            for _ in range(max_depth):
+                if actual is None:
+                    break
+                candidatos.add(actual)
+                copia = proyecciones.get(actual)
+                if not copia or copia in visitados:
+                    break
+                visitados.add(copia)
+                actual = self._copia_como_mes(copia)
+
+        rangos, params_rangos = self._rangos_sql(sorted(candidatos), "pp.fecha")
+        cursor.execute(
+            f"""
+            SELECT DISTINCT YEAR(pp.fecha), MONTH(pp.fecha)
+            FROM dbo.produccion_planificada pp
+            LEFT JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
+            WHERE {_NO_SEMANAL} AND {rangos}
+            """,
+            params_rangos,
+        )
+        meses_con_datos = {(int(r[0]), int(r[1])) for r in cursor.fetchall()}
+
+        resueltos = {m: self.resolver_mes_raiz(m, meses_con_datos, proyecciones, max_depth) for m in meses}
+        if all(r is not None for r in resueltos.values()):
+            return {m: r for m, r in resueltos.items() if r is not None}
+
+        cursor.execute(
+            f"""
+            SELECT TOP 1 YEAR(pp.fecha), MONTH(pp.fecha)
+            FROM dbo.produccion_planificada pp
+            LEFT JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
+            WHERE {_NO_SEMANAL}
+            ORDER BY pp.fecha DESC
+            """
+        )
+        row = cursor.fetchone()
+        respaldo = (int(row[0]), int(row[1])) if row else (hoy.year, hoy.month)
+        return {m: r if r is not None else respaldo for m, r in resueltos.items()}
+
+    def get_plan_rango(
+        self, product_ids: List[str], desde: date, hasta: date
+    ) -> Dict[Tuple[int, int], PlanMes]:
+        meses: List[Tuple[int, int]] = []
+        anio, mes = desde.year, desde.month
+        while (anio, mes) <= (hasta.year, hasta.month):
+            meses.append((anio, mes))
+            anio, mes = (anio + 1, 1) if mes == 12 else (anio, mes + 1)
+
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
-            placeholders = ",".join("?" for _ in product_ids)
-            sql = f"""
-                SELECT id_producto, SUM(cantidad_planificada)
-                FROM dbo.produccion_planificada
-                WHERE id_producto IN ({placeholders}) AND YEAR(fecha) = ? AND MONTH(fecha) = ?
-                GROUP BY id_producto
-            """
-            params: List[Any] = list(product_ids) + [anio, mes]
-            cursor.execute(sql, params)
-            res = {str(r[0]): float(r[1] or 0.0) for r in cursor.fetchall()}
-            if res:
-                return res
+            hoy = get_argentina_today()
+            con_detalle = self._meses_con_detalle_diario_cursor(cursor)
+            detalle = {m: m <= (hoy.year, hoy.month) or m in con_detalle for m in meses}
 
-            root_anio, root_mes = self._resolve_root_production_period(cursor, anio, mes)
-            sql_copia = f"""
-                SELECT id_producto, SUM(cantidad_planificada)
-                FROM dbo.produccion_planificada
-                WHERE id_producto IN ({placeholders}) AND YEAR(fecha) = ? AND MONTH(fecha) = ?
-                GROUP BY id_producto
-            """
-            cursor.execute(sql_copia, list(product_ids) + [root_anio, root_mes])
-            return {str(r[0]): float(r[1] or 0.0) for r in cursor.fetchall()}
+            rangos, params_rangos = self._rangos_sql(meses, "pp.fecha")
+            cursor.execute(
+                f"""
+                SELECT pp.fecha, CASE WHEN {_NO_SEMANAL} THEN 0 ELSE 1 END AS es_semanal
+                FROM dbo.produccion_planificada pp
+                LEFT JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
+                WHERE {rangos}
+                GROUP BY pp.fecha, CASE WHEN {_NO_SEMANAL} THEN 0 ELSE 1 END
+                HAVING SUM(CAST(pp.cantidad_planificada AS FLOAT)) > 0
+                """,
+                params_rangos,
+            )
+            dias_con_plan: Dict[Tuple[int, int], Set[date]] = {m: set() for m in meses}
+            for fecha, es_semanal in cursor.fetchall():
+                clave = (fecha.year, fecha.month)
+                if clave in dias_con_plan and (bool(es_semanal) or detalle[clave]):
+                    dias_con_plan[clave].add(fecha)
+
+            diario: Dict[Tuple[int, int], Dict[str, Dict[date, float]]] = {m: {} for m in meses}
+            volumen: Dict[Tuple[int, int], Dict[str, float]] = {m: {} for m in meses}
+            if product_ids:
+                for producto, fecha, cantidad, es_semanal in self._filas_plan(cursor, product_ids, meses):
+                    clave = (fecha.year, fecha.month)
+                    if not es_semanal:
+                        volumen[clave][producto] = volumen[clave].get(producto, 0.0) + cantidad
+                    if es_semanal or detalle[clave]:
+                        dias = diario[clave].setdefault(producto, {})
+                        dias[fecha] = dias.get(fecha, 0.0) + cantidad
+
+                sin_volumen = [m for m in meses if not volumen[m]]
+                if sin_volumen:
+                    raices = {m: r for m, r in self._meses_raiz(cursor, sin_volumen, hoy).items() if r != m}
+                    if raices:
+                        volumen_raiz: Dict[Tuple[int, int], Dict[str, float]] = {}
+                        filas_raiz = self._filas_plan(cursor, product_ids, sorted(set(raices.values())))
+                        for producto, fecha, cantidad, es_semanal in filas_raiz:
+                            if not es_semanal:
+                                destino = volumen_raiz.setdefault((fecha.year, fecha.month), {})
+                                destino[producto] = destino.get(producto, 0.0) + cantidad
+                        for m, raiz in raices.items():
+                            volumen[m] = dict(volumen_raiz.get(raiz, {}))
+
+            return {
+                m: PlanMes(
+                    diario=diario[m],
+                    volumen=volumen[m],
+                    tiene_detalle_diario=detalle[m],
+                    dias_con_plan=frozenset(dias_con_plan[m]),
+                )
+                for m in meses
+            }
         finally:
             cursor.close()
             conn.close()
 
-    def _resolve_root_production_period(
-        self, cursor: pyodbc.Cursor, anio: int, mes: int, max_depth: int = 10
-    ) -> Tuple[int, int]:
-        visited: set = set()
-        curr_anio, curr_mes = anio, mes
-        for _ in range(max_depth):
-            cursor.execute(
-                "SELECT COUNT(1) FROM dbo.produccion_planificada WHERE YEAR(fecha) = ? AND MONTH(fecha) = ?",
-                (curr_anio, curr_mes),
-            )
-            row = cursor.fetchone()
-            if row and row[0] > 0:
-                return curr_anio, curr_mes
-
-            cursor.execute(
-                "SELECT periodo_copia FROM dbo.rundown_periodo_proyeccion WHERE anio = ? AND mes = ? AND activo = 1",
-                (curr_anio, curr_mes),
-            )
-            p_row = cursor.fetchone()
-            if not p_row or not p_row[0]:
-                break
-
-            copia_str = str(p_row[0]).strip()
-            if copia_str in visited:
-                break
-            visited.add(copia_str)
-            try:
-                curr_anio, curr_mes = [int(x) for x in copia_str.split("-")]
-            except Exception:
-                break
-
-        cursor.execute(
-            "SELECT TOP 1 YEAR(fecha), MONTH(fecha) FROM dbo.produccion_planificada ORDER BY fecha DESC"
-        )
-        latest = cursor.fetchone()
-        if latest:
-            return int(latest[0]), int(latest[1])
-        return 2026, 9
+    def get_plan_mes(self, product_ids: List[str], anio: int, mes: int) -> PlanMes:
+        return self.get_plan_rango(product_ids, date(anio, mes, 1), date(anio, mes, 1))[(anio, mes)]
 
     def search_materiales_catalogo(
         self, query: str, limit: int = 50
@@ -1617,6 +2133,7 @@ class RundownRepository:
         cursor = conn.cursor()
         try:
             term = f"%{query.strip()}%" if query.strip() else "%"
+            compacto = "%" + "".join(c for c in query.strip() if c not in "- ") + "%"
             cursor.execute(
                 """
                 SELECT TOP (?)
@@ -1679,10 +2196,10 @@ class RundownRepository:
                     WHERE id_material = m.id_material AND activo = 1
                     ORDER BY id_parametro DESC
                 ) rpm
-                WHERE m.activo = 1 AND (m.id_material LIKE ? OR m.nombre LIKE ?)
+                WHERE m.activo = 1 AND (m.id_material LIKE ? OR m.nombre LIKE ? OR REPLACE(REPLACE(m.id_material, '-', ''), ' ', '') LIKE ?)
                 ORDER BY m.id_material
                 """,
-                (limit, term, term),
+                (limit, term, term, compacto),
             )
             rows = cursor.fetchall()
             result = []
@@ -1826,14 +2343,31 @@ class RundownRepository:
                        m.stock_inicial_planta, m.stock_inicial_total, m.activo,
                        COUNT(p.id_producto) AS cant_productos,
                        m.doh_sugerido_planta,
-                       ISNULL(m.tipo_empaque, 'pallet') AS tipo_empaque
+                       ISNULL(m.tipo_empaque, 'pallet') AS tipo_empaque,
+                       m.id_seccion,
+                       ef.id_seccion_efectiva
                 FROM dbo.rundown_parametro_material m
                 LEFT JOIN dbo.rundown_parametro_producto p ON m.id_parametro = p.id_parametro
+                OUTER APPLY (
+                    SELECT CASE
+                        WHEN m.id_seccion IS NOT NULL AND EXISTS (
+                            SELECT 1 FROM dbo.proveedor_seccion ps
+                            INNER JOIN dbo.rundown_seccion s ON s.id_seccion = ps.id_seccion
+                            WHERE ps.id_proveedor = m.id_proveedor AND ps.id_seccion = m.id_seccion AND s.activo = 1
+                        ) THEN m.id_seccion
+                        ELSE (
+                            SELECT TOP 1 ps.id_seccion FROM dbo.proveedor_seccion ps
+                            INNER JOIN dbo.rundown_seccion s ON s.id_seccion = ps.id_seccion
+                            WHERE ps.id_proveedor = m.id_proveedor AND s.activo = 1
+                            ORDER BY s.orden, s.nombre
+                        )
+                    END AS id_seccion_efectiva
+                ) ef
                 WHERE m.id_proveedor = ? AND m.activo = 1
                 GROUP BY m.id_parametro, m.id_proveedor, m.id_material, m.descripcion, m.unidad,
                          m.lote_mts, m.scrap_porcentaje, m.factor_conversion, m.categoria_cabina,
                          m.stock_inicial_planta, m.stock_inicial_total, m.activo, m.doh_sugerido_planta,
-                         m.tipo_empaque
+                         m.tipo_empaque, m.id_seccion, ef.id_seccion_efectiva
                 ORDER BY m.id_parametro
                 """,
                 (id_proveedor,),
@@ -1855,6 +2389,8 @@ class RundownRepository:
                     "cant_productos": int(r[12]),
                     "doh_sugerido_planta": float(r[13]) if len(r) > 13 and r[13] is not None else None,
                     "tipo_empaque": str(r[14]) if len(r) > 14 and r[14] else "pallet",
+                    "id_seccion": int(r[15]) if r[15] is not None else None,
+                    "id_seccion_efectiva": int(r[16]) if r[16] is not None else None,
                 }
                 for r in cursor.fetchall()
             ]
@@ -1867,25 +2403,42 @@ class RundownRepository:
     ) -> int:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
+        id_material = data["id_material"]
         try:
             cursor.execute(
-                "SELECT id_parametro FROM dbo.rundown_parametro_material WHERE id_proveedor = ? AND id_material = ?",
-                (id_proveedor, data["id_material"]),
+                """
+                SELECT TOP 1 p.nombre
+                FROM dbo.rundown_parametro_material rpm
+                INNER JOIN dbo.proveedor p ON p.id_proveedor = rpm.id_proveedor
+                WHERE rpm.id_material = ? AND rpm.activo = 1 AND rpm.id_proveedor <> ?
+                """,
+                (id_material, id_proveedor),
             )
-            existing = cursor.fetchone()
-            tipo_empaque = data.get("tipo_empaque") or ("pallet" if data.get("lote_mts", 0) and float(data.get("lote_mts", 0)) > 1 else "unidad")
-
-            horizon_date = self._get_fecha_inicio_firme_cursor(cursor)
+            otro = cursor.fetchone()
+            if otro:
+                raise ValueError(
+                    f"El material {id_material} ya está asignado al proveedor {otro[0]}. "
+                    "Para cambiarlo de proveedor usá Configuración de Materiales."
+                )
 
             cursor.execute(
-                """
-                SELECT 
-                    ISNULL(sd.stock_actual, 0.0) AS stock_cl2,
-                    ISNULL(sd.stock_planta, 0.0) AS stock_planta
-                FROM dbo.stock_deposito sd
-                WHERE sd.id_material = ?
-                """,
-                (data["id_material"],),
+                "SELECT id_parametro FROM dbo.rundown_parametro_material WITH (UPDLOCK, HOLDLOCK) WHERE id_proveedor = ? AND id_material = ?",
+                (id_proveedor, id_material),
+            )
+            existing = cursor.fetchone()
+
+            cursor.execute(
+                "SELECT nombre, unidad, lote_minimo, tipo_empaque, en_cl2 FROM dbo.material WHERE id_material = ?",
+                (id_material,),
+            )
+            material = cursor.fetchone()
+
+            hay_stock = data.get("stock_inicial_planta") is not None or data.get("stock_inicial_total") is not None
+            horizon_date = get_fecha_operativa_stock()
+
+            cursor.execute(
+                "SELECT ISNULL(stock_actual, 0.0), ISNULL(stock_planta, 0.0) FROM dbo.stock_deposito WHERE id_material = ?",
+                (id_material,),
             )
             row_sd = cursor.fetchone()
             curr_cl2 = float(row_sd[0]) if row_sd else 0.0
@@ -1896,78 +2449,85 @@ class RundownRepository:
             is_dep_planta = bool(row_dep[0]) if row_dep else False
 
             raw_planta = data.get("stock_inicial_planta")
-            planta_in = float(raw_planta) if raw_planta is not None and float(raw_planta) > 0 else curr_planta
+            planta_in = float(raw_planta) if raw_planta is not None else curr_planta
             explicit_total = data.get("stock_inicial_total")
             if is_dep_planta:
                 total_in = planta_in
-            elif explicit_total is not None and float(explicit_total) > 0:
+            elif explicit_total is not None:
                 total_in = float(explicit_total)
             else:
                 total_in = planta_in + curr_cl2
 
-            if planta_in > 0:
+            if raw_planta is not None:
                 cursor.execute(
                     """
                     MERGE dbo.stock_deposito AS target
                     USING (SELECT ? AS id_material, ? AS stock_planta) AS source
                     ON (target.id_material = source.id_material)
                     WHEN MATCHED THEN
-                        UPDATE SET stock_planta = source.stock_planta, fecha_actualizacion = SYSUTCDATETIME()
+                        UPDATE SET stock_planta = source.stock_planta, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                     WHEN NOT MATCHED THEN
                         INSERT (id_material, stock_actual, stock_planta, stock_warehouse, fecha_actualizacion)
-                        VALUES (source.id_material, 0.0, source.stock_planta, 0.0, SYSUTCDATETIME());
+                        VALUES (source.id_material, 0.0, source.stock_planta, 0.0, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2));
                     """,
-                    (data["id_material"], planta_in),
+                    (id_material, planta_in),
                 )
+
+            linea = data.get("id_seccion")
+            if linea is not None and linea > 0:
+                self._validar_linea_proveedor(cursor, id_proveedor, linea)
 
             if existing:
                 param_id = int(existing[0])
+                sets: List[str] = ["activo = 1"]
+                params: List[Any] = []
+                if linea is not None:
+                    sets.append("id_seccion = ?")
+                    params.append(linea if linea > 0 else None)
+                for campo in (
+                    "descripcion", "unidad", "lote_mts", "scrap_porcentaje", "factor_conversion",
+                    "categoria_cabina", "doh_sugerido_planta", "tipo_empaque",
+                ):
+                    if data.get(campo) is not None:
+                        sets.append(f"{campo} = ?")
+                        params.append(data[campo])
+                if hay_stock:
+                    sets.extend([
+                        "stock_inicial_planta = ?", "stock_inicial_total = ?",
+                        "stock_inicial_referencia = ?", "fecha_stock_inicial = ?",
+                    ])
+                    params.extend([planta_in, total_in, total_in, horizon_date])
+                params.append(param_id)
                 cursor.execute(
-                    """
-                    UPDATE dbo.rundown_parametro_material
-                    SET descripcion = ?, unidad = ?, lote_mts = ?, scrap_porcentaje = ?,
-                        factor_conversion = ?, categoria_cabina = ?,
-                        stock_inicial_planta = ?, stock_inicial_total = ?, stock_inicial_referencia = ?,
-                        fecha_stock_inicial = ?, doh_sugerido_planta = ?, tipo_empaque = ?,
-                        activo = 1
-                    WHERE id_parametro = ?
-                    """,
-                    (
-                        data.get("descripcion") or data["id_material"],
-                        data.get("unidad", "MTS"),
-                        data.get("lote_mts"),
-                        data.get("scrap_porcentaje", 0.0),
-                        data.get("factor_conversion", 1.0),
-                        data.get("categoria_cabina"),
-                        planta_in,
-                        total_in,
-                        total_in,
-                        horizon_date,
-                        data.get("doh_sugerido_planta"),
-                        tipo_empaque,
-                        param_id,
-                    ),
+                    f"UPDATE dbo.rundown_parametro_material SET {', '.join(sets)} WHERE id_parametro = ?",
+                    params,
                 )
             else:
+                lote = data.get("lote_mts")
+                if lote is None and material is not None and material[2] is not None:
+                    lote = float(material[2])
+                tipo_empaque = data.get("tipo_empaque") or (str(material[3]) if material is not None and material[3] else None)
+                if not tipo_empaque:
+                    tipo_empaque = "pallet" if lote and float(lote) > 1 else "unidad"
                 cursor.execute(
                     """
                     INSERT INTO dbo.rundown_parametro_material (
                         id_proveedor, id_material, descripcion, unidad, lote_mts,
                         scrap_porcentaje, factor_conversion, categoria_cabina,
                         stock_inicial_planta, stock_inicial_total, stock_inicial_referencia,
-                        fecha_stock_inicial, doh_sugerido_planta, tipo_empaque, activo
+                        fecha_stock_inicial, doh_sugerido_planta, tipo_empaque, en_cl2, id_seccion, activo
                     )
                     OUTPUT INSERTED.id_parametro
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                     """,
                     (
                         id_proveedor,
-                        data["id_material"],
-                        data.get("descripcion") or data["id_material"],
-                        data.get("unidad", "MTS"),
-                        data.get("lote_mts"),
-                        data.get("scrap_porcentaje", 0.0),
-                        data.get("factor_conversion", 1.0),
+                        id_material,
+                        data.get("descripcion") or (str(material[0]) if material is not None and material[0] else id_material),
+                        data.get("unidad") or (str(material[1]) if material is not None and material[1] else "UN"),
+                        lote,
+                        data.get("scrap_porcentaje") if data.get("scrap_porcentaje") is not None else 0.0,
+                        data.get("factor_conversion") if data.get("factor_conversion") is not None else 1.0,
                         data.get("categoria_cabina"),
                         planta_in,
                         total_in,
@@ -1975,11 +2535,45 @@ class RundownRepository:
                         horizon_date,
                         data.get("doh_sugerido_planta"),
                         tipo_empaque,
+                        material[4] if material is not None else None,
+                        linea if linea is not None and linea > 0 else None,
                     ),
                 )
                 param_id = int(cursor.fetchone()[0])
             conn.commit()
             return param_id
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            cursor.close()
+            conn.close()
+
+    @staticmethod
+    def _validar_linea_proveedor(cursor: Any, id_proveedor: int, id_seccion: int) -> None:
+        cursor.execute(
+            "SELECT 1 FROM dbo.proveedor_seccion WHERE id_proveedor = ? AND id_seccion = ?",
+            (id_proveedor, id_seccion),
+        )
+        if not cursor.fetchone():
+            raise ValueError("La línea elegida no pertenece a este proveedor. Asignala primero en Proveedores.")
+
+    def set_linea_material(self, id_proveedor: int, id_parametro: int, id_seccion: Optional[int]) -> bool:
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            if id_seccion is not None:
+                self._validar_linea_proveedor(cursor, id_proveedor, id_seccion)
+            cursor.execute(
+                "UPDATE dbo.rundown_parametro_material SET id_seccion = ? WHERE id_parametro = ? AND id_proveedor = ?",
+                (id_seccion, id_parametro, id_proveedor),
+            )
+            actualizado = cursor.rowcount > 0
+            conn.commit()
+            return actualizado
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             cursor.close()
             conn.close()
@@ -2042,22 +2636,21 @@ class RundownRepository:
         cursor = conn.cursor()
         try:
             cursor.execute(
+                "SELECT TOP 1 id_version FROM dbo.bom_version WHERE es_vigente = 1 ORDER BY fecha_importacion DESC"
+            )
+            version = cursor.fetchone()
+            if not version:
+                return 0
+
+            cursor.execute(
                 """
                 SELECT DISTINCT b.id_producto_raiz, b.factor_consumo_total
                 FROM dbo.bom_explosion_plana b
-                WHERE b.id_material_insumo = ?
-                  AND b.id_version = (SELECT TOP 1 id_version FROM dbo.bom_version ORDER BY es_vigente DESC, fecha_importacion DESC)
+                WHERE b.id_material_insumo = ? AND b.id_version = ?
                 """,
-                (id_material,),
+                (id_material, version[0]),
             )
             bom_rows = cursor.fetchall()
-
-            if not bom_rows:
-                cursor.execute("SELECT TOP 1 id_version FROM dbo.bom_version WHERE es_vigente = 1")
-                has_active_bom = cursor.fetchone() is not None
-                if not has_active_bom:
-                    cursor.execute("SELECT DISTINCT TOP 20 id_producto FROM dbo.produccion_planificada")
-                    bom_rows = [(r[0], 1.0) for r in cursor.fetchall()]
 
             count = 0
             for prod_id, factor in bom_rows:
@@ -2074,6 +2667,9 @@ class RundownRepository:
                 count += 1
             conn.commit()
             return count
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             cursor.close()
             conn.close()
@@ -2272,16 +2868,34 @@ class RundownRepository:
             registros_linea = 0
             registros_plan = 0
 
-            for item in items:
+            lineas = lineas_plan_semanal(items)
+            sumas = sumas_plan_semanal(items)
+            for fecha_carga in sorted({f for _, _, f, _ in lineas}):
+                cursor.execute(
+                    "DELETE FROM dbo.rundown_plan_semanal_linea WHERE id_seccion = ? AND fecha = ?",
+                    (id_seccion, fecha_carga),
+                )
+
+            for sd, id_producto, fecha, cantidad in lineas:
                 cursor.execute(
                     """
                     INSERT INTO dbo.rundown_plan_semanal_linea
                         (id_seccion, sd, id_producto, fecha, cantidad_diaria)
                     VALUES (?, ?, ?, ?, ?)
                     """,
-                    (id_seccion, item.sd, item.id_producto, item.fecha, float(item.cantidad)),
+                    (id_seccion, sd, id_producto, fecha, cantidad),
                 )
                 registros_linea += 1
+
+            for id_producto, fecha, cantidad in sumas:
+                cursor.execute(
+                    """
+                    IF NOT EXISTS (SELECT 1 FROM dbo.producto WHERE id_producto = ?)
+                        INSERT INTO dbo.producto (id_producto, nombre, descripcion, sector, activo)
+                        VALUES (?, ?, ?, ?, 1)
+                    """,
+                    (id_producto, id_producto, id_producto[:50], id_producto[:100], sec_nombre[:50]),
+                )
 
                 cursor.execute(
                     """
@@ -2292,15 +2906,29 @@ class RundownRepository:
                         UPDATE SET target.cantidad_planificada = src.cantidad_planificada,
                                    target.id_importacion = src.id_importacion,
                                    target.id_usuario = src.id_usuario,
-                                   target.fecha_carga = SYSDATETIME()
+                                   target.fecha_carga = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                     WHEN NOT MATCHED THEN
                         INSERT (id_producto, fecha, cantidad_planificada, id_importacion, id_usuario, fecha_carga)
-                        VALUES (src.id_producto, src.fecha, src.cantidad_planificada, src.id_importacion, src.id_usuario, SYSDATETIME());
+                        VALUES (src.id_producto, src.fecha, src.cantidad_planificada, src.id_importacion, src.id_usuario, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2));
                     """,
-                    (item.id_producto, item.fecha, float(item.cantidad), id_importacion, user_id),
+                    (id_producto, fecha, cantidad, id_importacion, user_id),
                 )
                 registros_plan += 1
 
+            fechas_plan = [f for _, f, _ in sumas]
+            self._auditoria.registrar_evento(
+                "produccion",
+                str(id_seccion),
+                "plan_semanal",
+                user_id,
+                construir_detalle({
+                    "desde": min(fechas_plan) if fechas_plan else None,
+                    "hasta": max(fechas_plan) if fechas_plan else None,
+                    "registros": registros_linea,
+                    "total": sum(float(c) for _, _, c in sumas),
+                }),
+                cursor=cursor,
+            )
             conn.commit()
             return registros_linea, registros_plan
         except Exception:

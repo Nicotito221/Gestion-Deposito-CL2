@@ -23,10 +23,10 @@ class DespachoRepository:
             cursor.execute(
                 """
                 SELECT id_despacho, id_producto, empresa_destino, anio, mes,
-                       CAST(cantidad AS FLOAT), observacion
+                       CAST(cantidad AS FLOAT), observacion, tipo
                 FROM dbo.demanda_despacho
                 WHERE (anio * 100 + mes) BETWEEN ? AND ?
-                ORDER BY empresa_destino, id_producto, anio, mes
+                ORDER BY tipo, empresa_destino, id_producto, anio, mes
                 """,
                 (anio_desde * 100 + mes_desde, anio_hasta * 100 + mes_hasta),
             )
@@ -39,6 +39,7 @@ class DespachoRepository:
                     mes=int(r[4]),
                     cantidad=float(r[5]),
                     observacion=str(r[6]) if r[6] else None,
+                    tipo=str(r[7]),
                 )
                 for r in cursor.fetchall()
             ]
@@ -62,47 +63,57 @@ class DespachoRepository:
                 productos,
             )
             en_bom: Set[str] = {str(r[0]).upper() for r in cursor.fetchall()}
-            no_encontrados = [p for p in productos if p not in en_bom]
+            cursor.execute(
+                f"SELECT UPPER(id_material) FROM dbo.material WHERE UPPER(id_material) IN ({placeholders})",
+                productos,
+            )
+            en_catalogo: Set[str] = {str(r[0]) for r in cursor.fetchall()} | en_bom
+
+            def admitido(it: DespachoUpsert) -> bool:
+                return it.id_producto in (en_catalogo if it.tipo == "stock_seguridad" else en_bom)
+
+            no_encontrados = sorted({it.id_producto for it in items if not admitido(it)})
 
             guardados = 0
             eliminados = 0
             for it in items:
-                if it.id_producto not in en_bom:
+                if not admitido(it):
                     continue
                 if it.cantidad == 0:
                     cursor.execute(
                         """
                         DELETE FROM dbo.demanda_despacho
-                        WHERE id_producto = ? AND empresa_destino = ? AND anio = ? AND mes = ?
+                        WHERE id_producto = ? AND empresa_destino = ? AND anio = ? AND mes = ? AND tipo = ?
                         """,
-                        (it.id_producto, it.empresa_destino, it.anio, it.mes),
+                        (it.id_producto, it.empresa_destino, it.anio, it.mes, it.tipo),
                     )
                     eliminados += cursor.rowcount
                     continue
                 cursor.execute(
                     """
                     MERGE dbo.demanda_despacho AS target
-                    USING (SELECT ? AS id_producto, ? AS empresa_destino, ? AS anio, ? AS mes) AS source
+                    USING (SELECT ? AS id_producto, ? AS empresa_destino, ? AS anio, ? AS mes, ? AS tipo) AS source
                     ON target.id_producto = source.id_producto
                        AND target.empresa_destino = source.empresa_destino
                        AND target.anio = source.anio
                        AND target.mes = source.mes
+                       AND target.tipo = source.tipo
                     WHEN MATCHED THEN
                         UPDATE SET cantidad = ?, observacion = ?,
-                                   fecha_actualizacion = SYSUTCDATETIME(), id_usuario_actualizacion = ?
+                                   fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2), id_usuario_actualizacion = ?
                     WHEN NOT MATCHED THEN
-                        INSERT (id_producto, empresa_destino, anio, mes, cantidad, observacion, id_usuario_creacion)
-                        VALUES (source.id_producto, source.empresa_destino, source.anio, source.mes, ?, ?, ?);
+                        INSERT (id_producto, empresa_destino, anio, mes, tipo, cantidad, observacion, id_usuario_creacion)
+                        VALUES (source.id_producto, source.empresa_destino, source.anio, source.mes, source.tipo, ?, ?, ?);
                     """,
                     (
-                        it.id_producto, it.empresa_destino, it.anio, it.mes,
+                        it.id_producto, it.empresa_destino, it.anio, it.mes, it.tipo,
                         it.cantidad, it.observacion, id_usuario,
                         it.cantidad, it.observacion, id_usuario,
                     ),
                 )
                 guardados += 1
 
-            vinculables = [p for p in productos if p in en_bom]
+            vinculables = sorted({it.id_producto for it in items if it.tipo == "despacho" and it.id_producto in en_bom})
             if vinculables:
                 ph = ",".join("?" for _ in vinculables)
                 cursor.execute(
@@ -165,7 +176,11 @@ class DespachoRepository:
             conn.close()
 
     def get_diario(
-        self, product_ids: Optional[List[str]], fecha_desde: date, fecha_hasta: date
+        self,
+        product_ids: Optional[List[str]],
+        fecha_desde: date,
+        fecha_hasta: date,
+        incluir_stock_seguridad: bool = False,
     ) -> Dict[str, Dict[date, float]]:
         if product_ids is not None and not product_ids:
             return {}
@@ -180,6 +195,8 @@ class DespachoRepository:
                 WHERE (anio * 100 + mes) BETWEEN ? AND ?
             """
             params: List[object] = [periodo_desde, periodo_hasta]
+            if not incluir_stock_seguridad:
+                sql += " AND tipo = 'despacho'"
             filtro = set(product_ids) if product_ids is not None else None
             if filtro is not None and len(filtro) <= 2000:
                 sql += f" AND id_producto IN ({','.join('?' for _ in filtro)})"

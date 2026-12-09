@@ -68,7 +68,7 @@ import {
   createConteo,
   getHistoricoConteos,
   getDetalleConteo,
-  getRundownSecciones,
+  getProveedoresFiltro,
   calcularSugerenciaPedido,
   createPedido,
   createPedidosMultiples,
@@ -76,7 +76,7 @@ import {
   type ConteoMaterialSearchItem,
   type ConteoHistoricoItem,
   type ConteoResponse,
-  type RundownSeccionItem,
+  type ProveedorFiltroItem,
   type CalcularSugerenciaResponse,
   type SugerenciaMaterialDetalle,
   type PedidoCreate,
@@ -164,7 +164,7 @@ export function StockCount() {
   const [showDropdown, setShowDropdown] = useState<boolean>(false);
   const searchRef = useRef<HTMLInputElement>(null);
 
-  const [secciones, setSecciones] = useState<RundownSeccionItem[]>([]);
+  const [proveedoresList, setProveedoresList] = useState<ProveedorFiltroItem[]>([]);
   const [selectedProvId, setSelectedProvId] = useState<string>("all");
   const [loadingPreload, setLoadingPreload] = useState<boolean>(false);
 
@@ -201,6 +201,12 @@ export function StockCount() {
   const [palletChunkInput, setPalletChunkInput] = useState<{ [matId: string]: string }>({});
   const [unidadChunkInput, setUnidadChunkInput] = useState<{ [matId: string]: string }>({});
 
+  const [ahora, setAhora] = useState<Date>(() => new Date());
+  useEffect(() => {
+    const intervalo = window.setInterval(() => setAhora(new Date()), 30000);
+    return () => window.clearInterval(intervalo);
+  }, []);
+
   const currentTimeStr = useMemo(() => {
     return new Intl.DateTimeFormat("es-AR", {
       timeZone: "America/Argentina/Buenos_Aires",
@@ -208,25 +214,13 @@ export function StockCount() {
       month: "2-digit",
       hour: "2-digit",
       minute: "2-digit",
-    }).format(new Date());
-  }, []);
+    }).format(ahora);
+  }, [ahora]);
 
-  const proveedoresList = useMemo(() => {
-    const list: { id_proveedor: number; nombre: string }[] = [];
-    secciones.forEach((sec) => {
-      sec.proveedores.forEach((p) => {
-        if (!list.some((it) => it.id_proveedor === p.id_proveedor)) {
-          list.push({ id_proveedor: p.id_proveedor, nombre: p.nombre });
-        }
-      });
-    });
-    return list.sort((a, b) => a.nombre.localeCompare(b.nombre));
-  }, [secciones]);
 
   const fetchSecciones = useCallback(async () => {
     try {
-      const data = await getRundownSecciones();
-      setSecciones(data);
+      setProveedoresList(await getProveedoresFiltro());
     } catch {
       toast.error("Error al cargar proveedores para conteo");
     }
@@ -259,6 +253,7 @@ export function StockCount() {
       setSearchResults([]);
       return;
     }
+    let vigente = true;
     const timer = setTimeout(async () => {
       setIsSearching(true);
       try {
@@ -269,6 +264,7 @@ export function StockCount() {
           target_date: fechaImpacto,
           limit: 10,
         });
+        if (!vigente) return;
         setSearchResults(res);
       } catch {
         // Silently catch search errors
@@ -277,7 +273,10 @@ export function StockCount() {
       }
     }, 200);
 
-    return () => clearTimeout(timer);
+    return () => {
+      vigente = false;
+      clearTimeout(timer);
+    };
   }, [search, selectedProvId, fechaImpacto]);
 
   const alreadyAddedCodes = useMemo(() => new Set(rows.map((r) => r.id_material)), [rows]);
@@ -623,7 +622,7 @@ export function StockCount() {
         setSugerenciaLoading(false);
       }
     },
-    [rows]
+    [rows, fechaImpacto]
   );
 
   const handleOpenSugerencia = (id_conteo?: number) => {

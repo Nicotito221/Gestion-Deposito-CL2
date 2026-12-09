@@ -4,9 +4,15 @@ import pyodbc
 
 from app.core.config import get_db_connection
 from app.core.time import get_argentina_now
+from app.repositories.auditoria_repository import AuditoriaRepository
+from app.repositories.rundown_repository import total_base_con_planta
+from app.core.auditoria_detalle import construir_detalle
 
 
 class ConteoRepository:
+    def __init__(self) -> None:
+        self._auditoria = AuditoriaRepository()
+
     def _get_connection(self) -> pyodbc.Connection:
         return get_db_connection()
 
@@ -30,8 +36,9 @@ class ConteoRepository:
 
             if search and search.strip():
                 term = f"%{search.strip()}%"
-                where_clauses.append("(m.id_material LIKE ? OR m.nombre LIKE ?)")
-                params.extend([term, term])
+                compacto = "%" + "".join(c for c in search.strip() if c not in "- ") + "%"
+                where_clauses.append("(m.id_material LIKE ? OR m.nombre LIKE ? OR REPLACE(REPLACE(m.id_material, '-', ''), ' ', '') LIKE ?)")
+                params.extend([term, term, compacto])
 
             if id_proveedor and id_proveedor > 0:
                 where_clauses.append("prov.id_proveedor = ?")
@@ -346,13 +353,33 @@ class ConteoRepository:
                 )
 
                 cursor.execute(
-                    "SELECT id_parametro, id_proveedor FROM dbo.rundown_parametro_material WHERE id_material = ?",
+                    """
+                    SELECT id_parametro, id_proveedor, fecha_stock_inicial,
+                           CAST(stock_inicial_total AS FLOAT), CAST(stock_inicial_planta AS FLOAT)
+                    FROM dbo.rundown_parametro_material WHERE id_material = ?
+                    """,
                     (mat_id,),
                 )
                 rpm_rows = cursor.fetchall()
                 for r in rpm_rows:
                     rpm_id = int(r[0])
                     p_id = int(r[1])
+                    fecha_init = r[2]
+                    if fecha_init is not None and target_date <= fecha_init:
+                        base_total = float(r[3]) if r[3] is not None else None
+                        base_planta = float(r[4]) if r[4] is not None else None
+                        nuevo_total = stock_contado if es_dep_planta else total_base_con_planta(stock_contado, base_total, base_planta)
+                        cursor.execute(
+                            """
+                            UPDATE dbo.rundown_parametro_material
+                            SET fecha_stock_inicial = ?,
+                                stock_inicial_planta = ?,
+                                stock_inicial_total = COALESCE(?, stock_inicial_total),
+                                stock_inicial_referencia = COALESCE(?, stock_inicial_referencia)
+                            WHERE id_parametro = ?
+                            """,
+                            (target_date, stock_contado, nuevo_total, nuevo_total, rpm_id),
+                        )
                     if es_dep_planta:
                         valores_conteo = [("planta", stock_contado), ("total", stock_contado)]
                     else:
@@ -425,6 +452,19 @@ class ConteoRepository:
                             now_ba,
                             f"Conteo de planta #{id_conteo} fecha {target_date.strftime('%Y-%m-%d')} (desvío: {desvio:+0.1f})",
                         ),
+                    )
+                    self._auditoria.registrar_evento(
+                        "conteo",
+                        str(id_conteo),
+                        "ajuste",
+                        final_user_id,
+                        construir_detalle({
+                            "material": mat_id,
+                            "teorico": stock_teorico,
+                            "contado": stock_contado,
+                            "desvio": desvio,
+                        }),
+                        cursor=cursor,
                     )
 
                 detalle_result.append(

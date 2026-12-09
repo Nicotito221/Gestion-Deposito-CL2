@@ -2,7 +2,6 @@ import io
 import json
 import logging
 import re
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -10,6 +9,7 @@ import pdfplumber
 import pyodbc
 
 from app.core.config import get_db_connection
+from app.core.time import get_argentina_now_naive
 from app.schemas.ingreso import ParsedInvoiceItem, ParsedInvoiceResult
 
 logger = logging.getLogger(__name__)
@@ -127,14 +127,14 @@ class InvoiceParserService:
         if not items:
             warnings.append("No se detectaron ítems automáticos o las descripciones no coincidieron con el catálogo.")
 
-        timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp_str = get_argentina_now_naive().strftime("%Y%m%d_%H%M%S")
         safe_fname = re.sub(r"[^\w\-.]", "_", filename)
         debug_log_name = f"ocr_{timestamp_str}_{safe_fname}.json"
         debug_log_path = DEBUG_DIR / debug_log_name
 
         debug_payload = {
             "archivo": filename,
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": get_argentina_now_naive().isoformat(),
             "paginas": total_pages,
             "proveedor_detectado": proveedor,
             "numero_factura": nro_factura,

@@ -10,6 +10,29 @@ const isLocalHostname =
   typeof window !== "undefined" &&
   Boolean(window.location.hostname.match(/^(localhost|127\.0\.0\.1|172\.|192\.168\.|10\.)/));
 
+export const AUTH_EXPIRED_EVENT = "auth:expired";
+
+function leerTokenSesion(): string | null {
+  try {
+    return localStorage.getItem("auth_token");
+  } catch {
+    return null;
+  }
+}
+
+export async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  const token = leerTokenSesion();
+  if (token && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  const res = await fetch(input, { ...init, headers });
+  if (res.status === 401 && token && typeof window !== "undefined") {
+    window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
+  }
+  return res;
+}
+
 export const IS_SUPABASE_ACTIVE = Boolean(SUPABASE_URL && SUPABASE_ANON_KEY && !isLocalHostname);
 
 export interface BomVersionItem {
@@ -101,7 +124,7 @@ export interface SupplyConsolidateResultApi {
 }
 
 export async function getBomVersions(): Promise<BomVersionItem[]> {
-  const res = await fetch(`${API_BASE_URL}/api/bom/versiones`);
+  const res = await apiFetch(`${API_BASE_URL}/api/bom/versiones`);
   if (!res.ok) {
     throw new Error(`Error al obtener versiones de BOM (${res.status})`);
   }
@@ -120,7 +143,7 @@ export async function getBomEstructuraActiva(params?: {
   if (params?.limit) query.set("limit", String(params.limit));
   if (params?.offset) query.set("offset", String(params.offset));
 
-  const res = await fetch(`${API_BASE_URL}/api/bom/estructura-activa?${query.toString()}`);
+  const res = await apiFetch(`${API_BASE_URL}/api/bom/estructura-activa?${query.toString()}`);
   if (!res.ok) {
     throw new Error(`Error al obtener estructura de BOM (${res.status})`);
   }
@@ -139,7 +162,7 @@ export async function getSetComponentes(params?: {
   if (params?.limit) query.set("limit", String(params.limit));
   if (params?.offset) query.set("offset", String(params.offset));
 
-  const res = await fetch(`${API_BASE_URL}/api/bom/relaciones?${query.toString()}`);
+  const res = await apiFetch(`${API_BASE_URL}/api/bom/relaciones?${query.toString()}`);
   if (!res.ok) {
     throw new Error(`Error al obtener relaciones de BOM (${res.status})`);
   }
@@ -149,7 +172,7 @@ export async function getSetComponentes(params?: {
 export async function createSetComponente(
   data: SetComponenteInput
 ): Promise<SetComponenteItem> {
-  const res = await fetch(`${API_BASE_URL}/api/bom/relaciones`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/bom/relaciones`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -165,7 +188,7 @@ export async function updateSetComponente(
   id: number,
   data: Partial<SetComponenteInput> & { activo?: boolean }
 ): Promise<SetComponenteItem> {
-  const res = await fetch(`${API_BASE_URL}/api/bom/relaciones/${id}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/bom/relaciones/${id}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -180,7 +203,7 @@ export async function updateSetComponente(
 export async function toggleSetComponente(
   id: number
 ): Promise<{ id_set_componente: number; activo: boolean }> {
-  const res = await fetch(`${API_BASE_URL}/api/bom/relaciones/${id}/toggle`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/bom/relaciones/${id}/toggle`, {
     method: "PATCH",
   });
   if (!res.ok) {
@@ -196,7 +219,7 @@ export async function importSetComponentesFile(
 ): Promise<{ mensaje: string; total_importados: number }> {
   const formData = new FormData();
   formData.append("file", file);
-  const res = await fetch(
+  const res = await apiFetch(
     `${API_BASE_URL}/api/bom/relaciones/importar?reemplazar=${reemplazar ? "true" : "false"}`,
     {
       method: "POST",
@@ -217,11 +240,12 @@ export async function uploadBomFile(file: File): Promise<{
   nuevos_materiales_registrados: number;
   total_relaciones_creadas: number;
   mensaje: string;
+  total_sd: number;
 }> {
   const formData = new FormData();
   formData.append("file", file);
 
-  const res = await fetch(`${API_BASE_URL}/api/bom/upload`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/bom/upload`, {
     method: "POST",
     body: formData,
   });
@@ -232,8 +256,72 @@ export async function uploadBomFile(file: File): Promise<{
   return res.json();
 }
 
+export interface SdSetImportResult {
+  nombre_archivo: string;
+  total_sd: number;
+  total_sets: number;
+  total_set_producto: number;
+  nuevos_materiales_registrados: number;
+  filas_explosion: number;
+  sets_sin_estructura: string[];
+  productos_sin_bom: string[];
+}
+
+export async function importarSdSets(file: File): Promise<SdSetImportResult> {
+  const formData = new FormData();
+  formData.append("file", file);
+  const token = localStorage.getItem("auth_token");
+  const res = await apiFetch(`${API_BASE_URL}/api/bom/sd-sets/importar`, {
+    method: "POST",
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: formData,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Error al importar SD y SETs");
+  }
+  return res.json();
+}
+
+export interface ConversionOrdenImportResult {
+  nombre_archivo: string;
+  total_conversiones: number;
+  con_codigo_sap: number;
+  sin_codigo_sap: string[];
+}
+
+export interface ConversionOrdenResumen {
+  total_conversiones: number;
+  nombre_archivo: string | null;
+  fecha_carga: string | null;
+}
+
+export async function getConversionesResumen(): Promise<ConversionOrdenResumen> {
+  const res = await apiFetch(`${API_BASE_URL}/api/suministro/conversiones/resumen`);
+  if (!res.ok) {
+    throw new Error(`Error al obtener conversiones (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function importarConversiones(file: File): Promise<ConversionOrdenImportResult> {
+  const formData = new FormData();
+  formData.append("file", file);
+  const token = localStorage.getItem("auth_token");
+  const res = await apiFetch(`${API_BASE_URL}/api/suministro/conversiones/importar`, {
+    method: "POST",
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: formData,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Error al importar conversiones");
+  }
+  return res.json();
+}
+
 export async function getSupplySummary(): Promise<SupplySummaryApi> {
-  const res = await fetch(`${API_BASE_URL}/api/suministro/resumen`);
+  const res = await apiFetch(`${API_BASE_URL}/api/suministro/resumen`);
   if (!res.ok) {
     throw new Error(`Error al obtener resumen de suministro (${res.status})`);
   }
@@ -256,7 +344,7 @@ export async function consolidateSupply(files: {
     }
   }
 
-  const res = await fetch(`${API_BASE_URL}/api/suministro/consolidar`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/suministro/consolidar`, {
     method: "POST",
     body: formData,
   });
@@ -272,7 +360,7 @@ export async function updateSupplyDailyProduction(data: {
   fecha: string;
   cantidad: number;
 }): Promise<{ mensaje: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/suministro/produccion-diaria`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/suministro/produccion-diaria`, {
     method: "PUT",
     headers: getAuthHeaders(),
     body: JSON.stringify(data),
@@ -286,17 +374,21 @@ export async function updateSupplyDailyProduction(data: {
 
 export async function downloadExcelConsolidado(
   fechaCorte?: string,
-  fechasTentativas?: Record<string, string>
+  fechasTentativas?: Record<string, string>,
+  descuentoHoy?: number
 ): Promise<void> {
   const params = new URLSearchParams();
   if (fechaCorte) {
     params.set("fecha_corte", fechaCorte);
   }
+  if (descuentoHoy && descuentoHoy > 0) {
+    params.set("descuento_hoy", String(descuentoHoy));
+  }
   if (fechasTentativas && Object.keys(fechasTentativas).length > 0) {
     params.set("fechas_tentativas", JSON.stringify(fechasTentativas));
   }
   const qs = params.toString();
-  const res = await fetch(`${API_BASE_URL}/api/suministro/exportar/excel${qs ? `?${qs}` : ""}`);
+  const res = await apiFetch(`${API_BASE_URL}/api/suministro/exportar/excel${qs ? `?${qs}` : ""}`);
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Error al descargar el archivo Excel consolidado");
@@ -320,18 +412,22 @@ export async function downloadExcelConsolidado(
 
 export async function downloadSapPirTxt(
   fechaCorte?: string,
-  fechasTentativas?: Record<string, string>
+  fechasTentativas?: Record<string, string>,
+  descuentoHoy?: number
 ): Promise<void> {
   const params = new URLSearchParams();
   if (fechaCorte) {
     params.set("fecha_corte", fechaCorte);
+  }
+  if (descuentoHoy && descuentoHoy > 0) {
+    params.set("descuento_hoy", String(descuentoHoy));
   }
   if (fechasTentativas && Object.keys(fechasTentativas).length > 0) {
     params.set("fechas_tentativas", JSON.stringify(fechasTentativas));
   }
   const qs = params.toString();
   const q = qs ? `?${qs}` : "";
-  const res = await fetch(`${API_BASE_URL}/api/suministro/exportar/sap-pir${q}`);
+  const res = await apiFetch(`${API_BASE_URL}/api/suministro/exportar/sap-pir${q}`);
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Error al descargar archivo SAP PIR");
@@ -364,21 +460,25 @@ export interface RundownDayCell {
   maritimo_factura?: string | null;
   maritimo_obs?: string | null;
   maritimo_estado?: "planificado" | "confirmado" | null;
+  maritimo_varias_facturas?: boolean;
   pedidos_aereos: number;
   aereo_po?: string | null;
   aereo_factura?: string | null;
   aereo_obs?: string | null;
   aereo_estado?: "planificado" | "confirmado" | null;
+  aereo_varias_facturas?: boolean;
   entregas_locales: number;
   local_po?: string | null;
   local_factura?: string | null;
   local_obs?: string | null;
   local_estado?: "planificado" | "confirmado" | null;
+  local_varias_facturas?: boolean;
+  local_por_remito?: boolean;
   ajuste_scrap: number;
   stock_final: number;
   stock_planta?: number;
   stock_cl2?: number;
-  dias_cobertura: number;
+  dias_cobertura: number | null;
   alerta_quiebre: boolean;
   tiene_ajuste?: boolean;
   desvio_ajuste?: number;
@@ -393,6 +493,7 @@ export interface RundownMaterialGrid {
   lote_mts: number | null;
   tipo_empaque?: string;
   scrap_porcentaje: number;
+  deposito_en_planta: boolean;
   stock_inicial: number;
   stock_inicial_planta: number;
   stock_inicial_total: number;
@@ -456,29 +557,29 @@ export interface RundownIngresoDiaInput {
   cantidad: number;
   po_numero?: string;
   factura_numero?: string;
+  factura_origen?: string;
   observacion?: string;
   fecha_origen?: string;
   estado?: "planificado" | "confirmado";
   destino?: "total" | "planta";
+  solo_mover?: boolean;
 }
 
 export async function getSupplierRundown(
   identifier: string,
   fechaDesde?: string,
-  fechaHasta?: string,
   alcance: "total" | "planta" = "total",
   periodo?: string,
   idSeccion?: number
 ): Promise<RundownSupplierReport> {
   const query = new URLSearchParams();
   if (fechaDesde) query.set("fecha_desde", fechaDesde);
-  if (fechaHasta) query.set("fecha_hasta", fechaHasta);
   query.set("alcance", alcance);
   if (periodo) query.set("periodo", periodo);
   if (idSeccion) query.set("id_seccion", String(idSeccion));
 
   const qs = query.toString() ? `?${query.toString()}` : "";
-  const res = await fetch(`${API_BASE_URL}/api/rundown/proveedor/${identifier}${qs}`);
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/proveedor/${identifier}${qs}`);
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Error al cargar el rundown del proveedor");
@@ -489,7 +590,7 @@ export async function getSupplierRundown(
 export async function createRundownTransito(
   data: RundownTransitoInput
 ): Promise<{ id_transito: number; mensaje: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/transito`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/transito`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -504,7 +605,7 @@ export async function createRundownTransito(
 export async function upsertRundownIngresoDia(
   data: RundownIngresoDiaInput
 ): Promise<{ mensaje: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/ingreso-dia`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/ingreso-dia`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -519,7 +620,7 @@ export async function upsertRundownIngresoDia(
 export async function deleteRundownTransito(
   idTransito: number
 ): Promise<{ mensaje: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/transito/${idTransito}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/transito/${idTransito}`, {
     method: "DELETE",
   });
   if (!res.ok) {
@@ -532,12 +633,13 @@ export async function deleteRundownTransito(
 export async function updateRundownStockInicial(
   idParametro: number,
   stockInicial: number,
+  fecha: string,
   tipoStock: "total" | "planta" = "total"
 ): Promise<{ mensaje: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/stock-inicial`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/stock-inicial`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id_parametro: idParametro, stock_inicial: stockInicial, tipo_stock: tipoStock }),
+    body: JSON.stringify({ id_parametro: idParametro, stock_inicial: stockInicial, fecha, tipo_stock: tipoStock }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -561,7 +663,7 @@ export interface RundownStockAjusteInput {
 export async function updateRundownStockAjuste(
   data: RundownStockAjusteInput
 ): Promise<{ mensaje: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/stock-ajuste`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/stock-ajuste`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -583,7 +685,7 @@ export async function deleteRundownStockAjuste(
     fecha,
     tipo_stock: tipoStock,
   });
-  const res = await fetch(`${API_BASE_URL}/api/rundown/stock-ajuste?${query.toString()}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/stock-ajuste?${query.toString()}`, {
     method: "DELETE",
   });
   if (!res.ok) {
@@ -597,7 +699,7 @@ export async function updateRundownScrap(
   idParametro: number,
   scrapPorcentaje: number
 ): Promise<{ mensaje: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/scrap`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/scrap`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ id_parametro: idParametro, scrap_porcentaje: scrapPorcentaje }),
@@ -614,7 +716,7 @@ export async function updateRundownConsumoDia(data: {
   fecha: string;
   cantidad: number | null;
 }): Promise<{ mensaje: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/consumo-dia`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/consumo-dia`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -663,7 +765,7 @@ export async function getRundownCalendarioMes(
   anio: number,
   mes: number
 ): Promise<RundownCalendarioMesOut> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/calendario?anio=${anio}&mes=${mes}`);
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/calendario?anio=${anio}&mes=${mes}`);
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Error al cargar calendario mensual");
@@ -674,7 +776,7 @@ export async function getRundownCalendarioMes(
 export async function saveRundownCalendarioMes(
   data: RundownCalendarioMesSave
 ): Promise<{ mensaje: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/calendario`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/calendario`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -725,13 +827,14 @@ export interface RundownProveedorInput {
   dias_alerta_amarillo?: number;
   deposito_en_planta?: boolean;
   doh_sugerido_planta?: number;
+  secciones?: number[];
 }
 
 export async function getRundownSecciones(): Promise<RundownSeccionItem[]> {
   if (IS_SUPABASE_ACTIVE) {
     return [];
   }
-  const res = await fetch(`${API_BASE_URL}/api/rundown/secciones`);
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/secciones`);
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Error al cargar secciones de rundown");
@@ -742,7 +845,7 @@ export async function getRundownSecciones(): Promise<RundownSeccionItem[]> {
 export async function createRundownSeccion(
   data: RundownSeccionInput
 ): Promise<{ id_seccion: number; mensaje: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/secciones`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/secciones`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -757,7 +860,7 @@ export async function createRundownSeccion(
 export async function createRundownProveedor(
   data: RundownProveedorInput
 ): Promise<{ id_proveedor: number; mensaje: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/proveedores`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/proveedores`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -769,11 +872,94 @@ export async function createRundownProveedor(
   return res.json();
 }
 
+export interface ProveedorAdminItem {
+  id_proveedor: number;
+  codigo_proveedor: string;
+  nombre: string;
+  pais: string | null;
+  secciones: number[];
+  nombres_secciones: string[];
+  activo: boolean;
+  dias_alerta_rojo: number;
+  dias_alerta_amarillo: number;
+  deposito_en_planta: boolean;
+  doh_sugerido_planta: number;
+  materiales_activos: number;
+}
+
+export async function getProveedoresAdmin(): Promise<ProveedorAdminItem[]> {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/proveedores`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Error al cargar proveedores");
+  }
+  return res.json();
+}
+
+export interface ProveedorFiltroItem {
+  id_proveedor: number;
+  nombre: string;
+  activo: boolean;
+  deposito_en_planta: boolean;
+}
+
+export async function getProveedoresFiltro(): Promise<ProveedorFiltroItem[]> {
+  const unicos = new Map<number, ProveedorFiltroItem>();
+  if (IS_SUPABASE_ACTIVE) {
+    const secciones = await getRundownSecciones();
+    for (const seccion of secciones) {
+      for (const p of seccion.proveedores) {
+        unicos.set(p.id_proveedor, {
+          id_proveedor: p.id_proveedor,
+          nombre: p.nombre,
+          activo: p.activo,
+          deposito_en_planta: Boolean(p.deposito_en_planta),
+        });
+      }
+    }
+  } else {
+    for (const p of await getProveedoresAdmin()) {
+      unicos.set(p.id_proveedor, {
+        id_proveedor: p.id_proveedor,
+        nombre: p.nombre,
+        activo: p.activo,
+        deposito_en_planta: p.deposito_en_planta,
+      });
+    }
+  }
+  return [...unicos.values()].sort((a, b) => Number(b.activo) - Number(a.activo) || a.nombre.localeCompare(b.nombre));
+}
+
+export interface AsignacionProveedorResultado {
+  nombre_archivo: string;
+  total_filas: number;
+  asignados: number;
+  sin_cambios: number;
+  proveedores_creados: string[];
+  errores: string[];
+}
+
+export async function importarAsignacionProveedores(file: File): Promise<AsignacionProveedorResultado> {
+  const formData = new FormData();
+  formData.append("file", file);
+  const res = await apiFetch(`${API_BASE_URL}/api/stock/configuracion-materiales/importar-proveedores`, {
+    method: "POST",
+    body: formData,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Error al importar la asignación de proveedores");
+  }
+  return res.json();
+}
+
 export async function updateRundownProveedor(
   idProveedor: number,
   data: {
     nombre?: string;
+    pais?: string;
     id_seccion?: number | null;
+    secciones?: number[];
     activo?: boolean;
     dias_alerta_rojo?: number;
     dias_alerta_amarillo?: number;
@@ -781,7 +967,7 @@ export async function updateRundownProveedor(
     doh_sugerido_planta?: number;
   }
 ): Promise<{ mensaje: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/proveedores/${idProveedor}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/proveedores/${idProveedor}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -825,6 +1011,8 @@ export interface RundownParametroMaterialItem {
   stock_inicial_total: number;
   cant_productos: number;
   activo: boolean;
+  id_seccion: number | null;
+  id_seccion_efectiva: number | null;
 }
 
 export interface RundownParametroMaterialCreate {
@@ -838,6 +1026,7 @@ export interface RundownParametroMaterialCreate {
   categoria_cabina?: string;
   stock_inicial_planta?: number;
   stock_inicial_total?: number;
+  id_seccion?: number;
 }
 
 export interface RundownLoteMaterialUpdate {
@@ -848,7 +1037,7 @@ export interface RundownLoteMaterialUpdate {
 }
 
 export async function updateLoteMaterial(data: RundownLoteMaterialUpdate): Promise<{ mensaje: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/materiales/lote`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/materiales/lote`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -891,7 +1080,7 @@ export async function searchMaterialesCatalogo(q: string = ""): Promise<Material
   }
 
   const qs = q ? `?q=${encodeURIComponent(q)}` : "";
-  const res = await fetch(`${API_BASE_URL}/api/rundown/materiales-catalogo${qs}`);
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/materiales-catalogo${qs}`);
   if (!res.ok) throw new Error("Error al buscar materiales en catálogo");
   return res.json();
 }
@@ -922,7 +1111,7 @@ export async function getMaterialCatalogoInfo(idMaterial: string): Promise<Mater
     };
   }
 
-  const res = await fetch(`${API_BASE_URL}/api/rundown/materiales-catalogo/${encodeURIComponent(idMaterial.trim())}`);
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/materiales-catalogo/${encodeURIComponent(idMaterial.trim())}`);
   if (!res.ok) {
     if (res.status === 404) return null;
     throw new Error("Error al obtener información del material");
@@ -931,7 +1120,7 @@ export async function getMaterialCatalogoInfo(idMaterial: string): Promise<Mater
 }
 
 export async function getProveedorMateriales(idProveedor: number): Promise<RundownParametroMaterialItem[]> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/proveedores/${idProveedor}/materiales`);
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/proveedores/${idProveedor}/materiales`);
   if (!res.ok) throw new Error("Error al cargar materiales del proveedor");
   return res.json();
 }
@@ -940,7 +1129,7 @@ export async function addProveedorMaterial(
   idProveedor: number,
   data: RundownParametroMaterialCreate
 ): Promise<{ id_parametro: number; mensaje: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/proveedores/${idProveedor}/materiales`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/proveedores/${idProveedor}/materiales`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -952,11 +1141,28 @@ export async function addProveedorMaterial(
   return res.json();
 }
 
+export async function setLineaMaterial(
+  idProveedor: number,
+  idParametro: number,
+  idSeccion: number | null
+): Promise<{ mensaje: string }> {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/proveedores/${idProveedor}/materiales/${idParametro}/linea`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id_seccion: idSeccion }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Error al cambiar la línea del material");
+  }
+  return res.json();
+}
+
 export async function deleteProveedorMaterial(
   idProveedor: number,
   idParametro: number
 ): Promise<{ mensaje: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/proveedores/${idProveedor}/materiales/${idParametro}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/proveedores/${idProveedor}/materiales/${idParametro}`, {
     method: "DELETE",
   });
   if (!res.ok) {
@@ -986,7 +1192,7 @@ export interface RundownPeriodoProyeccionCreate {
 }
 
 export async function getPeriodosProyeccion(): Promise<RundownPeriodoProyeccionItem[]> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/periodos-proyeccion`);
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/periodos-proyeccion`);
   if (!res.ok) throw new Error("Error al cargar períodos de proyección");
   return res.json();
 }
@@ -994,7 +1200,7 @@ export async function getPeriodosProyeccion(): Promise<RundownPeriodoProyeccionI
 export async function createPeriodoProyeccion(
   data: RundownPeriodoProyeccionCreate
 ): Promise<{ id_proyeccion: number; mensaje: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/periodos-proyeccion`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/periodos-proyeccion`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -1009,7 +1215,7 @@ export async function createPeriodoProyeccion(
 export async function deletePeriodoProyeccion(
   idProyeccion: number
 ): Promise<{ mensaje: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/periodos-proyeccion/${idProyeccion}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/periodos-proyeccion/${idProyeccion}`, {
     method: "DELETE",
   });
   if (!res.ok) {
@@ -1077,7 +1283,7 @@ export async function previewPlanSemanal(
     formData.append("override_fecha_inicio", overrideFechaInicio);
   }
 
-  const res = await fetch(`${API_BASE_URL}/api/rundown/secciones/${idSeccion}/plan-semanal/previsualizar`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/secciones/${idSeccion}/plan-semanal/previsualizar`, {
     method: "POST",
     body: formData,
   });
@@ -1092,7 +1298,7 @@ export async function confirmPlanSemanal(
   idSeccion: number,
   payload: PlanSemanalConfirmRequest
 ): Promise<PlanSemanalConfirmOut> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/secciones/${idSeccion}/plan-semanal/confirmar`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/secciones/${idSeccion}/plan-semanal/confirmar`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -1169,7 +1375,7 @@ export async function getStockDeposito(params?: {
 
   const qs = query.toString();
   const url = `${API_BASE_URL}/api/stock/deposito${qs ? `?${qs}` : ""}`;
-  const res = await fetch(url);
+  const res = await apiFetch(url);
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Error al obtener stock");
@@ -1181,7 +1387,7 @@ export async function updateStockDeposito(
   idMaterial: string,
   payload: StockAjusteInput
 ): Promise<StockAjusteResponse> {
-  const res = await fetch(`${API_BASE_URL}/api/stock/deposito/${encodeURIComponent(idMaterial)}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/stock/deposito/${encodeURIComponent(idMaterial)}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -1232,7 +1438,7 @@ export async function getStockMovimientos(params?: {
 
   const qs = query.toString();
   const url = `${API_BASE_URL}/api/stock/movimientos${qs ? `?${qs}` : ""}`;
-  const res = await fetch(url);
+  const res = await apiFetch(url);
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Error al obtener movimientos de stock");
@@ -1324,7 +1530,7 @@ export async function searchMaterialesConteo(params?: {
 
   const qs = query.toString();
   const url = `${API_BASE_URL}/api/conteo/materiales${qs ? `?${qs}` : ""}`;
-  const res = await fetch(url);
+  const res = await apiFetch(url);
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Error al buscar materiales para conteo");
@@ -1333,7 +1539,7 @@ export async function searchMaterialesConteo(params?: {
 }
 
 export async function createConteo(data: ConteoCreateRequest): Promise<ConteoResponse> {
-  const res = await fetch(`${API_BASE_URL}/api/conteo`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/conteo`, {
     method: "POST",
     headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -1355,7 +1561,7 @@ export async function getHistoricoConteos(params?: {
 
   const qs = query.toString();
   const url = `${API_BASE_URL}/api/conteo/historico${qs ? `?${qs}` : ""}`;
-  const res = await fetch(url, { headers: getAuthHeaders() });
+  const res = await apiFetch(url, { headers: getAuthHeaders() });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Error al cargar histórico de conteos");
@@ -1364,7 +1570,7 @@ export async function getHistoricoConteos(params?: {
 }
 
 export async function getDetalleConteo(id_conteo: number): Promise<ConteoResponse> {
-  const res = await fetch(`${API_BASE_URL}/api/conteo/${id_conteo}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/conteo/${id_conteo}`, {
     headers: getAuthHeaders(),
   });
   if (!res.ok) {
@@ -1544,7 +1750,7 @@ export interface PedidosListResponse {
 export async function calcularSugerenciaPedido(
   req: CalcularSugerenciaRequest
 ): Promise<CalcularSugerenciaResponse> {
-  const res = await fetch(`${API_BASE_URL}/api/pedidos/calcular-sugerencia`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/pedidos/calcular-sugerencia`, {
     method: "POST",
     headers: getAuthHeaders(),
     body: JSON.stringify(req),
@@ -1563,7 +1769,7 @@ export interface ReglaSugerenciaConfigApi {
 }
 
 export async function getReglaSugerenciaConfig(): Promise<ReglaSugerenciaConfigApi> {
-  const res = await fetch(`${API_BASE_URL}/api/pedidos/regla-sugerencia`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/pedidos/regla-sugerencia`, {
     headers: getAuthHeaders(),
   });
   if (!res.ok) {
@@ -1576,7 +1782,7 @@ export async function getReglaSugerenciaConfig(): Promise<ReglaSugerenciaConfigA
 export async function updateReglaSugerenciaConfig(data: {
   factor_consumo_siguiente: number;
 }): Promise<ReglaSugerenciaConfigApi> {
-  const res = await fetch(`${API_BASE_URL}/api/pedidos/regla-sugerencia`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/pedidos/regla-sugerencia`, {
     method: "PUT",
     headers: getAuthHeaders(),
     body: JSON.stringify(data),
@@ -1589,7 +1795,7 @@ export async function updateReglaSugerenciaConfig(data: {
 }
 
 export async function createPedido(data: PedidoCreate): Promise<PedidoOut> {
-  const res = await fetch(`${API_BASE_URL}/api/pedidos`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/pedidos`, {
     method: "POST",
     headers: getAuthHeaders(),
     body: JSON.stringify(data),
@@ -1602,7 +1808,7 @@ export async function createPedido(data: PedidoCreate): Promise<PedidoOut> {
 }
 
 export async function createPedidosMultiples(pedidos: PedidoCreate[]): Promise<PedidoOut[]> {
-  const res = await fetch(`${API_BASE_URL}/api/pedidos/multiples`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/pedidos/multiples`, {
     method: "POST",
     headers: getAuthHeaders(),
     body: JSON.stringify(pedidos),
@@ -1627,6 +1833,8 @@ export async function getPedidos(params?: {
     query.append("order", "id_pedido.desc");
     if (params?.estado) query.append("estado", `eq.${params.estado}`);
     if (params?.turno) query.append("turno", `eq.${params.turno}`);
+    if (params?.sector) query.append("sector", `eq.${params.sector}`);
+    if (params?.fecha_requerida) query.append("fecha_requerida", `eq.${params.fecha_requerida}`);
     if (params?.limit) query.append("limit", String(params.limit));
 
     const [res, remRes] = await Promise.all([
@@ -1687,9 +1895,12 @@ export async function getPedidos(params?: {
     }
 
     const rows = (await res.json()) as SupabasePedidoRow[];
+    const hoyISO = new Date().toLocaleDateString("en-CA", { timeZone: "America/Argentina/Buenos_Aires" });
     const items: PedidoOut[] = rows.map((p) => {
       const detalle = p.pedidos_cl2_detalle || [];
+      const fechaRef = p.fecha_requerida || (p.fecha_creacion ? String(p.fecha_creacion).slice(0, 10) : null);
       return {
+        es_demorado: Boolean(fechaRef && fechaRef < hoyISO && p.estado !== "completo" && p.estado !== "cancelado"),
         id_pedido: p.id_pedido,
         sector: p.sector,
         prioridad: p.prioridad,
@@ -1748,7 +1959,7 @@ export async function getPedidos(params?: {
 
   const qs = query.toString();
   const url = `${API_BASE_URL}/api/pedidos${qs ? `?${qs}` : ""}`;
-  const res = await fetch(url, {
+  const res = await apiFetch(url, {
     headers: getAuthHeaders(),
   });
   if (!res.ok) {
@@ -1930,7 +2141,7 @@ export async function getPedidoDetalle(idPedido: number): Promise<PedidoOut> {
     };
   }
 
-  const res = await fetch(`${API_BASE_URL}/api/pedidos/${idPedido}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/pedidos/${idPedido}`, {
     headers: getAuthHeaders(),
   });
   if (!res.ok) {
@@ -1952,6 +2163,15 @@ export interface PreparacionPedidoUpdate {
   accion: "guardar_avance" | "confirmar_parcial" | "confirmar_completo";
   comentario?: string;
   items: PreparacionItemUpdate[];
+}
+
+async function exigirOk(peticion: Promise<Response>, contexto: string): Promise<Response> {
+  const res = await peticion;
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { message?: string };
+    throw new Error(`${contexto}: ${err.message || res.status}`);
+  }
+  return res;
 }
 
 export async function updatePreparacionPedido(
@@ -1981,31 +2201,63 @@ export async function updatePreparacionPedido(
         if (it.cantidad_pallets_preparada !== undefined && it.cantidad_pallets_preparada !== null) {
           patchData.cantidad_pallets_preparada = it.cantidad_pallets_preparada;
         }
-        await fetch(
+        await exigirOk(fetch(
           `${SUPABASE_URL}/rest/v1/pedidos_cl2_detalle?id_pedido=eq.${idPedido}&id_material=eq.${encodeURIComponent(it.id_material)}`,
           {
             method: "PATCH",
             headers: getAuthHeaders(),
             body: JSON.stringify(patchData),
           }
-        );
+        ), "No se pudo registrar la preparación en CL2");
       }
 
       if (currentOrder.estado === "pendiente") {
-        await fetch(`${SUPABASE_URL}/rest/v1/pedidos_cl2?id_pedido=eq.${idPedido}`, {
+        await exigirOk(fetch(`${SUPABASE_URL}/rest/v1/pedidos_cl2?id_pedido=eq.${idPedido}`, {
           method: "PATCH",
           headers: getAuthHeaders(),
           body: JSON.stringify({
             estado: "en_preparacion",
             preparado_por_nombre: preparador,
           }),
-        });
+        }), "No se pudo registrar la preparación en CL2");
       }
 
       const pedidoActualizado = await getPedidoDetalle(idPedido);
       return {
         pedido: pedidoActualizado,
         mensaje: "Avance de preparación guardado exitosamente.",
+      };
+    }
+
+    const rpcRes = await fetch(`${SUPABASE_URL}/rest/v1/rpc/confirmar_preparacion_cl2`, {
+      method: "POST",
+      headers: getAuthHeaders(),
+      body: JSON.stringify({
+        p_id_pedido: idPedido,
+        p_accion: data.accion,
+        p_items: data.items.map((it) => ({
+          id_material: it.id_material,
+          cantidad_preparada: it.cantidad_preparada,
+          comentario: it.comentario ?? null,
+        })),
+        p_comentario: data.comentario || null,
+        p_preparador: preparador,
+      }),
+    });
+    if (rpcRes.status !== 404) {
+      if (!rpcRes.ok) {
+        const err = (await rpcRes.json().catch(() => ({}))) as { message?: string };
+        throw new Error(err.message || "Error al confirmar la preparación del pedido");
+      }
+      const resultado = (await rpcRes.json()) as { id_remito: string; estado: string };
+      const pedidoConfirmado = await getPedidoDetalle(idPedido);
+      return {
+        pedido: pedidoConfirmado,
+        id_remito: resultado.id_remito,
+        mensaje:
+          resultado.estado === "completo"
+            ? `Pedido #${idPedido} completado exitosamente. Remito ${resultado.id_remito} emitido.`
+            : `Pedido #${idPedido} confirmado como parcial. Remito ${resultado.id_remito} emitido.`,
       };
     }
 
@@ -2055,7 +2307,7 @@ export async function updatePreparacionPedido(
       const palPend =
         mat.cantidad_pallets != null ? Math.max(0, mat.cantidad_pallets - palEnt) : null;
 
-      await fetch(
+      await exigirOk(fetch(
         `${SUPABASE_URL}/rest/v1/pedidos_cl2_detalle?id_pedido=eq.${idPedido}&id_material=eq.${encodeURIComponent(mat.id_material)}`,
         {
           method: "PATCH",
@@ -2070,7 +2322,7 @@ export async function updatePreparacionPedido(
             comentario: inp?.comentario || mat.comentario || null,
           }),
         }
-      );
+      ), "No se pudo registrar la preparación en CL2");
 
       if (delta > 0) {
         deltaItems.push({
@@ -2085,7 +2337,7 @@ export async function updatePreparacionPedido(
     const nuevoEstado = allCompleted ? "completo" : "parcial";
     const nowIso = new Date().toISOString();
 
-    await fetch(`${SUPABASE_URL}/rest/v1/pedidos_cl2?id_pedido=eq.${idPedido}`, {
+    await exigirOk(fetch(`${SUPABASE_URL}/rest/v1/pedidos_cl2?id_pedido=eq.${idPedido}`, {
       method: "PATCH",
       headers: getAuthHeaders(),
       body: JSON.stringify({
@@ -2095,16 +2347,16 @@ export async function updatePreparacionPedido(
         ...(nuevoEstado === "completo" ? { fecha_entrega: nowIso } : {}),
         ...(data.comentario ? { comentario: data.comentario } : {}),
       }),
-    });
+    }), "No se pudo registrar la preparación en CL2");
 
     const seq = (currentOrder.remitos?.length || 0) + 1;
-    const idRemitoGenerado = `RI-${String(idPedido).padStart(6, "0")}-${String(seq).padStart(2, "0")}`;
+    const idRemitoGenerado = `RC-${String(idPedido).padStart(6, "0")}-${String(seq).padStart(2, "0")}`;
     const obsRemito =
       data.comentario || `Remito de entrega #${seq} por pedido #${idPedido} para sector ${currentOrder.sector}`;
 
-    await fetch(`${SUPABASE_URL}/rest/v1/remitos_cl2`, {
+    await exigirOk(fetch(`${SUPABASE_URL}/rest/v1/remitos_cl2`, {
       method: "POST",
-      headers: { ...getAuthHeaders(), Prefer: "resolution=merge-duplicates" },
+      headers: getAuthHeaders(),
       body: JSON.stringify({
         id_remito: idRemitoGenerado,
         id_pedido: idPedido,
@@ -2114,7 +2366,7 @@ export async function updatePreparacionPedido(
         operador_nombre: preparador,
         observacion: obsRemito,
       }),
-    });
+    }), "No se pudo registrar la preparación en CL2");
 
     if (deltaItems.length > 0) {
       const remitoItems = deltaItems.map((d) => ({
@@ -2128,11 +2380,11 @@ export async function updatePreparacionPedido(
         conforme: true,
       }));
 
-      await fetch(`${SUPABASE_URL}/rest/v1/remitos_cl2_detalle`, {
+      await exigirOk(fetch(`${SUPABASE_URL}/rest/v1/remitos_cl2_detalle`, {
         method: "POST",
-        headers: { ...getAuthHeaders(), Prefer: "resolution=merge-duplicates" },
+        headers: getAuthHeaders(),
         body: JSON.stringify(remitoItems),
-      });
+      }), "No se pudo registrar la preparación en CL2");
     }
 
     const pedidoActualizado = await getPedidoDetalle(idPedido);
@@ -2148,7 +2400,7 @@ export async function updatePreparacionPedido(
     };
   }
 
-  const res = await fetch(`${API_BASE_URL}/api/pedidos/${idPedido}/preparacion`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/pedidos/${idPedido}/preparacion`, {
     method: "PUT",
     headers: {
       "Content-Type": "application/json",
@@ -2164,7 +2416,7 @@ export async function updatePreparacionPedido(
 }
 
 export async function cancelarPedido(idPedido: number, motivo: string): Promise<PedidoOut> {
-  const res = await fetch(`${API_BASE_URL}/api/pedidos/${idPedido}/cancelar`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/pedidos/${idPedido}/cancelar`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -2248,7 +2500,7 @@ export async function getRemitoDetalle(idRemito: string): Promise<RemitoDetalleO
     };
   }
 
-  const res = await fetch(`${API_BASE_URL}/api/pedidos/remitos/${idRemito}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/pedidos/remitos/${idRemito}`, {
     headers: getAuthHeaders(),
   });
   if (!res.ok) {
@@ -2264,7 +2516,7 @@ export async function getRemitosByPedido(idPedido: number): Promise<RemitoDetall
     return ped?.remitos || [];
   }
 
-  const res = await fetch(`${API_BASE_URL}/api/pedidos/${idPedido}/remitos`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/pedidos/${idPedido}/remitos`, {
     headers: getAuthHeaders(),
   });
   if (!res.ok) {
@@ -2329,13 +2581,13 @@ export async function getMaterialesConfiguracion(params?: {
   if (params?.page) query.append("page", String(params.page));
   if (params?.page_size) query.append("page_size", String(params.page_size));
 
-  const res = await fetch(`${API_BASE_URL}/api/stock/configuracion-materiales?${query.toString()}`);
+  const res = await apiFetch(`${API_BASE_URL}/api/stock/configuracion-materiales?${query.toString()}`);
   if (!res.ok) throw new Error("Error al obtener la configuración de materiales");
   return res.json();
 }
 
 export async function updateMaterialConfiguracion(data: MaterialConfigUpdate): Promise<{ mensaje: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/stock/configuracion-materiales`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/stock/configuracion-materiales`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -2375,7 +2627,7 @@ export interface CajaPedidoOut {
 
 export async function getCajasPedido(): Promise<CajaPedidoOut[]> {
   if (IS_SUPABASE_ACTIVE) return [];
-  const res = await fetch(`${API_BASE_URL}/api/stock/cajas`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/stock/cajas`, {
     headers: getAuthHeaders(),
   });
   if (!res.ok) throw new Error("Error al obtener cajas de pedido");
@@ -2383,7 +2635,7 @@ export async function getCajasPedido(): Promise<CajaPedidoOut[]> {
 }
 
 export async function createCajaPedido(data: CajaPedidoCreate): Promise<CajaPedidoOut> {
-  const res = await fetch(`${API_BASE_URL}/api/stock/cajas`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/stock/cajas`, {
     method: "POST",
     headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -2396,7 +2648,7 @@ export async function createCajaPedido(data: CajaPedidoCreate): Promise<CajaPedi
 }
 
 export async function updateCajaPedido(idCaja: number, data: CajaPedidoCreate): Promise<CajaPedidoOut> {
-  const res = await fetch(`${API_BASE_URL}/api/stock/cajas/${idCaja}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/stock/cajas/${idCaja}`, {
     method: "PUT",
     headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -2409,7 +2661,7 @@ export async function updateCajaPedido(idCaja: number, data: CajaPedidoCreate): 
 }
 
 export async function deleteCajaPedido(idCaja: number): Promise<{ mensaje: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/stock/cajas/${idCaja}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/stock/cajas/${idCaja}`, {
     method: "DELETE",
     headers: getAuthHeaders(),
   });
@@ -2551,7 +2803,7 @@ export async function loginUser(username: string, password: string): Promise<Log
     return { token, usuario };
   }
 
-  const res = await fetch(`${API_BASE_URL}/api/auth/login`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/auth/login`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ username, password }),
@@ -2623,7 +2875,7 @@ export async function getMe(): Promise<UsuarioItem> {
     };
   }
 
-  const res = await fetch(`${API_BASE_URL}/api/auth/me`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/auth/me`, {
     headers: getAuthHeaders(),
   });
   if (!res.ok) {
@@ -2642,7 +2894,7 @@ export async function getUsuarios(params?: {
   if (params?.sector && params.sector !== "TODOS") query.append("sector", params.sector);
   if (params?.solo_activos) query.append("solo_activos", "true");
 
-  const res = await fetch(`${API_BASE_URL}/api/usuarios?${query.toString()}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/usuarios?${query.toString()}`, {
     headers: getAuthHeaders(),
   });
   if (!res.ok) {
@@ -2653,7 +2905,7 @@ export async function getUsuarios(params?: {
 }
 
 export async function createUsuario(data: UsuarioCreateInput): Promise<UsuarioItem> {
-  const res = await fetch(`${API_BASE_URL}/api/usuarios`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/usuarios`, {
     method: "POST",
     headers: getAuthHeaders(),
     body: JSON.stringify(data),
@@ -2666,7 +2918,7 @@ export async function createUsuario(data: UsuarioCreateInput): Promise<UsuarioIt
 }
 
 export async function updateUsuario(id_usuario: number, data: UsuarioUpdateInput): Promise<UsuarioItem> {
-  const res = await fetch(`${API_BASE_URL}/api/usuarios/${id_usuario}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/usuarios/${id_usuario}`, {
     method: "PUT",
     headers: getAuthHeaders(),
     body: JSON.stringify(data),
@@ -2679,7 +2931,7 @@ export async function updateUsuario(id_usuario: number, data: UsuarioUpdateInput
 }
 
 export async function changeUsuarioPassword(id_usuario: number, password_nuevo: string): Promise<{ message: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/usuarios/${id_usuario}/password`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/usuarios/${id_usuario}/password`, {
     method: "PUT",
     headers: getAuthHeaders(),
     body: JSON.stringify({ password_nuevo }),
@@ -2692,7 +2944,7 @@ export async function changeUsuarioPassword(id_usuario: number, password_nuevo: 
 }
 
 export async function deleteUsuario(id_usuario: number): Promise<{ message: string }> {
-  const res = await fetch(`${API_BASE_URL}/api/usuarios/${id_usuario}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/usuarios/${id_usuario}`, {
     method: "DELETE",
     headers: getAuthHeaders(),
   });
@@ -2752,7 +3004,7 @@ export interface DashboardResumenResponse {
 }
 
 export async function getDashboardResumen(): Promise<DashboardResumenResponse> {
-  const res = await fetch(`${API_BASE_URL}/api/dashboard/resumen`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/dashboard/resumen`, {
     headers: getAuthHeaders(),
   });
   if (!res.ok) {
@@ -2761,6 +3013,8 @@ export async function getDashboardResumen(): Promise<DashboardResumenResponse> {
   }
   return res.json();
 }
+
+export type IngresoTipoVia = "Maritimo" | "Aereo" | "Local";
 
 export interface IngresoDetalleCreate {
   id_material: string;
@@ -2776,6 +3030,8 @@ export interface IngresoCreate {
   observacion?: string;
   confirmar_inmediato?: boolean;
   fecha_recepcion?: string;
+  fecha_estimada_llegada?: string;
+  tipo_via?: IngresoTipoVia;
   items: IngresoDetalleCreate[];
 }
 
@@ -2801,6 +3057,7 @@ export interface IngresoDetalleOut {
   cantidad_recibida?: number | null;
   conforme: boolean;
   observacion?: string;
+  cantidad_faltante?: number;
 }
 
 export interface IngresoOut {
@@ -2811,8 +3068,11 @@ export interface IngresoOut {
   deposito_en_planta: boolean;
   numero_factura: string;
   orden_compra?: string;
-  estado: "pendiente" | "parcial" | "completo";
+  estado: "pendiente" | "parcial" | "incompleto" | "completo";
   fecha_emision?: string;
+  fecha_estimada_llegada?: string | null;
+  tipo_via?: string | null;
+  cantidad_faltante?: number;
   fecha_recepcion?: string | null;
   id_usuario_creacion?: number | null;
   usuario_creacion?: string | null;
@@ -2851,7 +3111,7 @@ export async function parseInvoicePdf(file: File): Promise<ParsedInvoiceResult> 
   const token = localStorage.getItem("auth_token");
   const headers: HeadersInit = token ? { Authorization: `Bearer ${token}` } : {};
 
-  const res = await fetch(`${API_BASE_URL}/api/ingresos/parse-document`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/ingresos/parse-document`, {
     method: "POST",
     headers,
     body: formData,
@@ -2970,7 +3230,7 @@ export async function getIngresos(params?: {
   if (params?.id_proveedor && params.id_proveedor > 0) q.append("id_proveedor", String(params.id_proveedor));
   if (params?.search) q.append("search", params.search);
   const qs = q.toString() ? `?${q.toString()}` : "";
-  const res = await fetch(`${API_BASE_URL}/api/ingresos${qs}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/ingresos${qs}`, {
     headers: getAuthHeaders(),
   });
   if (!res.ok) throw new Error("Error al obtener comprobantes de ingreso");
@@ -2985,7 +3245,7 @@ export async function getIngresoById(idIngreso: number): Promise<IngresoOut> {
     return found;
   }
 
-  const res = await fetch(`${API_BASE_URL}/api/ingresos/${idIngreso}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/ingresos/${idIngreso}`, {
     headers: getAuthHeaders(),
   });
   if (!res.ok) throw new Error(`Error al obtener comprobante #${idIngreso}`);
@@ -3084,7 +3344,7 @@ export async function createIngreso(data: IngresoCreate, idUsuario?: number): Pr
   }
 
   const qs = idUsuario ? `?id_usuario=${idUsuario}` : "";
-  const res = await fetch(`${API_BASE_URL}/api/ingresos${qs}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/ingresos${qs}`, {
     method: "POST",
     headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -3147,7 +3407,7 @@ export async function confirmarRecepcionIngreso(
   }
 
   const qs = idUsuario ? `?id_usuario=${idUsuario}` : "";
-  const res = await fetch(`${API_BASE_URL}/api/ingresos/${idIngreso}/recepcion${qs}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/ingresos/${idIngreso}/recepcion${qs}`, {
     method: "PUT",
     headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -3173,7 +3433,7 @@ export async function deleteIngreso(idIngreso: number): Promise<void> {
     return;
   }
 
-  const res = await fetch(`${API_BASE_URL}/api/ingresos/${idIngreso}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/ingresos/${idIngreso}`, {
     method: "DELETE",
     headers: getAuthHeaders(),
   });
@@ -3219,7 +3479,7 @@ export async function getAuditoriaPedidos(params?: {
 
   const qs = query.toString();
   const url = `${API_BASE_URL}/api/auditoria/pedidos${qs ? `?${qs}` : ""}`;
-  const res = await fetch(url, { headers: getAuthHeaders() });
+  const res = await apiFetch(url, { headers: getAuthHeaders() });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Error al obtener historial de auditoría");
@@ -3227,8 +3487,54 @@ export async function getAuditoriaPedidos(params?: {
   return res.json();
 }
 
+export interface EventoAuditoria {
+  id_evento: number;
+  fecha: string | null;
+  entidad: string;
+  id_entidad: string | null;
+  tipo_evento: string;
+  usuario: string;
+  detalle: string;
+}
+
+export interface EventosAuditoriaResponse {
+  items: EventoAuditoria[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export async function getAuditoriaEventos(params: {
+  entidad?: string;
+  id_entidad?: string;
+  desde?: string;
+  hasta?: string;
+  page?: number;
+  page_size?: number;
+}): Promise<EventosAuditoriaResponse> {
+  const query = new URLSearchParams();
+  if (params.entidad) query.append("entidad", params.entidad);
+  if (params.id_entidad) query.append("id_entidad", params.id_entidad);
+  if (params.desde) query.append("desde", params.desde);
+  if (params.hasta) query.append("hasta", params.hasta);
+  if (params.page) query.append("page", String(params.page));
+  if (params.page_size) query.append("page_size", String(params.page_size));
+
+  const qs = query.toString();
+  const res = await apiFetch(`${API_BASE_URL}/api/auditoria/eventos${qs ? `?${qs}` : ""}`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Error al obtener los movimientos");
+  }
+  return res.json();
+}
 
 
+
+
+export type TipoDemandaDespacho = "despacho" | "stock_seguridad";
 
 export interface DespachoItem {
   id_despacho: number;
@@ -3238,11 +3544,13 @@ export interface DespachoItem {
   mes: number;
   cantidad: number;
   observacion: string | null;
+  tipo: TipoDemandaDespacho;
 }
 
 export interface DespachoUpsertInput {
   id_producto: string;
-  empresa_destino: string;
+  empresa_destino?: string;
+  tipo: TipoDemandaDespacho;
   anio: number;
   mes: number;
   cantidad: number;
@@ -3267,7 +3575,7 @@ export async function getDespachos(
     anio_hasta: String(anioHasta),
     mes_hasta: String(mesHasta),
   });
-  const res = await fetch(`${API_BASE_URL}/api/despachos?${params.toString()}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/despachos?${params.toString()}`, {
     headers: getAuthHeaders(),
   });
   if (!res.ok) {
@@ -3278,7 +3586,7 @@ export async function getDespachos(
 }
 
 export async function guardarDespachos(items: DespachoUpsertInput[]): Promise<DespachoUpsertResult> {
-  const res = await fetch(`${API_BASE_URL}/api/despachos`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/despachos`, {
     method: "PUT",
     headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
     body: JSON.stringify({ items }),
@@ -3317,7 +3625,7 @@ export interface BomExtensionResult {
 }
 
 export async function getBomExtension(): Promise<BomExtensionItem[]> {
-  const res = await fetch(`${API_BASE_URL}/api/bom/extension`, { headers: getAuthHeaders() });
+  const res = await apiFetch(`${API_BASE_URL}/api/bom/extension`, { headers: getAuthHeaders() });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Error al cargar la extensión de BOM");
@@ -3326,7 +3634,7 @@ export async function getBomExtension(): Promise<BomExtensionItem[]> {
 }
 
 export async function guardarBomExtension(data: BomExtensionInput): Promise<BomExtensionResult> {
-  const res = await fetch(`${API_BASE_URL}/api/bom/extension`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/bom/extension`, {
     method: "PUT",
     headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
     body: JSON.stringify(data),
@@ -3339,7 +3647,7 @@ export async function guardarBomExtension(data: BomExtensionInput): Promise<BomE
 }
 
 export async function eliminarBomExtension(idExtension: number): Promise<BomExtensionResult> {
-  const res = await fetch(`${API_BASE_URL}/api/bom/extension/${idExtension}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/bom/extension/${idExtension}`, {
     method: "DELETE",
     headers: getAuthHeaders(),
   });
@@ -3362,7 +3670,7 @@ export async function importarBomExtension(file: File): Promise<BomExtensionImpo
   const formData = new FormData();
   formData.append("file", file);
   const token = localStorage.getItem("auth_token");
-  const res = await fetch(`${API_BASE_URL}/api/bom/extension/importar`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/bom/extension/importar`, {
     method: "POST",
     headers: token ? { Authorization: `Bearer ${token}` } : {},
     body: formData,
@@ -3375,7 +3683,7 @@ export async function importarBomExtension(file: File): Promise<BomExtensionImpo
 }
 
 export async function getRundownMesesDisponibles(): Promise<RundownPeriodoItem[]> {
-  const res = await fetch(`${API_BASE_URL}/api/rundown/meses-disponibles`);
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/meses-disponibles`);
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Error al cargar los meses disponibles");

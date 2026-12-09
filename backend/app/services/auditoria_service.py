@@ -1,7 +1,14 @@
-from typing import Any, Dict, List, Optional
+from datetime import date
+from typing import List, Optional
 
 from app.repositories.auditoria_repository import AuditoriaRepository
-from app.schemas.auditoria import AuditListResponse, TraceEventOut, TraceOrderOut
+from app.schemas.auditoria import (
+    AuditListResponse,
+    EventoAuditoriaOut,
+    EventosAuditoriaResponse,
+    TraceEventOut,
+    TraceOrderOut,
+)
 
 
 class AuditoriaService:
@@ -48,4 +55,21 @@ class AuditoriaService:
         return AuditListResponse(
             orders=orders_out,
             total_orders=len(orders_out),
+        )
+
+    def get_eventos(
+        self,
+        entidad: Optional[str],
+        id_entidad: Optional[str],
+        desde: Optional[date],
+        hasta: Optional[date],
+        page: int,
+        page_size: int,
+    ) -> EventosAuditoriaResponse:
+        items, total = self.repository.get_eventos(entidad, id_entidad, desde, hasta, page, page_size)
+        return EventosAuditoriaResponse(
+            items=[EventoAuditoriaOut(**item) for item in items],
+            total=total,
+            page=page,
+            page_size=page_size,
         )

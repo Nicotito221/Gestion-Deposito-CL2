@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { Card, CardContent } from "../components/ui/card";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -38,6 +38,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Boxes,
+  FileSpreadsheet,
   ScrollText,
   Building2,
   Calendar,
@@ -52,7 +53,7 @@ import { toast } from "sonner";
 import {
   getMaterialesConfiguracion,
   updateMaterialConfiguracion,
-  getRundownSecciones,
+  getProveedoresAdmin,
   getReglaSugerenciaConfig,
   updateReglaSugerenciaConfig,
   getCajasPedido,
@@ -60,9 +61,11 @@ import {
   updateCajaPedido,
   deleteCajaPedido,
   searchMaterialesCatalogo,
+  importarAsignacionProveedores,
+  type AsignacionProveedorResultado,
   type MaterialConfigItem,
   type MaterialConfigListResponse,
-  type RundownSeccionItem,
+  type ProveedorAdminItem,
   type ReglaSugerenciaConfigApi,
   type CajaPedidoOut,
   type MaterialCatalogoItem,
@@ -70,6 +73,9 @@ import {
 import { useAuth } from "../context/AuthContext";
 
 export function MaterialConfig() {
+  const asignacionInputRef = useRef<HTMLInputElement>(null);
+  const [importandoAsignacion, setImportandoAsignacion] = useState<boolean>(false);
+  const [resultadoAsignacion, setResultadoAsignacion] = useState<AsignacionProveedorResultado | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [data, setData] = useState<MaterialConfigListResponse>({
     items: [],
@@ -79,7 +85,7 @@ export function MaterialConfig() {
     total_pages: 1,
   });
 
-  const [secciones, setSecciones] = useState<RundownSeccionItem[]>([]);
+  const [proveedoresTodos, setProveedoresTodos] = useState<ProveedorAdminItem[]>([]);
   const [searchInput, setSearchInput] = useState<string>("");
   const [activeSearch, setActiveSearch] = useState<string>("");
   const [selectedProvId, setSelectedProvId] = useState<string>("all");
@@ -114,32 +120,21 @@ export function MaterialConfig() {
     en_cl2: true,
   });
 
-  const proveedoresList = useMemo(() => {
-    const list: { id_proveedor: number; nombre: string; deposito_en_planta?: boolean }[] = [];
-    secciones.forEach((sec) => {
-      sec.proveedores.forEach((p) => {
-        if (!list.some((it) => it.id_proveedor === p.id_proveedor)) {
-          list.push({
-            id_proveedor: p.id_proveedor,
-            nombre: p.nombre,
-            deposito_en_planta: p.deposito_en_planta,
-          });
-        }
-      });
-    });
-    return list.sort((a, b) => a.nombre.localeCompare(b.nombre));
-  }, [secciones]);
+  const proveedoresActivos = useMemo(() => proveedoresTodos.filter((p) => p.activo), [proveedoresTodos]);
 
   const fetchProveedores = useCallback(async () => {
     try {
-      const secs = await getRundownSecciones();
-      setSecciones(secs);
+      const lista = await getProveedoresAdmin();
+      setProveedoresTodos([...lista].sort((a, b) => a.nombre.localeCompare(b.nombre)));
     } catch {
       toast.error("Error al cargar listado de proveedores");
     }
   }, []);
 
+  const configRequestRef = useRef(0);
+
   const fetchConfigList = useCallback(async () => {
+    const requestId = ++configRequestRef.current;
     setLoading(true);
     try {
       const res = await getMaterialesConfiguracion({
@@ -150,13 +145,25 @@ export function MaterialConfig() {
         page,
         page_size: pageSize,
       });
+      if (requestId !== configRequestRef.current) return;
       setData(res);
     } catch {
+      if (requestId !== configRequestRef.current) return;
       toast.error("Error al cargar configuración de materiales");
     } finally {
-      setLoading(false);
+      if (requestId === configRequestRef.current) setLoading(false);
     }
   }, [activeSearch, selectedProvId, selectedEmpaque, selectedEnCl2, page, pageSize]);
+
+  useEffect(() => {
+    const termino = searchInput.trim();
+    if (termino === activeSearch) return;
+    const timer = setTimeout(() => {
+      setActiveSearch(termino);
+      setPage(1);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [searchInput, activeSearch]);
 
   const { user: currentUser } = useAuth();
   const canEditRegla = Boolean(
@@ -199,10 +206,12 @@ export function MaterialConfig() {
       setPnSearchResults([]);
       return;
     }
+    let vigente = true;
     const timer = setTimeout(async () => {
       setSearchingPn(true);
       try {
         const res = await searchMaterialesCatalogo(pnSearchQuery.trim());
+        if (!vigente) return;
         setPnSearchResults(res.filter((m) => m.categoria !== "CAJA_PEDIDO" && m.tipo_empaque !== "caja"));
       } catch {
         setPnSearchResults([]);
@@ -210,7 +219,10 @@ export function MaterialConfig() {
         setSearchingPn(false);
       }
     }, 200);
-    return () => clearTimeout(timer);
+    return () => {
+      vigente = false;
+      clearTimeout(timer);
+    };
   }, [pnSearchQuery]);
 
   const handleOpenNewCaja = () => {
@@ -443,6 +455,19 @@ export function MaterialConfig() {
   const startRecord = data.total > 0 ? (data.page - 1) * data.page_size + 1 : 0;
   const endRecord = Math.min(data.page * data.page_size, data.total);
 
+  const handleImportarAsignacion = async (file: File) => {
+    setImportandoAsignacion(true);
+    try {
+      const resultado = await importarAsignacionProveedores(file);
+      setResultadoAsignacion(resultado);
+      await fetchConfigList();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error al importar la asignación de proveedores");
+    } finally {
+      setImportandoAsignacion(false);
+    }
+  };
+
   return (
     <div className="p-4 sm:p-8 max-w-7xl mx-auto space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -463,6 +488,28 @@ export function MaterialConfig() {
         </div>
 
         <div className="flex items-center gap-2">
+          <input
+            ref={asignacionInputRef}
+            type="file"
+            accept=".xlsx,.xlsm"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              e.target.value = "";
+              if (f) void handleImportarAsignacion(f);
+            }}
+          />
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => asignacionInputRef.current?.click()}
+            disabled={importandoAsignacion}
+            title="Excel con el PN en la columna A y el proveedor en la columna J, desde la fila 2. Los proveedores que no existen se crean."
+            className="text-xs h-9 gap-1.5"
+          >
+            <FileSpreadsheet className={`w-4 h-4 ${importandoAsignacion ? "animate-pulse" : ""}`} />
+            Asignar proveedores (Excel)
+          </Button>
           <Button
             size="sm"
             onClick={() => {
@@ -634,9 +681,10 @@ export function MaterialConfig() {
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="all">Todos los proveedores</SelectItem>
-                    {proveedoresList.map((p) => (
+                    {proveedoresTodos.map((p) => (
                       <SelectItem key={p.id_proveedor} value={String(p.id_proveedor)}>
                         {p.nombre}
+                        {p.activo ? "" : " (inactivo)"}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -939,7 +987,7 @@ export function MaterialConfig() {
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="none">Sin proveedor asignado</SelectItem>
-                      {proveedoresList.map((p) => (
+                      {proveedoresActivos.map((p) => (
                         <SelectItem key={p.id_proveedor} value={String(p.id_proveedor)}>
                           {p.nombre}
                         </SelectItem>
@@ -1401,6 +1449,48 @@ export function MaterialConfig() {
               )}
             </div>
           )}
+        </DialogContent>
+      </Dialog>
+      <Dialog open={resultadoAsignacion !== null} onOpenChange={(abierto) => !abierto && setResultadoAsignacion(null)}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Asignación masiva de proveedores</DialogTitle>
+            <DialogDescription>{resultadoAsignacion?.nombre_archivo}</DialogDescription>
+          </DialogHeader>
+          {resultadoAsignacion && (
+            <div className="space-y-3 text-xs">
+              <p>
+                {resultadoAsignacion.total_filas} filas · {resultadoAsignacion.asignados} asignados ·{" "}
+                {resultadoAsignacion.sin_cambios} sin cambios · {resultadoAsignacion.errores.length} con error
+              </p>
+              {resultadoAsignacion.proveedores_creados.length > 0 && (
+                <div className="max-h-40 overflow-y-auto rounded border border-blue-200 bg-blue-50 p-2 space-y-0.5">
+                  <p className="font-medium text-blue-900">
+                    Proveedores creados ({resultadoAsignacion.proveedores_creados.length}). Completalos desde Proveedores:
+                  </p>
+                  {resultadoAsignacion.proveedores_creados.map((nombre) => (
+                    <p key={nombre} className="text-blue-800">
+                      {nombre}
+                    </p>
+                  ))}
+                </div>
+              )}
+              {resultadoAsignacion.errores.length > 0 && (
+                <div className="max-h-60 overflow-y-auto rounded border border-amber-200 bg-amber-50 p-2 space-y-0.5">
+                  {resultadoAsignacion.errores.map((error) => (
+                    <p key={error} className="text-amber-800">
+                      {error}
+                    </p>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          <DialogFooter>
+            <Button size="sm" onClick={() => setResultadoAsignacion(null)}>
+              Cerrar
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>

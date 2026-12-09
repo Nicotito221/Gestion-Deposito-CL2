@@ -32,7 +32,7 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { toast } from "sonner";
-import { getPedidoDetalle, cancelarPedido, type PedidoOut } from "../services/api";
+import { IS_SUPABASE_ACTIVE, getPedidoDetalle, cancelarPedido, type PedidoOut } from "../services/api";
 import { useAuth } from "../context/AuthContext";
 import {
   Dialog,
@@ -54,6 +54,8 @@ const statusConfig: Record<string, { label: string; color: string }> = {
   completo: { label: "Completo", color: "bg-emerald-100 text-emerald-800 border-emerald-200" },
   cancelado: { label: "Cancelado", color: "bg-slate-100 text-slate-600 border-slate-200" },
 };
+
+const ROLES_CANCELACION = ["administrador", "gerente", "jefe", "analista", "deposito", "operario_deposito"];
 
 export function OrderDetail() {
   const navigate = useNavigate();
@@ -131,7 +133,10 @@ export function OrderDetail() {
 
   const hasRemito = Boolean(order?.id_remito || order?.estado === "completo" || order?.estado === "parcial");
   const canPrepare = user?.rol === "administrador" || user?.rol === "deposito" || user?.rol === "operario_deposito";
-  const canCancel = Boolean(order && order.estado !== "completo" && order.estado !== "cancelado");
+  const puedeCancelarPorRol = Boolean(
+    user && (ROLES_CANCELACION.includes(user.rol) || (order?.id_usuario_solicitante != null && String(order.id_usuario_solicitante) === String(user.id_usuario)))
+  );
+  const canCancel = Boolean(!IS_SUPABASE_ACTIVE && order && order.estado !== "completo" && order.estado !== "cancelado" && puedeCancelarPorRol);
 
   if (loading) {
     return (

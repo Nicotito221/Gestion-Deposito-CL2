@@ -1,12 +1,14 @@
 from datetime import date, timedelta
 import os
 import tempfile
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
+from app.core.time import get_argentina_today
 from app.repositories.despacho_repository import DespachoRepository
 from app.repositories.explosion_consumo_repository import ExplosionConsumoRepository, FilaExplosionConsumo
 from app.repositories.supply_repository import SupplyRepository
 from app.schemas.supply import DemandRowOut, SupplyConsolidateResult, SupplySummaryOut
+from app.services.conversion_orden_service import ConversionOrdenService
 from consolidate_production import ProductionConsolidator
 
 
@@ -16,8 +18,10 @@ class SupplyService:
         repository: Optional[SupplyRepository] = None,
         despacho_repository: Optional[DespachoRepository] = None,
         explosion_repository: Optional[ExplosionConsumoRepository] = None,
+        conversion_service: Optional[ConversionOrdenService] = None,
     ) -> None:
         self.repository = repository or SupplyRepository()
+        self.conversion_service = conversion_service or ConversionOrdenService()
         self.despacho_repository = despacho_repository or DespachoRepository()
         self.explosion_repository = explosion_repository or ExplosionConsumoRepository()
 
@@ -108,14 +112,21 @@ class SupplyService:
                 )
             )
 
+        parsed_items, convertidos, sin_match = self.conversion_service.aplicar(parsed_items)
+
         all_names = [os.path.basename(p) for p in (f1_paths or []) + (f2_paths or [])]
         id_importacion = self.repository.save_planned_production(
             file_names=all_names,
             items=parsed_items,
             plan_year=consolidator.plan_year,
+            pn_reemplazados=[original for original, _ in convertidos],
         )
 
         mensaje = f"Consolidación completada y guardada en base de datos (Importación #{id_importacion}): {len(parsed_items)} ítems persistidos."
+        if convertidos:
+            mensaje += f" {len(convertidos)} PN convertidos con la tabla de conversiones."
+        if sin_match:
+            mensaje += f" {len(sin_match)} PN sin BOM ni conversión: {', '.join(sin_match[:20])}{'…' if len(sin_match) > 20 else ''}."
         if f1_paths:
             try:
                 filas = self.actualizar_explosion_consumo(id_importacion)
@@ -210,12 +221,10 @@ class SupplyService:
                 k = (fecha_dt.year, fecha_dt.month)
                 month_dates.setdefault(k, set()).add(fecha_dt)
 
-        daily_month_keys: set = set()
-        if month_dates:
-            mes_inicial = min(month_dates.keys())
-            daily_month_keys = {mes_inicial} | {
-                ym for ym in self.repository.get_meses_diarios() if ym in month_dates and ym > mes_inicial
-            }
+        meses_diarios = self.repository.get_meses_diarios()
+        daily_month_keys: set = {
+            ym for ym, fechas in month_dates.items() if ym in meses_diarios or len(fechas) > 1
+        }
         if month_dates:
             consolidator.plan_year = min(month_dates.keys())[0]
 
@@ -241,7 +250,7 @@ class SupplyService:
                 consolidator.custom_tentative_dates[col_name] = sec_wed_str
                 consolidator.custom_tentative_dates[f"{fecha_dt.year}-{fecha_dt.month:02d}"] = sec_wed_str
                 consolidator.custom_tentative_dates[fecha_dt.month] = sec_wed_str
-            consolidator.register_demand_item(item)
+            consolidator.register_demand_por_codigo(item)
 
         self._agregar_despachos(consolidator, month_dates, daily_month_keys)
         return consolidator, filename, (min(month_dates.keys()) if month_dates else None)
@@ -266,7 +275,7 @@ class SupplyService:
         for (anio, mes) in {(a, m) for (_, a, m) in mensuales if (a, m) in daily_month_keys}:
             fin = date(anio + 1, 1, 1) if mes == 12 else date(anio, mes + 1, 1)
             diarios_por_mes[(anio, mes)] = self.despacho_repository.get_diario(
-                None, date(anio, mes, 1), fin - timedelta(days=1)
+                None, date(anio, mes, 1), fin - timedelta(days=1), incluir_stock_seguridad=True
             )
 
         for (prod_id, anio, mes), cant in mensuales.items():
@@ -292,6 +301,8 @@ class SupplyService:
                     consolidator.custom_tentative_dates[col_name] = sec_wed.strftime("%d.%m.%Y")
             consolidator.register_demand_item(item)
 
+        agregar_piezas_sin_hijos(consolidator, {prod_id for (prod_id, _, _), cant in mensuales.items() if cant > 0})
+
     @staticmethod
     def _aplicar_fechas_tentativas(
         consolidator: ProductionConsolidator, fechas_tentativas: Optional[Dict[str, str]]
@@ -310,13 +321,39 @@ class SupplyService:
                 fmt_date = val_clean.replace("/", ".")
             consolidator.custom_tentative_dates[col_key] = fmt_date
 
+    @staticmethod
+    def _aplicar_descuento_hoy(consolidator: ProductionConsolidator, descuento_hoy: Optional[float]) -> None:
+        if descuento_hoy:
+            consolidator.aplicar_descuento_dia(get_argentina_today(), descuento_hoy)
+
+    @staticmethod
+    def _completar_dias_sin_consumo(consolidator: ProductionConsolidator) -> None:
+        from app.repositories.supply_repository import SPANISH_MONTHS
+
+        meses = {
+            (d.year, d.month)
+            for d in (consolidator.resolve_date_obj(c) for c in consolidator.daily_columns)
+            if d is not None
+        }
+        for anio, mes in meses:
+            dia = date(anio, mes, 1)
+            while dia.month == mes:
+                col_name = f"{dia.day}-{SPANISH_MONTHS.get(mes, 'mes')}"
+                if col_name not in consolidator.daily_columns:
+                    consolidator.daily_columns.append(col_name)
+                    consolidator.custom_tentative_dates[col_name] = dia.strftime("%d.%m.%Y")
+                dia += timedelta(days=1)
+
     def export_excel(
         self,
         fecha_corte: Optional[date] = None,
         fechas_tentativas: Optional[Dict[str, str]] = None,
+        descuento_hoy: Optional[float] = None,
     ) -> Tuple[str, str]:
         consolidator, filename = self._build_consolidator_from_db()
+        self._completar_dias_sin_consumo(consolidator)
         self._aplicar_fechas_tentativas(consolidator, fechas_tentativas)
+        self._aplicar_descuento_hoy(consolidator, descuento_hoy)
         if fecha_corte is not None:
             consolidator.aplicar_fecha_corte(fecha_corte)
         temp_file = tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False)
@@ -333,9 +370,11 @@ class SupplyService:
         self,
         fecha_corte: Optional[date] = None,
         fechas_tentativas: Optional[Dict[str, str]] = None,
+        descuento_hoy: Optional[float] = None,
     ) -> Tuple[str, str]:
         consolidator, filename = self._build_consolidator_from_db()
         self._aplicar_fechas_tentativas(consolidator, fechas_tentativas)
+        self._aplicar_descuento_hoy(consolidator, descuento_hoy)
 
         temp_file = tempfile.NamedTemporaryFile(suffix=".txt", delete=False)
         temp_path = temp_file.name
@@ -347,3 +386,18 @@ class SupplyService:
         out_name = f"{base_name}_SAP_PIR{corte_sufijo}.txt"
         return temp_path, out_name
 
+
+def agregar_piezas_sin_hijos(consolidator: ProductionConsolidator, piezas: Set[str]) -> None:
+    from consolidate_production import BomItem, clean_code, format_part_number
+
+    con_hijos = {clean_code(b.codigo_sap_padre) for b in consolidator.bom_items}
+    ya_agregadas = {clean_code(b.hijo) for b in consolidator.bom_items if clean_code(b.hijo) == clean_code(b.codigo_sap_padre)}
+    for pieza in sorted(piezas):
+        canonica = clean_code(pieza)
+        if not canonica or canonica in con_hijos or canonica in ya_agregadas:
+            continue
+        codigo = format_part_number(pieza) or pieza
+        consolidator.bom_items.append(
+            BomItem(sector="Stock de seguridad", codigo_tasa=codigo, codigo_sap_padre=codigo, hijo=codigo, uso=1.0, clave=f"{canonica}{canonica}")
+        )
+        ya_agregadas.add(canonica)

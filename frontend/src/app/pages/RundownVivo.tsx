@@ -1,6 +1,6 @@
 import { useState, useMemo, useEffect, useCallback, useRef } from "react";
 import { DateInputAR } from "../components/DateInputAR";
-import { useSearchParams } from "react-router";
+import { useNavigate, useSearchParams } from "react-router";
 import { Card, CardContent } from "../components/ui/card";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
@@ -47,7 +47,6 @@ import {
   TrendingDown,
   Settings,
   FolderPlus,
-  UserPlus,
   Warehouse,
   Globe2,
   Percent,
@@ -66,26 +65,26 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { CalendarioLaboralModal } from "../components/CalendarioLaboralModal";
+import { SelectorPeriodo } from "../components/SelectorPeriodo";
 import {
   getRundownSecciones,
   createRundownSeccion,
-  createRundownProveedor,
   updateRundownProveedor,
+  getProveedoresAdmin,
+  type ProveedorAdminItem,
   getSupplierRundown,
   createRundownTransito,
   upsertRundownIngresoDia,
-  updateRundownStockInicial,
   updateRundownStockAjuste,
   deleteRundownStockAjuste,
   updateRundownScrap,
   updateRundownConsumoDia,
-  getRundownCalendarioMes,
-  saveRundownCalendarioMes,
   searchMaterialesCatalogo,
   getMaterialCatalogoInfo,
   getProveedorMateriales,
   addProveedorMaterial,
   deleteProveedorMaterial,
+  setLineaMaterial,
   updateLoteMaterial,
   getPeriodosProyeccion,
   createPeriodoProyeccion,
@@ -97,8 +96,6 @@ import {
   type RundownMaterialGrid,
   type RundownTransitoInput,
   type RundownPeriodoItem,
-  type RundownCalendarioMesOut,
-  type RundownCalendarioDia,
   type MaterialCatalogoItem,
   type RundownParametroMaterialItem,
   type RundownPeriodoProyeccionItem,
@@ -106,6 +103,86 @@ import {
   type PlanSemanalPreviewOut,
   type PlanSemanalItemConfirm,
 } from "../services/api";
+
+type TipoViaPedido = "Maritimo" | "Aereo" | "Local";
+
+interface ViaPedidoDia {
+  via: TipoViaPedido;
+  cantidad: number;
+  po?: string | null;
+  factura?: string | null;
+  obs?: string | null;
+  estado?: "planificado" | "confirmado" | null;
+  varias?: boolean;
+  porRemito?: boolean;
+}
+
+const MENSAJE_VARIAS_FACTURAS = "Varias facturas: mover desde el ingreso";
+const MENSAJE_ENTREGA_REMITO = "Entrega por remito: no se mueve desde el rundown";
+
+const CLASES_VIA_PEDIDO: Record<TipoViaPedido, string> = {
+  Maritimo: "bg-blue-100 text-blue-800 hover:bg-blue-200",
+  Aereo: "bg-purple-100 text-purple-800 hover:bg-purple-200",
+  Local: "bg-emerald-100 text-emerald-800 hover:bg-emerald-200",
+};
+
+function viasPedidoDia(d: RundownMaterialGrid["dias"][number], depositoEnPlanta: boolean): ViaPedidoDia[] {
+  const vias: ViaPedidoDia[] = [];
+  if (depositoEnPlanta && (d.plan_maritimo || 0) > 0) {
+    vias.push({ via: "Maritimo", cantidad: d.plan_maritimo, po: d.maritimo_po, factura: d.maritimo_factura, obs: d.maritimo_obs, estado: d.maritimo_estado, varias: d.maritimo_varias_facturas });
+  }
+  if (depositoEnPlanta && (d.pedidos_aereos || 0) > 0) {
+    vias.push({ via: "Aereo", cantidad: d.pedidos_aereos, po: d.aereo_po, factura: d.aereo_factura, obs: d.aereo_obs, estado: d.aereo_estado, varias: d.aereo_varias_facturas });
+  }
+  if ((d.entregas_locales || 0) > 0) {
+    vias.push({ via: "Local", cantidad: d.entregas_locales, po: d.local_po, factura: d.local_factura, obs: d.local_obs, estado: d.local_estado, varias: d.local_varias_facturas, porRemito: d.local_por_remito });
+  }
+  return vias;
+}
+
+const NOMBRES_MES = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"];
+
+function fechaLocalISO(d: Date = new Date()): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function esCeldaCritica(d: { stock_final: number; dias_cobertura: number | null }, diasRojo: number): boolean {
+  return d.stock_final <= 0 || (d.dias_cobertura !== null && d.dias_cobertura < diasRojo);
+}
+
+function coberturaOrden(dias: { dias_cobertura: number | null }[]): number {
+  let min = Infinity;
+  for (const d of dias) {
+    if (d.dias_cobertura !== null && d.dias_cobertura < min) min = d.dias_cobertura;
+  }
+  return min;
+}
+
+function diaAnteriorISO(fecha: string): string {
+  const [a, m, d] = fecha.split("-").map(Number);
+  return fechaLocalISO(new Date(a, m - 1, d - 1));
+}
+
+function formatFechaCorta(fecha: string): string {
+  const [a, m, d] = fecha.split("-");
+  return `${d}/${m}/${a}`;
+}
+
+function mesActualISO(): string {
+  return fechaLocalISO().slice(0, 7);
+}
+
+function mesSiguiente(d: Date = new Date()): { anio: number; mes: number } {
+  return d.getMonth() === 11 ? { anio: d.getFullYear() + 1, mes: 1 } : { anio: d.getFullYear(), mes: d.getMonth() + 2 };
+}
+
+function mesesFuturos(cantidad: number): { anio: number; mes: number; label: string }[] {
+  const hoy = new Date();
+  return Array.from({ length: cantidad }, (_, i) => {
+    const d = new Date(hoy.getFullYear(), hoy.getMonth() + 1 + i, 1);
+    return { anio: d.getFullYear(), mes: d.getMonth() + 1, label: `${NOMBRES_MES[d.getMonth()]} ${d.getFullYear()}` };
+  });
+}
 
 export function RundownVivo() {
   const [secciones, setSecciones] = useState<RundownSeccionItem[]>([]);
@@ -115,6 +192,7 @@ export function RundownVivo() {
   const initAlcance = searchParams.get("alcance") === "planta" ? "planta" : "total";
   const [alcance, setAlcance] = useState<"total" | "planta">(initAlcance);
   const [selectedPeriodo, setSelectedPeriodo] = useState<string>("");
+  const [materialesRecalculando, setMaterialesRecalculando] = useState<Set<string>>(new Set());
 
   const [report, setReport] = useState<RundownSupplierReport | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -173,8 +251,10 @@ export function RundownVivo() {
     dias_amarillo: number;
   }>({ dias_rojo: 5, dias_amarillo: 15 });
 
+  const navigate = useNavigate();
   const [adminModalOpen, setAdminModalOpen] = useState<boolean>(false);
-  const [adminTab, setAdminTab] = useState<"secciones" | "proveedores" | "materiales">("secciones");
+  const [adminTab, setAdminTab] = useState<"secciones" | "materiales">("secciones");
+  const [proveedoresActivos, setProveedoresActivos] = useState<ProveedorAdminItem[]>([]);
   const [adminMaterialProvId, setAdminMaterialProvId] = useState<number>(0);
   const [provMaterialesList, setProvMaterialesList] = useState<RundownParametroMaterialItem[]>([]);
   const [loadingProvMateriales, setLoadingProvMateriales] = useState<boolean>(false);
@@ -189,6 +269,7 @@ export function RundownVivo() {
     scrap_porcentaje: number;
     stock_inicial_planta: number;
     stock_inicial_total: number;
+    id_seccion: number;
   }>({
     id_material: "",
     descripcion: "",
@@ -197,34 +278,23 @@ export function RundownVivo() {
     scrap_porcentaje: 0,
     stock_inicial_planta: 0,
     stock_inicial_total: 0,
+    id_seccion: 0,
   });
   const [isAddingMaterial, setIsAddingMaterial] = useState<boolean>(false);
+  const lineasProveedorAdmin = useMemo(() => {
+    const prov = proveedoresActivos.find((p) => p.id_proveedor === adminMaterialProvId);
+    if (!prov) return [];
+    return prov.secciones.map((id, i) => ({ id_seccion: id, nombre: prov.nombres_secciones[i] ?? `Línea ${id}` }));
+  }, [proveedoresActivos, adminMaterialProvId]);
+
+  useEffect(() => {
+    if (!adminModalOpen) return;
+    getProveedoresAdmin()
+      .then((lista) => setProveedoresActivos(lista.filter((p) => p.activo)))
+      .catch(() => toast.error("Error al cargar proveedores"));
+  }, [adminModalOpen]);
   const [newSeccionForm, setNewSeccionForm] = useState({ codigo: "", nombre: "", descripcion: "" });
-  const [newProvForm, setNewProvForm] = useState({ codigo_proveedor: "", nombre: "", id_seccion: 0, deposito_en_planta: false });
   const [isSavingAdmin, setIsSavingAdmin] = useState<boolean>(false);
-  const [editProvModalOpen, setEditProvModalOpen] = useState<boolean>(false);
-  const [isSavingEditProv, setIsSavingEditProv] = useState<boolean>(false);
-  const [editProvForm, setEditProvForm] = useState<{
-    id_proveedor: number;
-    codigo_proveedor: string;
-    nombre: string;
-    id_seccion: number;
-    deposito_en_planta: boolean;
-    dias_alerta_rojo: number;
-    dias_alerta_amarillo: number;
-    doh_sugerido_planta: number;
-    activo: boolean;
-  }>({
-    id_proveedor: 0,
-    codigo_proveedor: "",
-    nombre: "",
-    id_seccion: 0,
-    deposito_en_planta: false,
-    dias_alerta_rojo: 5,
-    dias_alerta_amarillo: 15,
-    doh_sugerido_planta: 1.0,
-    activo: true,
-  });
 
   const [loteMaterialModalOpen, setLoteMaterialModalOpen] = useState<boolean>(false);
   const [editingLoteMaterial, setEditingLoteMaterial] = useState<{
@@ -241,7 +311,7 @@ export function RundownVivo() {
   const [transitoForm, setTransitoForm] = useState<RundownTransitoInput>({
     id_proveedor: 1,
     id_material: "PU188-D1800",
-    fecha_eta: "2026-09-04",
+    fecha_eta: fechaLocalISO(),
     tipo_via: "Maritimo",
     po_numero: "",
     factura_numero: "",
@@ -261,6 +331,7 @@ export function RundownVivo() {
     cantidad: number;
     po_numero: string;
     factura_numero: string;
+    factura_origen: string;
     observacion: string;
     estado: "planificado" | "confirmado";
   }>({
@@ -272,6 +343,7 @@ export function RundownVivo() {
     cantidad: 0,
     po_numero: "",
     factura_numero: "",
+    factura_origen: "",
     observacion: "",
     estado: "planificado",
   });
@@ -281,6 +353,8 @@ export function RundownVivo() {
     fecha_origen: string;
     tipo_via: "Maritimo" | "Aereo" | "Local" | "AjusteScrap";
     cantidad: number;
+    factura_numero?: string;
+    estado?: "planificado" | "confirmado";
   } | null>(null);
   const [dragOverCell, setDragOverCell] = useState<{
     id_material: string;
@@ -337,8 +411,8 @@ export function RundownVivo() {
   const [savingScrap, setSavingScrap] = useState<boolean>(false);
 
   const [calModalOpen, setCalModalOpen] = useState<boolean>(false);
-  const [calSelectedAnio, setCalSelectedAnio] = useState<number>(2026);
-  const [calSelectedMes, setCalSelectedMes] = useState<number>(10);
+  const [calSelectedAnio, setCalSelectedAnio] = useState<number>(new Date().getFullYear());
+  const [calSelectedMes, setCalSelectedMes] = useState<number>(new Date().getMonth() + 1);
 
   const [horizonteModalOpen, setHorizonteModalOpen] = useState<boolean>(false);
   const [periodosProyeccion, setPeriodosProyeccion] = useState<RundownPeriodoProyeccionItem[]>([]);
@@ -350,9 +424,9 @@ export function RundownVivo() {
     periodo_copia: string;
     observacion: string;
   }>({
-    anio: 2027,
-    mes: 3,
-    periodo_copia: "2027-02",
+    anio: mesSiguiente().anio,
+    mes: mesSiguiente().mes,
+    periodo_copia: mesActualISO(),
     observacion: "",
   });
 
@@ -374,11 +448,14 @@ export function RundownVivo() {
     }
   }, []);
 
+  const seccionInicialRef = useRef(selectedSeccionId);
+  seccionInicialRef.current = selectedSeccionId;
+
   const fetchSecciones = useCallback(async () => {
     try {
       const data = await getRundownSecciones();
       setSecciones(data);
-      if (data.length > 0 && selectedSeccionId === 0) {
+      if (data.length > 0 && seccionInicialRef.current === 0) {
         setSelectedSeccionId(data[0].id_seccion);
         if (data[0].proveedores.length > 0) {
           const howaProv = data[0].proveedores.find((p) => p.codigo_proveedor === "HOWA");
@@ -388,7 +465,7 @@ export function RundownVivo() {
     } catch {
       toast.error("Error al cargar líneas de rundown");
     }
-  }, [selectedSeccionId]);
+  }, []);
 
   useEffect(() => {
     fetchSecciones();
@@ -411,8 +488,21 @@ export function RundownVivo() {
     return activeSeccion.proveedores.find((p) => p.codigo_proveedor === selectedSupplierCode) || null;
   }, [activeSeccion, selectedSupplierCode]);
 
+  const transitoCantidadRef = useRef(transitoForm.cantidad);
+  transitoCantidadRef.current = transitoForm.cantidad;
+  const periodoAutoRef = useRef<string | null>(null);
+  const [mesesDisponibles, setMesesDisponibles] = useState<RundownPeriodoItem[]>([]);
+  const rundownRequestRef = useRef(0);
+  const provMaterialesRequestRef = useRef<number>(0);
+  const catalogoRequestRef = useRef<number>(0);
+
   const fetchRundown = useCallback(async (isSilent: boolean = false) => {
     if (!selectedSupplierCode) return;
+    if (periodoAutoRef.current !== null && periodoAutoRef.current === selectedPeriodo) {
+      periodoAutoRef.current = null;
+      return;
+    }
+    const requestId = ++rundownRequestRef.current;
     if (!isSilent) {
       setLoading(true);
     }
@@ -421,21 +511,22 @@ export function RundownVivo() {
       const data = await getSupplierRundown(
         selectedSupplierCode,
         undefined,
-        undefined,
         alcance,
         selectedPeriodo || undefined,
         selectedSeccionId || undefined
       );
+      if (requestId !== rundownRequestRef.current) return;
 
       const currentScrollX = tableContainerRef.current?.scrollLeft || 0;
       const currentScrollY = window.scrollY;
 
       setReport(data);
+      setMesesDisponibles(data.meses_disponibles);
 
       if (filterSoloRiesgo) {
         const diasRojoTarget = alcance === "planta" ? 1.0 : (data.dias_alerta_rojo ?? 5.0);
         const hasRisk = data.materiales.some((m) =>
-          m.dias.some((d) => d.alerta_quiebre || d.dias_cobertura < diasRojoTarget)
+          m.dias.some((d) => esCeldaCritica(d, diasRojoTarget))
         );
         if (!hasRisk) {
           toast.info(
@@ -446,14 +537,21 @@ export function RundownVivo() {
       }
 
       if (!selectedPeriodo || (data.meses_disponibles.length > 0 && !data.meses_disponibles.some((m) => m.periodo === selectedPeriodo))) {
-        setSelectedPeriodo(data.periodo_actual);
+        const periodoDestino =
+          data.meses_disponibles.find((m) => m.es_firme)?.periodo ??
+          data.meses_disponibles[0]?.periodo ??
+          data.periodo_actual;
+        if (periodoDestino !== selectedPeriodo && periodoDestino === data.periodo_actual) {
+          periodoAutoRef.current = periodoDestino;
+        }
+        setSelectedPeriodo(periodoDestino);
       }
-      if (data.materiales.length > 0 && transitoForm.cantidad === 0) {
+      if (data.materiales.length > 0 && transitoCantidadRef.current === 0) {
         setTransitoForm((prev) => ({
           ...prev,
           id_proveedor: data.id_proveedor,
           id_material: data.materiales[0].id_material,
-          fecha_eta: data.columnas_fechas[0] || "2026-09-01",
+          fecha_eta: data.columnas_fechas[0] || fechaLocalISO(),
         }));
       }
 
@@ -469,13 +567,14 @@ export function RundownVivo() {
         }
       });
     } catch (err) {
+      if (requestId !== rundownRequestRef.current) return;
       const msg = err instanceof Error ? err.message : "Error al consultar rundown";
       setErrorMsg(msg);
       if (!isSilent) setReport(null);
     } finally {
-      if (!isSilent) setLoading(false);
+      if (!isSilent && requestId === rundownRequestRef.current) setLoading(false);
     }
-  }, [selectedSupplierCode, alcance, selectedPeriodo, selectedSeccionId, transitoForm.cantidad]);
+  }, [selectedSupplierCode, alcance, selectedPeriodo, selectedSeccionId, filterSoloRiesgo]);
 
   useEffect(() => {
     if (activeSupplier?.tiene_parametros || selectedSupplierCode === "HOWA") {
@@ -520,16 +619,31 @@ export function RundownVivo() {
     };
   }, [alcance, report]);
 
+  const fechaApertura = useMemo(
+    () => (report?.columnas_fechas[0] ? diaAnteriorISO(report.columnas_fechas[0]) : ""),
+    [report]
+  );
+
+  const fechasStock = useMemo(
+    () => (report ? (fechaApertura ? [fechaApertura, ...report.columnas_fechas] : report.columnas_fechas) : []),
+    [report, fechaApertura]
+  );
+
+  const hayDepositoEnPlanta = useMemo(
+    () => Boolean(report?.materiales.length) && (report?.materiales.every((m) => m.deposito_en_planta) ?? false),
+    [report]
+  );
+
   const riskPoints = useMemo(() => {
     if (!report) return [];
     const items: { materialId: string; fecha: string; diasCob: number; elementId: string }[] = [];
     for (const m of report.materiales) {
       for (const d of m.dias) {
-        if (d.alerta_quiebre || d.dias_cobertura < diasRojoActual) {
+        if (esCeldaCritica(d, diasRojoActual)) {
           items.push({
             materialId: m.id_material,
             fecha: d.fecha,
-            diasCob: d.dias_cobertura,
+            diasCob: d.dias_cobertura ?? 0,
             elementId: `cell-risk-${m.id_material}-${d.fecha}`,
           });
         }
@@ -541,7 +655,7 @@ export function RundownVivo() {
   const materialesEnRiesgoCount = useMemo(() => {
     if (!report) return 0;
     return report.materiales.filter((m) =>
-      m.dias.some((d) => d.alerta_quiebre || d.dias_cobertura < diasRojoActual)
+      m.dias.some((d) => esCeldaCritica(d, diasRojoActual))
     ).length;
   }, [report, diasRojoActual]);
 
@@ -549,16 +663,17 @@ export function RundownVivo() {
     if (!report) return [];
     let list = report.materiales;
     if (filterSoloRiesgo) {
-      list = list.filter((m) => m.dias.some((d) => d.alerta_quiebre || d.dias_cobertura < diasRojoActual));
+      list = list.filter((m) => m.dias.some((d) => esCeldaCritica(d, diasRojoActual)));
       list = [...list].sort((a, b) => {
-        const minA = a.dias.length > 0 ? Math.min(...a.dias.map((d) => d.dias_cobertura)) : 999;
-        const minB = b.dias.length > 0 ? Math.min(...b.dias.map((d) => d.dias_cobertura)) : 999;
-        return minA - minB;
+        const minA = coberturaOrden(a.dias);
+        const minB = coberturaOrden(b.dias);
+        if (minA === minB) return 0;
+        return minA < minB ? -1 : 1;
       });
     }
     if (activeMaterialTab === "todos") return list;
     return list.filter((m) => m.id_material === activeMaterialTab);
-  }, [report, activeMaterialTab, filterSoloRiesgo]);
+  }, [report, activeMaterialTab, filterSoloRiesgo, diasRojoActual]);
 
   const kpis = useMemo(() => {
     if (!report) {
@@ -656,7 +771,7 @@ export function RundownVivo() {
     setTransitoForm({
       id_proveedor: provId,
       id_material: materialId || (report.materiales[0]?.id_material ?? ""),
-      fecha_eta: report.columnas_fechas[0] || "2026-09-01",
+      fecha_eta: report.columnas_fechas[0] || fechaLocalISO(),
       tipo_via: "Maritimo",
       po_numero: "",
       factura_numero: "",
@@ -693,7 +808,17 @@ export function RundownVivo() {
   } | null>(null);
   const [savingProdCell, setSavingProdCell] = useState(false);
 
-  const handleSaveProdCell = async (idMaterial: string, fecha: string, newValStr: string) => {
+  const prodCellCerradaRef = useRef(false);
+
+  const handleSaveProdCell = async (
+    idMaterial: string,
+    fecha: string,
+    newValStr: string,
+    usoActual: number,
+    esManual: boolean
+  ) => {
+    if (prodCellCerradaRef.current) return;
+    prodCellCerradaRef.current = true;
     setEditingProdCell(null);
     const trimmed = newValStr.trim();
     const numVal = trimmed === "" ? null : Number(trimmed);
@@ -701,6 +826,7 @@ export function RundownVivo() {
       toast.error("Ingrese una cantidad válida mayor o igual a 0");
       return;
     }
+    if (numVal === null ? !esManual : numVal === usoActual) return;
 
     setSavingProdCell(true);
     try {
@@ -711,12 +837,12 @@ export function RundownVivo() {
       });
       toast.success(
         numVal === null
-          ? `Producción restaurada al cálculo automático (${fecha})`
-          : `Producción manual actualizada para ${fecha}`
+          ? `Consumo restaurado al cálculo automático (${fecha})`
+          : `Consumo manual actualizado para ${fecha}`
       );
       await fetchRundown(true);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Error al actualizar producción del día");
+      toast.error(err instanceof Error ? err.message : "Error al actualizar el consumo del día");
     } finally {
       setSavingProdCell(false);
     }
@@ -731,8 +857,13 @@ export function RundownVivo() {
     existingPo?: string | null,
     existingFactura?: string | null,
     existingObs?: string | null,
-    existingEstado?: "planificado" | "confirmado" | null
+    existingEstado?: "planificado" | "confirmado" | null,
+    variasFacturas?: boolean
   ) => {
+    if (variasFacturas) {
+      toast.info(MENSAJE_VARIAS_FACTURAS);
+      return;
+    }
     setIngresoEditForm({
       id_material: materialId,
       fecha_origen: fechaEta,
@@ -742,6 +873,7 @@ export function RundownVivo() {
       cantidad: currentVal,
       po_numero: existingPo || "",
       factura_numero: existingFactura || "",
+      factura_origen: existingFactura || "",
       observacion: existingObs || "",
       estado: existingEstado || "planificado",
     });
@@ -799,6 +931,7 @@ export function RundownVivo() {
         cantidad: ingresoEditForm.cantidad,
         po_numero: ingresoEditForm.po_numero.trim() || undefined,
         factura_numero: ingresoEditForm.factura_numero.trim() || undefined,
+        factura_origen: ingresoEditForm.factura_origen.trim(),
         observacion: ingresoEditForm.observacion.trim() || undefined,
         fecha_origen: isShifted ? ingresoEditForm.fecha_origen : undefined,
         estado: ingresoEditForm.estado,
@@ -806,7 +939,7 @@ export function RundownVivo() {
       });
       toast.success(
         isShifted
-          ? `Pedido desplazado del ${ingresoEditForm.fecha_origen} al ${ingresoEditForm.fecha_eta}`
+          ? `Ingreso actualizado y movido del ${ingresoEditForm.fecha_origen} al ${ingresoEditForm.fecha_eta}`
           : "Ingreso actualizado correctamente"
       );
       setEditIngresoModalOpen(false);
@@ -834,6 +967,7 @@ export function RundownVivo() {
             fecha_eta: ingresoEditForm.fecha_eta,
             tipo_via: ingresoEditForm.tipo_via,
             cantidad: 0,
+            factura_numero: ingresoEditForm.factura_origen.trim() || undefined,
             destino: alcance,
           });
           if (ingresoEditForm.fecha_origen && ingresoEditForm.fecha_origen !== ingresoEditForm.fecha_eta) {
@@ -843,6 +977,7 @@ export function RundownVivo() {
               fecha_eta: ingresoEditForm.fecha_origen,
               tipo_via: ingresoEditForm.tipo_via,
               cantidad: 0,
+              factura_numero: ingresoEditForm.factura_origen.trim() || undefined,
               destino: alcance,
             });
           }
@@ -872,81 +1007,34 @@ export function RundownVivo() {
       return;
     }
 
-    const { id_material, fecha_origen, tipo_via, cantidad } = draggedPedido;
+    const { id_material, fecha_origen, tipo_via, cantidad, factura_numero, estado } = draggedPedido;
     const currentScrollX = tableContainerRef.current?.scrollLeft || 0;
     const currentScrollY = window.scrollY;
 
     setDraggedPedido(null);
     setDragOverCell(null);
 
-    // Optimistic UI update immediately in memory
+    setMaterialesRecalculando((prev) => new Set(prev).add(id_material));
     setReport((prevReport) => {
       if (!prevReport) return prevReport;
       return {
         ...prevReport,
         materiales: prevReport.materiales.map((m) => {
           if (m.id_material !== id_material) return m;
-          const newDias = m.dias.map((d) => {
-            let pMar = d.plan_maritimo;
-            let pAer = d.pedidos_aereos;
-            let pLoc = d.entregas_locales || 0;
-
-            if (d.fecha === fecha_origen) {
-              if (tipo_via === "Local") {
-                pLoc = Math.max(0, pLoc - cantidad);
-              } else {
-                const subMar = Math.min(pMar, cantidad);
-                pMar -= subMar;
-                const rem = cantidad - subMar;
-                if (rem > 0) pAer = Math.max(0, pAer - rem);
-              }
+          const dias = m.dias.map((d) => {
+            const esOrigen = d.fecha === fecha_origen;
+            const esDestino = d.fecha === targetFecha;
+            if (!esOrigen && !esDestino) return d;
+            const signo = esDestino ? cantidad : -cantidad;
+            if (tipo_via === "Local") {
+              return { ...d, entregas_locales: Math.max(0, (d.entregas_locales || 0) + signo) };
             }
-            if (d.fecha === targetFecha) {
-              if (tipo_via === "Aereo") {
-                pAer += cantidad;
-              } else if (tipo_via === "Local") {
-                pLoc += cantidad;
-              } else {
-                pMar += cantidad;
-              }
+            if (tipo_via === "Aereo") {
+              return { ...d, pedidos_aereos: Math.max(0, d.pedidos_aereos + signo) };
             }
-            return {
-              ...d,
-              plan_maritimo: pMar,
-              pedidos_aereos: pAer,
-              entregas_locales: pLoc,
-            };
+            return { ...d, plan_maritimo: Math.max(0, d.plan_maritimo + signo) };
           });
-
-          let runningStock = alcance === "planta" ? m.stock_inicial_planta : m.stock_inicial_total;
-          let lastDiasCob = 0;
-          const recalculatedDias = newDias.map((d) => {
-            if (d.tiene_ajuste) {
-              runningStock = d.stock_final;
-            } else {
-              runningStock = Math.round(
-                runningStock - d.uso + (d.plan_maritimo + d.pedidos_aereos + d.entregas_locales) - d.ajuste_scrap
-              );
-            }
-            let diasCob = 0;
-            if (d.uso > 0) {
-              diasCob = Math.round((runningStock / d.uso) * 100) / 100;
-              lastDiasCob = diasCob;
-            } else if (runningStock > 0) {
-              diasCob = lastDiasCob;
-            }
-            return {
-              ...d,
-              stock_final: runningStock,
-              dias_cobertura: diasCob,
-              alerta_quiebre: diasCob < 5 || runningStock <= 0,
-            };
-          });
-
-          return {
-            ...m,
-            dias: recalculatedDias,
-          };
+          return { ...m, dias };
         }),
       };
     });
@@ -959,8 +1047,11 @@ export function RundownVivo() {
         fecha_eta: targetFecha,
         tipo_via,
         cantidad,
+        factura_numero,
         fecha_origen,
+        estado,
         destino: alcance,
+        solo_mover: true,
       });
       toast.success(`Pedido desplazado del ${fecha_origen} al ${targetFecha}`);
       await fetchRundown(true);
@@ -968,6 +1059,11 @@ export function RundownVivo() {
       toast.error(err instanceof Error ? err.message : "Error al desplazar pedido");
       await fetchRundown(true);
     } finally {
+      setMaterialesRecalculando((prev) => {
+        const next = new Set(prev);
+        next.delete(id_material);
+        return next;
+      });
       requestAnimationFrame(() => {
         if (tableContainerRef.current && currentScrollX > 0) {
           tableContainerRef.current.scrollLeft = currentScrollX;
@@ -984,7 +1080,8 @@ export function RundownVivo() {
 
   const handleOpenStockModal = (mat: RundownMaterialGrid, targetFecha?: string) => {
     if (!report) return;
-    const fechaToUse = targetFecha || report.columnas_fechas[0] || "";
+    const primeraFecha = report.columnas_fechas[0];
+    const fechaToUse = targetFecha || (primeraFecha ? diaAnteriorISO(primeraFecha) : "");
     const dayCell = mat.dias.find((d) => d.fecha === fechaToUse);
     const initialVal = dayCell
       ? Math.round(dayCell.stock_final)
@@ -992,7 +1089,7 @@ export function RundownVivo() {
         ? Math.round(mat.stock_inicial_planta)
         : Math.round(mat.stock_inicial_total);
 
-    const isDepPlanta = Boolean(activeSupplier?.deposito_en_planta);
+    const isDepPlanta = mat.deposito_en_planta;
     const provId = mat.id_proveedor || report.id_proveedor;
 
     let initPlanta = 0;
@@ -1007,7 +1104,7 @@ export function RundownVivo() {
       initPlanta = initialVal;
       initCl2 = Math.max(0, Math.round(mat.stock_cl2_actual ?? 0));
     } else {
-      initCl2 = Math.max(0, Math.round(mat.stock_cl2_actual ?? 0));
+      initCl2 = Math.max(0, Math.round(mat.stock_inicial_total - mat.stock_inicial_planta));
       initPlanta = Math.round(initialVal - initCl2);
     }
 
@@ -1144,134 +1241,40 @@ export function RundownVivo() {
     }
   };
 
-  const handleCreateProveedor = async () => {
-    if (!newProvForm.nombre.trim()) {
-      toast.error("El nombre del proveedor es obligatorio");
-      return;
-    }
-    const cod = newProvForm.codigo_proveedor.trim() || newProvForm.nombre.trim().toUpperCase().replace(/\s+/g, "_");
-    setIsSavingAdmin(true);
-    try {
-      await createRundownProveedor({
-        codigo_proveedor: cod,
-        nombre: newProvForm.nombre.trim().toUpperCase(),
-        id_seccion: newProvForm.id_seccion > 0 ? newProvForm.id_seccion : (selectedSeccionId || undefined),
-        deposito_en_planta: newProvForm.deposito_en_planta,
-      });
-      toast.success("Proveedor registrado correctamente");
-      setNewProvForm({ codigo_proveedor: "", nombre: "", id_seccion: selectedSeccionId, deposito_en_planta: false });
-      await fetchSecciones();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Error al registrar proveedor");
-    } finally {
-      setIsSavingAdmin(false);
-    }
-  };
-
-  const handleToggleDepositoEnPlanta = async (prov: RundownProveedorItem) => {
-    const nextVal = !prov.deposito_en_planta;
-    try {
-      await updateRundownProveedor(prov.id_proveedor, { deposito_en_planta: nextVal });
-      toast.success(
-        nextVal
-          ? `Depósito unificado en Planta para ${prov.nombre}`
-          : `Depósito CL2 habilitado para ${prov.nombre}`
-      );
-      await fetchSecciones();
-      if (selectedSupplierCode === prov.codigo_proveedor) {
-        await fetchRundown(true);
-      }
-    } catch {
-      toast.error("Error al actualizar configuración de depósito");
-    }
-  };
-
-  const handleReassignProveedor = async (idProveedor: number, newSeccionId: number) => {
-    try {
-      await updateRundownProveedor(idProveedor, { id_seccion: newSeccionId });
-      toast.success("Línea del proveedor actualizada");
-      await fetchSecciones();
-    } catch {
-      toast.error("Error al reasignar proveedor");
-    }
-  };
-
-  const handleOpenEditProveedor = (prov: RundownProveedorItem) => {
-    setEditProvForm({
-      id_proveedor: prov.id_proveedor,
-      codigo_proveedor: prov.codigo_proveedor,
-      nombre: prov.nombre,
-      id_seccion: prov.id_seccion,
-      deposito_en_planta: Boolean(prov.deposito_en_planta),
-      dias_alerta_rojo: prov.dias_alerta_rojo ?? 5,
-      dias_alerta_amarillo: prov.dias_alerta_amarillo ?? 15,
-      doh_sugerido_planta: prov.doh_sugerido_planta ?? 1.0,
-      activo: prov.activo,
-    });
-    setEditProvModalOpen(true);
-  };
-
-  const handleSubmitEditProveedor = async () => {
-    if (!editProvForm.id_proveedor) return;
-    if (!editProvForm.nombre.trim()) {
-      toast.error("El nombre del proveedor no puede estar vacío");
-      return;
-    }
-    if (editProvForm.dias_alerta_amarillo <= editProvForm.dias_alerta_rojo) {
-      toast.error("El umbral amarillo debe ser mayor que el umbral rojo");
-      return;
-    }
-    setIsSavingEditProv(true);
-    try {
-      await updateRundownProveedor(editProvForm.id_proveedor, {
-        nombre: editProvForm.nombre.trim(),
-        id_seccion: editProvForm.id_seccion,
-        deposito_en_planta: editProvForm.deposito_en_planta,
-        dias_alerta_rojo: Number(editProvForm.dias_alerta_rojo),
-        dias_alerta_amarillo: Number(editProvForm.dias_alerta_amarillo),
-        doh_sugerido_planta: Number(editProvForm.doh_sugerido_planta),
-        activo: editProvForm.activo,
-      });
-      toast.success("Proveedor actualizado correctamente");
-      setEditProvModalOpen(false);
-      await fetchSecciones();
-      if (selectedSupplierCode === editProvForm.codigo_proveedor) {
-        await fetchRundown(true);
-      }
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Error al actualizar proveedor");
-    } finally {
-      setIsSavingEditProv(false);
-    }
-  };
-
   const fetchProvMateriales = useCallback(async (idProv: number) => {
     if (!idProv) return;
+    const requestId = ++provMaterialesRequestRef.current;
     setLoadingProvMateriales(true);
     try {
       const list = await getProveedorMateriales(idProv);
+      if (requestId !== provMaterialesRequestRef.current) return;
       setProvMaterialesList(list);
     } catch {
+      if (requestId !== provMaterialesRequestRef.current) return;
       toast.error("Error al cargar materiales del proveedor");
     } finally {
-      setLoadingProvMateriales(false);
+      if (requestId === provMaterialesRequestRef.current) setLoadingProvMateriales(false);
     }
   }, []);
 
   const handleSearchCatalogo = async (query: string) => {
     setCatalogoSearchQuery(query);
+    const requestId = ++catalogoRequestRef.current;
     if (!query.trim()) {
       setCatalogoSearchResults([]);
+      setIsSearchingCatalogo(false);
       return;
     }
     setIsSearchingCatalogo(true);
     try {
       const res = await searchMaterialesCatalogo(query.trim());
+      if (requestId !== catalogoRequestRef.current) return;
       setCatalogoSearchResults(res);
     } catch {
+      if (requestId !== catalogoRequestRef.current) return;
       toast.error("Error al buscar en catálogo de materiales");
     } finally {
-      setIsSearchingCatalogo(false);
+      if (requestId === catalogoRequestRef.current) setIsSearchingCatalogo(false);
     }
   };
 
@@ -1350,12 +1353,13 @@ export function RundownVivo() {
     try {
       const res = await addProveedorMaterial(adminMaterialProvId, {
         id_material: newMaterialForm.id_material.trim().toUpperCase(),
-        descripcion: newMaterialForm.descripcion.trim(),
-        unidad: newMaterialForm.unidad.trim() || "MTS",
-        lote_mts: newMaterialForm.lote_mts,
-        scrap_porcentaje: newMaterialForm.scrap_porcentaje / 100,
-        stock_inicial_planta: Math.round(newMaterialForm.stock_inicial_planta),
-        stock_inicial_total: Math.round(newMaterialForm.stock_inicial_total),
+        descripcion: newMaterialForm.descripcion.trim() || undefined,
+        scrap_porcentaje: newMaterialForm.scrap_porcentaje > 0 ? newMaterialForm.scrap_porcentaje / 100 : undefined,
+        stock_inicial_planta:
+          newMaterialForm.stock_inicial_planta > 0 ? Math.round(newMaterialForm.stock_inicial_planta) : undefined,
+        stock_inicial_total:
+          newMaterialForm.stock_inicial_total > 0 ? Math.round(newMaterialForm.stock_inicial_total) : undefined,
+        id_seccion: newMaterialForm.id_seccion > 0 ? newMaterialForm.id_seccion : undefined,
       });
       toast.success(res.mensaje);
       setNewMaterialForm({
@@ -1366,18 +1370,35 @@ export function RundownVivo() {
         scrap_porcentaje: 0,
         stock_inicial_planta: 0,
         stock_inicial_total: 0,
+        id_seccion: 0,
       });
       setCatalogoSearchQuery("");
       await fetchProvMateriales(adminMaterialProvId);
       await fetchSecciones();
-      if (activeSupplier && activeSupplier.id_proveedor === adminMaterialProvId) {
-        await fetchRundown();
-      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Error al agregar material";
       toast.error(msg);
     } finally {
       setIsAddingMaterial(false);
+    }
+  };
+
+  const handleCambiarLineaMaterial = async (idParametro: number, valor: string) => {
+    const idSeccion = valor === "auto" ? null : parseInt(valor, 10);
+    try {
+      await setLineaMaterial(adminMaterialProvId, idParametro, idSeccion);
+      setProvMaterialesList((prev) =>
+        prev.map((m) =>
+          m.id_parametro === idParametro
+            ? { ...m, id_seccion: idSeccion, id_seccion_efectiva: idSeccion ?? lineasProveedorAdmin[0]?.id_seccion ?? null }
+            : m
+        )
+      );
+      if (activeSupplier) {
+        await fetchRundown();
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error al cambiar la línea del material");
     }
   };
 
@@ -1443,9 +1464,9 @@ export function RundownVivo() {
   }, []);
 
   const handleOpenHorizonteModal = () => {
-    let nextAnio = 2027;
-    let nextMes = 3;
-    let baseCopia = "2027-02";
+    let nextAnio = mesSiguiente().anio;
+    let nextMes = mesSiguiente().mes;
+    let baseCopia = mesActualISO();
 
     if (report && report.meses_disponibles.length > 0) {
       const last = report.meses_disponibles[report.meses_disponibles.length - 1];
@@ -1475,8 +1496,12 @@ export function RundownVivo() {
       const res = await createPeriodoProyeccion(newProyeccionForm);
       toast.success(res.mensaje);
       await fetchPeriodosProyeccion();
-      await fetchRundown();
-      setSelectedPeriodo(`${newProyeccionForm.anio}-${newProyeccionForm.mes.toString().padStart(2, "0")}`);
+      const nuevoPeriodo = `${newProyeccionForm.anio}-${newProyeccionForm.mes.toString().padStart(2, "0")}`;
+      if (nuevoPeriodo === selectedPeriodo) {
+        await fetchRundown();
+      } else {
+        setSelectedPeriodo(nuevoPeriodo);
+      }
       setHorizonteModalOpen(false);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Error al agregar proyección";
@@ -1507,8 +1532,8 @@ export function RundownVivo() {
         targetAnio = parts[0];
         targetMes = parts[1];
       } else {
-        targetAnio = 2026;
-        targetMes = 10;
+        targetAnio = new Date().getFullYear();
+        targetMes = new Date().getMonth() + 1;
       }
     }
     setCalSelectedAnio(targetAnio);
@@ -1638,14 +1663,14 @@ export function RundownVivo() {
                 <span>Rundown TBAR</span>
               </button>
             </div>
-            {activeSupplier?.deposito_en_planta && (
+            {hayDepositoEnPlanta && (
               <Badge className="bg-blue-50 text-blue-700 border-blue-200 text-[11px] font-medium py-0.5">
                 Depósito en Planta (Stock Unificado)
               </Badge>
             )}
           </div>
           <p className="text-xs text-slate-500">
-            {activeSupplier?.deposito_en_planta
+            {hayDepositoEnPlanta
               ? "Depósito unificado en Planta: el inventario y consumos aplican directamente en planta sin stock intermedio CL2."
               : alcance === "planta"
                 ? "Rundown Warehouse / CL2: Planificación para abastecimiento y seguimiento de inventario operativo en planta y reposición desde CL2."
@@ -1678,7 +1703,7 @@ export function RundownVivo() {
             variant="outline"
             size="sm"
             onClick={() => {
-              const [a, m] = (selectedPeriodo || "2026-10").split("-").map(Number);
+              const [a, m] = (selectedPeriodo || mesActualISO()).split("-").map(Number);
               handleOpenCalendarioModal(a, m);
             }}
             className="flex items-center gap-1.5 text-slate-700 hover:text-slate-900 border-slate-300 shadow-xs"
@@ -1700,7 +1725,7 @@ export function RundownVivo() {
           <Button
             variant="outline"
             size="sm"
-            onClick={fetchRundown}
+            onClick={() => fetchRundown()}
             disabled={loading || !activeSupplier?.tiene_parametros}
             className="flex items-center gap-1.5"
           >
@@ -1807,37 +1832,16 @@ export function RundownVivo() {
 
           <div className="h-4 w-px bg-slate-200 hidden sm:block" />
 
-          {report && report.meses_disponibles && report.meses_disponibles.length > 0 && (
+          {mesesDisponibles.length > 0 && (
             <div className="flex items-center gap-2">
               <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
                 Período:
               </span>
-              <Select
+              <SelectorPeriodo
+                periodos={mesesDisponibles}
                 value={selectedPeriodo}
-                onValueChange={(val) => setSelectedPeriodo(val)}
-              >
-                <SelectTrigger className="h-8 w-60 text-xs font-medium bg-slate-50/50 border-slate-300">
-                  <SelectValue placeholder="Seleccionar Período" />
-                </SelectTrigger>
-                <SelectContent className="min-w-[15rem]">
-                  {report.meses_disponibles.map((p) => (
-                    <SelectItem key={p.periodo} value={p.periodo} className="text-xs">
-                      <div className="flex items-center justify-between w-full gap-2">
-                        <span>{p.label}</span>
-                        {p.es_firme ? (
-                          <Badge className="bg-emerald-600 text-white text-[9px] px-1 py-0 h-4">Firme</Badge>
-                        ) : p.es_finalizado ? (
-                          <Badge variant="outline" className="text-[9px] px-1 py-0 h-4 border-slate-300 bg-slate-100 text-slate-500 font-normal">Finalizado</Badge>
-                        ) : p.es_proyectado_manual ? (
-                          <Badge variant="outline" className="text-[9px] px-1 py-0 h-4 border-purple-300 bg-purple-50 text-purple-700">Extendido</Badge>
-                        ) : (
-                          <Badge variant="outline" className="text-[9px] px-1 py-0 h-4 border-slate-300 text-slate-500">Proy.</Badge>
-                        )}
-                      </div>
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                onChange={setSelectedPeriodo}
+              />
 
               <Button
                 size="sm"
@@ -1863,7 +1867,7 @@ export function RundownVivo() {
               size="sm"
               variant="ghost"
               onClick={() => {
-                const [a, m] = (selectedPeriodo || "2026-10").split("-").map(Number);
+                const [a, m] = (selectedPeriodo || mesActualISO()).split("-").map(Number);
                 handleOpenCalendarioModal(a, m);
               }}
               className="h-7 text-xs text-blue-600 hover:text-blue-800 hover:bg-blue-50 px-2 font-medium"
@@ -1925,7 +1929,7 @@ export function RundownVivo() {
                   <p className="text-xs font-medium text-slate-500">Alertas de Cobertura</p>
                   <div className="flex items-center gap-2">
                     <h3 className={`text-base font-bold ${kpis.quiebresCount > 0 ? "text-red-700" : "text-emerald-700"}`}>
-                      {kpis.quiebresCount} {kpis.quiebresCount === 1 ? "día en riesgo" : "días en riesgo"}
+                      {kpis.quiebresCount} {kpis.quiebresCount === 1 ? "celda en riesgo" : "celdas en riesgo"}
                     </h3>
                     <Badge className={kpis.quiebresCount > 0 ? "bg-red-600 text-white text-[10px] px-1.5 py-0" : "bg-emerald-600 text-white text-[10px] px-1.5 py-0"}>
                       {`< ${diasRojoActual}d`}
@@ -2072,7 +2076,11 @@ export function RundownVivo() {
                 </div>
               ) : (
                 filteredMaterials.map((mat, idx) => (
-                  <div key={mat.id_material} className={`p-0 ${idx > 0 ? "border-t-4 border-[oklch(0.59_0_0)]" : ""}`}>
+                  <div
+                    key={mat.id_material}
+                    className={`p-0 transition-opacity ${idx > 0 ? "border-t-4 border-[oklch(0.59_0_0)]" : ""} ${materialesRecalculando.has(mat.id_material) ? "opacity-60 pointer-events-none" : ""}`}
+                    aria-busy={materialesRecalculando.has(mat.id_material)}
+                  >
                     <div className="bg-[oklch(0.59_0_0)] border-b border-[oklch(0.50_0_0)]">
                       <div className="sticky left-0 z-20 px-4 py-2 flex items-center gap-3 w-fit bg-[oklch(0.59_0_0)] border-r border-[oklch(0.50_0_0)] shadow-xs">
                         <span className="font-mono text-base font-bold text-white tracking-wide">
@@ -2099,7 +2107,7 @@ export function RundownVivo() {
                           size="sm"
                           onClick={() => handleOpenStockModal(mat)}
                           className="h-7 text-xs flex items-center gap-1 text-slate-800 border border-slate-300 bg-white/95 hover:bg-white shadow-xs font-medium"
-                          title="Ajustar stock inicial"
+                          title="Ajustar stock inicial (cierre del día anterior al primer día)"
                         >
                           <Edit3 className="w-3 h-3 text-slate-500" />
                           <span>Editar Stock</span>
@@ -2143,7 +2151,7 @@ export function RundownVivo() {
                         <tr className="hover:bg-slate-50/50">
                           <td className="sticky left-0 z-10 bg-white font-medium text-slate-600 px-3 py-1.5 border-r border-slate-200 flex items-center gap-1.5">
                             <span className="w-2 h-2 rounded-full bg-slate-300" />
-                            <span>Producción</span>
+                            <span>Consumo (material)</span>
                           </td>
                           {mat.dias.map((d) => {
                             const isEditingProd =
@@ -2153,21 +2161,22 @@ export function RundownVivo() {
                               <td
                                 key={d.fecha}
                                 className={`px-1 py-1 text-center font-mono border-r border-slate-100 cursor-pointer transition-colors ${
-                                  d.tiene_consumo_manual
+                                  Boolean(d.tiene_consumo_manual)
                                     ? "bg-amber-50/70 hover:bg-amber-100/70 text-amber-900 font-bold"
                                     : "text-slate-700 hover:bg-indigo-50/60"
                                 }`}
                                 title={
-                                  d.tiene_consumo_manual
-                                    ? "Producción/consumo editado manualmente (sin scrap). Clic para editar o vaciar para restaurar automático."
-                                    : "Clic para editar producción/consumo real del día"
+                                  Boolean(d.tiene_consumo_manual)
+                                    ? "Consumo editado manualmente. Clic para editar o vaciar para restaurar automático."
+                                    : "Clic para editar el consumo del material del día"
                                 }
                                 onClick={() => {
                                   if (!isEditingProd && !savingProdCell) {
+                                    prodCellCerradaRef.current = false;
                                     setEditingProdCell({
                                       idMaterial: mat.id_material,
                                       fecha: d.fecha,
-                                      value: String(d.produccion_vehiculos || 0),
+                                      value: String(d.uso),
                                     });
                                   }
                                 }}
@@ -2189,7 +2198,9 @@ export function RundownVivo() {
                                       handleSaveProdCell(
                                         mat.id_material,
                                         d.fecha,
-                                        editingProdCell.value
+                                        editingProdCell.value,
+                                        d.uso,
+                                        Boolean(d.tiene_consumo_manual)
                                       )
                                     }
                                     onKeyDown={(e) => {
@@ -2197,16 +2208,19 @@ export function RundownVivo() {
                                         handleSaveProdCell(
                                           mat.id_material,
                                           d.fecha,
-                                          editingProdCell.value
+                                          editingProdCell.value,
+                                          d.uso,
+                                          Boolean(d.tiene_consumo_manual)
                                         );
                                       } else if (e.key === "Escape") {
+                                        prodCellCerradaRef.current = true;
                                         setEditingProdCell(null);
                                       }
                                     }}
                                     className="w-16 text-center text-xs font-mono font-bold border border-indigo-400 rounded px-1 py-0.5 bg-white text-indigo-900 focus:outline-none focus:ring-1 focus:ring-indigo-500"
                                   />
-                                ) : d.produccion_vehiculos > 0 || d.tiene_consumo_manual ? (
-                                  d.produccion_vehiculos.toLocaleString()
+                                ) : d.uso > 0 || d.tiene_consumo_manual ? (
+                                  d.uso.toLocaleString(undefined, { maximumFractionDigits: 1 })
                                 ) : (
                                   "—"
                                 )}
@@ -2244,20 +2258,9 @@ export function RundownVivo() {
                               <span>Pedido</span>
                             </td>
                             {mat.dias.map((d) => {
-                              const isPlantaOnly = report.deposito_en_planta;
-                              const pedidoVal = isPlantaOnly
-                                ? ((d.plan_maritimo || 0) + (d.pedidos_aereos || 0) + (d.entregas_locales || 0))
-                                : (d.entregas_locales || 0);
-                              const viaToUse: "Maritimo" | "Aereo" | "Local" = isPlantaOnly
-                                ? ((d.entregas_locales || 0) > 0 ? "Local" : ((d.pedidos_aereos || 0) > 0 ? "Aereo" : "Maritimo"))
-                                : "Local";
-                              const existingPo = viaToUse === "Local" ? d.local_po : (viaToUse === "Aereo" ? d.aereo_po : d.maritimo_po);
-                              const existingFactura = viaToUse === "Local" ? d.local_factura : (viaToUse === "Aereo" ? d.aereo_factura : d.maritimo_factura);
-                              const existingObs = viaToUse === "Local" ? d.local_obs : (viaToUse === "Aereo" ? d.aereo_obs : d.maritimo_obs);
-                              const existingEstado = viaToUse === "Local" ? d.local_estado : (viaToUse === "Aereo" ? d.aereo_estado : d.maritimo_estado);
-                              const isBeingDragged =
-                                draggedPedido?.id_material === mat.id_material &&
-                                draggedPedido?.fecha_origen === d.fecha;
+                              const vias = viasPedidoDia(d, mat.deposito_en_planta);
+                              const viaDefault: TipoViaPedido = vias[0]?.via ?? (mat.deposito_en_planta ? "Maritimo" : "Local");
+                              const pedidoTotal = vias.reduce((acc, v) => acc + v.cantidad, 0);
                               const isDropTarget =
                                 dragOverCell?.id_material === mat.id_material &&
                                 dragOverCell?.fecha === d.fecha;
@@ -2270,16 +2273,16 @@ export function RundownVivo() {
                                 <td
                                   key={d.fecha}
                                   onClick={() => {
-                                    if (!draggedPedido) {
-                                      handleCellClickIngreso(mat.id_material, d.fecha, d.dia_nombre, viaToUse, pedidoVal, existingPo, existingFactura, existingObs, existingEstado);
-                                    }
+                                    if (draggedPedido) return;
+                                    const v = vias[0];
+                                    handleCellClickIngreso(mat.id_material, d.fecha, d.dia_nombre, viaDefault, v?.cantidad ?? 0, v?.po, v?.factura, v?.obs, v?.estado, v?.varias);
                                   }}
                                   onDragOver={(e) => {
                                     if (isValidDropZone) {
                                       e.preventDefault();
                                       e.dataTransfer.dropEffect = "move";
                                       if (dragOverCell?.fecha !== d.fecha) {
-                                        setDragOverCell({ id_material: mat.id_material, fecha: d.fecha, tipo_via: viaToUse });
+                                        setDragOverCell({ id_material: mat.id_material, fecha: d.fecha, tipo_via: viaDefault });
                                       }
                                     }
                                   }}
@@ -2299,46 +2302,72 @@ export function RundownVivo() {
                                         ? "hover:bg-blue-100/60"
                                         : "hover:bg-blue-100/70"
                                     }`}
-                                  title={pedidoVal > 0 ? "Arrastra para mover de día o haz clic para editar" : "Haz clic para cargar pedido"}
+                                  title={pedidoTotal > 0 ? "Arrastra para mover de día o haz clic para editar" : "Haz clic para cargar pedido"}
                                 >
-                                  {pedidoVal > 0 ? (
-                                    <span
-                                      draggable
-                                      onDragStart={(e) => {
-                                        e.stopPropagation();
-                                        e.dataTransfer.setData("text/plain", `${mat.id_material}:${d.fecha}`);
-                                        e.dataTransfer.effectAllowed = "move";
-                                        setDraggedPedido({
-                                          id_material: mat.id_material,
-                                          fecha_origen: d.fecha,
-                                          tipo_via: viaToUse,
-                                          cantidad: pedidoVal,
-                                        });
-                                      }}
-                                      onDragEnd={() => {
-                                        setDraggedPedido(null);
-                                        setDragOverCell(null);
-                                      }}
-                                      className={`inline-flex items-center gap-0.5 bg-blue-100 text-blue-800 font-bold px-1.5 py-0.5 rounded text-[11px] hover:bg-blue-200 cursor-grab active:cursor-grabbing select-none transition-all shadow-sm ${isBeingDragged ? "opacity-30 scale-95" : ""
-                                        }`}
-                                    >
-                                      <GripVertical className="w-2.5 h-2.5 opacity-50 -ml-0.5" />
-                                      +{pedidoVal.toLocaleString()}
-                                      {(existingFactura || existingPo) && (
-                                        <span className="text-[9px] font-mono text-blue-950 font-normal ml-0.5 px-1 py-0 bg-blue-200/80 rounded">
-                                          #{existingFactura || existingPo}
-                                        </span>
-                                      )}
-                                      {existingEstado === "confirmado" ? (
-                                        <span className="text-[9px] font-semibold text-emerald-700 ml-0.5 px-1 py-0 bg-emerald-100 border border-emerald-300 rounded" title="Ingreso Confirmado en Stock">
-                                          ✓ Conf
-                                        </span>
-                                      ) : (
-                                        <span className="text-[9px] font-normal text-slate-500 ml-0.5 px-1 py-0 bg-slate-100 rounded" title="Planificación estimada">
-                                          Plan
-                                        </span>
-                                      )}
-                                    </span>
+                                  {vias.length > 0 ? (
+                                    <div className="flex flex-col items-center gap-0.5">
+                                      {vias.map((v) => {
+                                        const isBeingDragged =
+                                          draggedPedido?.id_material === mat.id_material &&
+                                          draggedPedido?.fecha_origen === d.fecha &&
+                                          draggedPedido?.tipo_via === v.via;
+                                        const sinArrastre = Boolean(v.varias || v.porRemito);
+                                        return (
+                                          <span
+                                            key={v.via}
+                                            draggable={!sinArrastre}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              if (!draggedPedido) {
+                                                handleCellClickIngreso(mat.id_material, d.fecha, d.dia_nombre, v.via, v.cantidad, v.po, v.factura, v.obs, v.estado, v.varias);
+                                              }
+                                            }}
+                                            onDragStart={(e) => {
+                                              if (sinArrastre) {
+                                                e.preventDefault();
+                                                return;
+                                              }
+                                              e.stopPropagation();
+                                              e.dataTransfer.setData("text/plain", `${mat.id_material}:${d.fecha}:${v.via}`);
+                                              e.dataTransfer.effectAllowed = "move";
+                                              setDraggedPedido({
+                                                id_material: mat.id_material,
+                                                fecha_origen: d.fecha,
+                                                tipo_via: v.via,
+                                                cantidad: v.cantidad,
+                                                factura_numero: v.factura ?? undefined,
+                                                estado: v.estado ?? undefined,
+                                              });
+                                            }}
+                                            onDragEnd={() => {
+                                              setDraggedPedido(null);
+                                              setDragOverCell(null);
+                                            }}
+                                            title={v.varias ? MENSAJE_VARIAS_FACTURAS : v.porRemito ? MENSAJE_ENTREGA_REMITO : `${v.via}${v.factura || v.po ? ` | Factura: ${v.factura || "—"} | PO: ${v.po || "—"}` : ""}`}
+                                            className={`inline-flex items-center gap-0.5 ${CLASES_VIA_PEDIDO[v.via]} font-bold px-1.5 py-0.5 rounded text-[11px] ${sinArrastre ? "cursor-pointer" : "cursor-grab active:cursor-grabbing"} select-none transition-all shadow-sm ${isBeingDragged ? "opacity-30 scale-95" : ""
+                                              }`}
+                                          >
+                                            {!sinArrastre && <GripVertical className="w-2.5 h-2.5 opacity-50 -ml-0.5" />}
+                                            {vias.length > 1 && <span className="text-[9px] font-semibold opacity-70">{v.via.charAt(0)}</span>}
+                                            +{v.cantidad.toLocaleString()}
+                                            {(v.factura || v.po) && (
+                                              <span className="text-[9px] font-mono text-blue-950 font-normal ml-0.5 px-1 py-0 bg-blue-200/80 rounded">
+                                                #{v.factura || v.po}
+                                              </span>
+                                            )}
+                                            {v.estado === "confirmado" ? (
+                                              <span className="text-[9px] font-semibold text-emerald-700 ml-0.5 px-1 py-0 bg-emerald-100 border border-emerald-300 rounded" title="Ingreso Confirmado en Stock">
+                                                ✓ Conf
+                                              </span>
+                                            ) : (
+                                              <span className="text-[9px] font-normal text-slate-500 ml-0.5 px-1 py-0 bg-slate-100 rounded" title="Planificación estimada">
+                                                Plan
+                                              </span>
+                                            )}
+                                          </span>
+                                        );
+                                      })}
+                                    </div>
                                   ) : (
                                     <span className="text-slate-300 hover:text-slate-600 text-[11px] pointer-events-none select-none">—</span>
                                   )}
@@ -2373,7 +2402,7 @@ export function RundownVivo() {
                                     key={d.fecha}
                                     onClick={() => {
                                       if (!draggedPedido) {
-                                        handleCellClickIngreso(mat.id_material, d.fecha, d.dia_nombre, "Maritimo", d.plan_maritimo, d.maritimo_po, d.maritimo_factura, d.maritimo_obs, d.maritimo_estado);
+                                        handleCellClickIngreso(mat.id_material, d.fecha, d.dia_nombre, "Maritimo", d.plan_maritimo, d.maritimo_po, d.maritimo_factura, d.maritimo_obs, d.maritimo_estado, d.maritimo_varias_facturas);
                                       }
                                     }}
                                     onDragOver={(e) => {
@@ -2402,15 +2431,21 @@ export function RundownVivo() {
                                           : "hover:bg-blue-100/70"
                                       }`}
                                     title={
-                                      d.maritimo_factura || d.maritimo_po
+                                      d.maritimo_varias_facturas
+                                        ? MENSAJE_VARIAS_FACTURAS
+                                        : d.maritimo_factura || d.maritimo_po
                                         ? `Factura: ${d.maritimo_factura || "—"} | PO: ${d.maritimo_po || "—"}${d.maritimo_obs ? ` (${d.maritimo_obs})` : ""}`
                                         : d.plan_maritimo > 0 ? "Arrastra para mover de día o haz clic para editar" : "Haz clic para cargar arribo marítimo"
                                     }
                                   >
                                     {d.plan_maritimo > 0 ? (
                                       <span
-                                        draggable
+                                        draggable={!d.maritimo_varias_facturas}
                                         onDragStart={(e) => {
+                                          if (d.maritimo_varias_facturas) {
+                                            e.preventDefault();
+                                            return;
+                                          }
                                           e.stopPropagation();
                                           e.dataTransfer.setData("text/plain", `${mat.id_material}:${d.fecha}`);
                                           e.dataTransfer.effectAllowed = "move";
@@ -2419,16 +2454,18 @@ export function RundownVivo() {
                                             fecha_origen: d.fecha,
                                             tipo_via: "Maritimo",
                                             cantidad: d.plan_maritimo,
+                                            factura_numero: d.maritimo_factura ?? undefined,
+                                            estado: d.maritimo_estado ?? undefined,
                                           });
                                         }}
                                         onDragEnd={() => {
                                           setDraggedPedido(null);
                                           setDragOverCell(null);
                                         }}
-                                        className={`inline-flex items-center gap-0.5 bg-blue-100 text-blue-800 font-bold px-1.5 py-0.5 rounded text-[11px] hover:bg-blue-200 cursor-grab active:cursor-grabbing select-none transition-all shadow-sm ${isBeingDragged ? "opacity-30 scale-95" : ""
+                                        className={`inline-flex items-center gap-0.5 bg-blue-100 text-blue-800 font-bold px-1.5 py-0.5 rounded text-[11px] hover:bg-blue-200 ${d.maritimo_varias_facturas ? "cursor-pointer" : "cursor-grab active:cursor-grabbing"} select-none transition-all shadow-sm ${isBeingDragged ? "opacity-30 scale-95" : ""
                                           }`}
                                       >
-                                        <GripVertical className="w-2.5 h-2.5 opacity-50 -ml-0.5" />
+                                        {!d.maritimo_varias_facturas && <GripVertical className="w-2.5 h-2.5 opacity-50 -ml-0.5" />}
                                         +{d.plan_maritimo.toLocaleString()}
                                         {(d.maritimo_factura || d.maritimo_po) && (
                                           <span className="text-[9px] font-mono text-blue-950 font-normal ml-0.5 px-1 py-0 bg-blue-200/80 rounded">
@@ -2487,7 +2524,8 @@ export function RundownVivo() {
                                           d.aereo_po,
                                           d.aereo_factura,
                                           d.aereo_obs,
-                                          d.aereo_estado
+                                          d.aereo_estado,
+                                          d.aereo_varias_facturas
                                         );
                                       }
                                     }}
@@ -2517,15 +2555,21 @@ export function RundownVivo() {
                                           : "hover:bg-purple-100/70"
                                       }`}
                                     title={
-                                      d.aereo_factura || d.aereo_po
+                                      d.aereo_varias_facturas
+                                        ? MENSAJE_VARIAS_FACTURAS
+                                        : d.aereo_factura || d.aereo_po
                                         ? `Factura: ${d.aereo_factura || "—"} | PO: ${d.aereo_po || "—"}${d.aereo_obs ? ` (${d.aereo_obs})` : ""}`
                                         : d.pedidos_aereos > 0 ? "Arrastra para mover de día o haz clic para editar" : "Haz clic para cargar pedido aéreo"
                                     }
                                   >
                                     {d.pedidos_aereos > 0 ? (
                                       <span
-                                        draggable
+                                        draggable={!d.aereo_varias_facturas}
                                         onDragStart={(e) => {
+                                          if (d.aereo_varias_facturas) {
+                                            e.preventDefault();
+                                            return;
+                                          }
                                           e.stopPropagation();
                                           e.dataTransfer.setData("text/plain", `${mat.id_material}:${d.fecha}`);
                                           e.dataTransfer.effectAllowed = "move";
@@ -2534,16 +2578,18 @@ export function RundownVivo() {
                                             fecha_origen: d.fecha,
                                             tipo_via: "Aereo",
                                             cantidad: d.pedidos_aereos,
+                                            factura_numero: d.aereo_factura ?? undefined,
+                                            estado: d.aereo_estado ?? undefined,
                                           });
                                         }}
                                         onDragEnd={() => {
                                           setDraggedPedido(null);
                                           setDragOverCell(null);
                                         }}
-                                        className={`inline-flex items-center gap-0.5 bg-purple-100 text-purple-800 font-bold px-1.5 py-0.5 rounded text-[11px] hover:bg-purple-200 cursor-grab active:cursor-grabbing select-none transition-all shadow-sm ${isBeingDragged ? "opacity-30 scale-95" : ""
+                                        className={`inline-flex items-center gap-0.5 bg-purple-100 text-purple-800 font-bold px-1.5 py-0.5 rounded text-[11px] hover:bg-purple-200 ${d.aereo_varias_facturas ? "cursor-pointer" : "cursor-grab active:cursor-grabbing"} select-none transition-all shadow-sm ${isBeingDragged ? "opacity-30 scale-95" : ""
                                           }`}
                                       >
-                                        <GripVertical className="w-2.5 h-2.5 opacity-50 -ml-0.5" />
+                                        {!d.aereo_varias_facturas && <GripVertical className="w-2.5 h-2.5 opacity-50 -ml-0.5" />}
                                         +{d.pedidos_aereos.toLocaleString()}
                                         {(d.aereo_factura || d.aereo_po) && (
                                           <span className="text-[9px] font-mono text-purple-950 font-normal ml-0.5 px-1 py-0 bg-purple-200/80 rounded">
@@ -2587,13 +2633,16 @@ export function RundownVivo() {
                                           d.local_po,
                                           d.local_factura,
                                           d.local_obs,
-                                          d.local_estado
+                                          d.local_estado,
+                                          d.local_varias_facturas
                                         );
                                       }
                                     }}
                                     className="px-2 py-1.5 text-center font-mono border-r border-slate-100 hover:bg-emerald-100/60 cursor-pointer"
                                     title={
-                                      d.local_factura || d.local_po
+                                      d.local_varias_facturas
+                                        ? MENSAJE_VARIAS_FACTURAS
+                                        : d.local_factura || d.local_po
                                         ? `Factura: ${d.local_factura || "—"} | PO: ${d.local_po || "—"}${d.local_obs ? ` (${d.local_obs})` : ""}`
                                         : (d.entregas_locales || 0) > 0
                                           ? "Haz clic para ver/editar ingreso local"
@@ -2659,15 +2708,29 @@ export function RundownVivo() {
                           })}
                         </tr>
 
+                        <tr className="hover:bg-slate-50/50">
+                          <td className="sticky left-0 z-10 bg-white font-medium text-slate-600 px-3 py-1.5 border-r border-slate-200">
+                            Stock inicial
+                          </td>
+                          {mat.dias.map((d, i) => (
+                            <td
+                              key={d.fecha}
+                              className="px-2 py-1.5 text-center font-mono text-xs text-slate-600 border-r border-slate-100"
+                            >
+                              {Math.round(i === 0 ? mat.stock_inicial : mat.dias[i - 1].stock_final).toLocaleString("es-AR")}
+                            </td>
+                          ))}
+                        </tr>
+
                         <tr className="bg-slate-100/60 font-semibold border-t border-b border-slate-200">
                           <td className="sticky left-0 z-10 bg-slate-100 font-bold text-slate-900 px-3 py-2 border-r border-slate-200">
-                            Stock Proyectado
+                            Stock final
                           </td>
                           {mat.dias.map((d) => (
                             <td
                               key={d.fecha}
                               onClick={() => handleOpenStockModal(mat, d.fecha)}
-                              title={`Clic para editar o cargar conteo físico en ${d.fecha}`}
+                              title={`Stock al cierre del ${formatFechaCorta(d.fecha)}. Clic para editar o cargar conteo físico`}
                               className={`px-2 py-2 text-center font-mono text-xs border-r border-slate-200 cursor-pointer transition-colors hover:ring-2 hover:ring-blue-500/50 ${d.tiene_ajuste
                                   ? "ring-1 ring-blue-500 bg-blue-50/60 font-black text-blue-900"
                                   : d.stock_final <= 0
@@ -2696,12 +2759,12 @@ export function RundownVivo() {
                           {mat.dias.map((d) => {
                             const cellId = `cell-risk-${mat.id_material}-${d.fecha}`;
                             const isHighlighted = highlightedRiskId === cellId;
-                            const isCritical = d.alerta_quiebre || d.dias_cobertura < diasRojoActual;
+                            const isCritical = esCeldaCritica(d, diasRojoActual);
 
                             let badgeClass = "bg-emerald-100 text-emerald-800 border-emerald-300";
                             if (isCritical) {
                               badgeClass = "bg-red-600 text-white font-bold animate-pulse";
-                            } else if (d.dias_cobertura <= diasAmarilloActual) {
+                            } else if (d.dias_cobertura !== null && d.dias_cobertura <= diasAmarilloActual) {
                               badgeClass = "bg-amber-100 text-amber-800 border-amber-300 font-semibold";
                             }
                             return (
@@ -2714,7 +2777,7 @@ export function RundownVivo() {
                                   }`}
                               >
                                 <span className={`inline-block px-1.5 py-0.5 rounded text-[11px] font-mono border ${badgeClass}`}>
-                                  {d.dias_cobertura >= 900 ? "—" : `${d.dias_cobertura.toFixed(1)}d`}
+                                  {d.dias_cobertura === null || d.dias_cobertura >= 900 ? "—" : `${d.dias_cobertura.toFixed(1)}d`}
                                 </span>
                               </td>
                             );
@@ -2961,7 +3024,7 @@ export function RundownVivo() {
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <Settings className="w-5 h-5 text-blue-600" />
-              <span>Administrar Rundown — Líneas, Proveedores y Materiales</span>
+              <span>Configurar Rundown — Líneas y Materiales</span>
             </DialogTitle>
           </DialogHeader>
 
@@ -2977,18 +3040,9 @@ export function RundownVivo() {
                 Líneas
               </button>
               <button
-                onClick={() => setAdminTab("proveedores")}
-                className={`px-4 py-2 text-xs font-semibold border-b-2 transition-colors ${adminTab === "proveedores"
-                    ? "border-blue-600 text-blue-600"
-                    : "border-transparent text-slate-500 hover:text-slate-700"
-                  }`}
-              >
-                Proveedores y Asignaciones
-              </button>
-              <button
                 onClick={() => {
                   setAdminTab("materiales");
-                  const pId = adminMaterialProvId || activeSupplier?.id_proveedor || (secciones[0]?.proveedores[0]?.id_proveedor ?? 0);
+                  const pId = adminMaterialProvId || activeSupplier?.id_proveedor || (proveedoresActivos[0]?.id_proveedor ?? 0);
                   if (pId) {
                     setAdminMaterialProvId(pId);
                     fetchProvMateriales(pId);
@@ -3033,13 +3087,27 @@ export function RundownVivo() {
                   </div>
                 </div>
 
+                <div className="flex items-center justify-between rounded-lg border border-blue-100 bg-blue-50/40 p-3 text-xs">
+                  <span className="text-slate-700">
+                    Los proveedores, sus líneas, alertas y DOH se administran en la pantalla Proveedores.
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => navigate("/proveedores")}
+                    className="h-7 text-xs shrink-0"
+                  >
+                    Gestionar proveedores
+                  </Button>
+                </div>
+
                 <div className="border rounded-lg overflow-hidden max-h-60 overflow-y-auto">
                   <table className="w-full text-xs">
                     <thead className="bg-slate-100 text-slate-700 border-b">
                       <tr>
                         <th className="p-2 text-left">Código</th>
                         <th className="p-2 text-left">Nombre</th>
-                        <th className="p-2 text-center">Proveedores</th>
+                        <th className="p-2 text-left">Proveedores</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y">
@@ -3047,154 +3115,8 @@ export function RundownVivo() {
                         <tr key={s.id_seccion} className="hover:bg-slate-50">
                           <td className="p-2 font-mono font-bold text-slate-800">{s.codigo}</td>
                           <td className="p-2 text-slate-700">{s.nombre}</td>
-                          <td className="p-2 text-center">
-                            <Badge variant="outline" className="text-[10px]">
-                              {s.proveedores.length} proveedores
-                            </Badge>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            ) : adminTab === "proveedores" ? (
-              <div className="space-y-4">
-                <div className="border rounded-lg p-3 bg-slate-50 space-y-3">
-                  <div className="flex items-center gap-2 text-xs font-bold text-slate-700">
-                    <UserPlus className="w-4 h-4 text-blue-600" />
-                    <span>Nuevo Proveedor</span>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    <Input
-                      placeholder="Nombre del proveedor"
-                      value={newProvForm.nombre}
-                      onChange={(e) => setNewProvForm({ ...newProvForm, nombre: e.target.value })}
-                      className="text-xs h-8"
-                    />
-                    <Select
-                      value={newProvForm.id_seccion ? String(newProvForm.id_seccion) : String(selectedSeccionId)}
-                      onValueChange={(val) => setNewProvForm({ ...newProvForm, id_seccion: parseInt(val, 10) })}
-                    >
-                      <SelectTrigger className="text-xs h-8">
-                        <SelectValue placeholder="Línea" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {secciones.map((s) => (
-                          <SelectItem key={s.id_seccion} value={String(s.id_seccion)}>
-                            {s.nombre}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                    <Button
-                      onClick={handleCreateProveedor}
-                      disabled={isSavingAdmin || !newProvForm.nombre.trim()}
-                      className="text-xs h-8 bg-blue-600 hover:bg-blue-700 text-white"
-                    >
-                      {isSavingAdmin ? "Guardando..." : "Agregar Proveedor"}
-                    </Button>
-                  </div>
-                  <div className="flex items-center gap-2 pt-0.5">
-                    <input
-                      type="checkbox"
-                      id="new-prov-dep-planta"
-                      checked={newProvForm.deposito_en_planta}
-                      onChange={(e) => setNewProvForm({ ...newProvForm, deposito_en_planta: e.target.checked })}
-                      className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 h-3.5 w-3.5 cursor-pointer"
-                    />
-                    <Label htmlFor="new-prov-dep-planta" className="text-xs text-slate-700 font-medium cursor-pointer select-none">
-                      Depósito en Planta (Stock único sin transferencia intermedia desde CL2)
-                    </Label>
-                  </div>
-                </div>
-
-                <div className="border rounded-lg overflow-hidden max-h-60 overflow-y-auto">
-                  <table className="w-full text-xs">
-                    <thead className="bg-slate-100 text-slate-700 border-b">
-                      <tr>
-                        <th className="p-2 text-left">Proveedor</th>
-                        <th className="p-2 text-left">Línea Asignada</th>
-                        <th className="p-2 text-center">Tipo Depósito</th>
-                        <th className="p-2 text-center">Estado</th>
-                        <th className="p-2 text-center">Acción</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y">
-                      {secciones.flatMap((s) => s.proveedores).map((p) => (
-                        <tr key={p.id_proveedor} className="hover:bg-slate-50">
-                          <td className="p-2 font-mono font-bold text-slate-800">{p.nombre}</td>
-                          <td className="p-2">
-                            <Select
-                              value={p.id_seccion ? String(p.id_seccion) : ""}
-                              onValueChange={(val) => handleReassignProveedor(p.id_proveedor, parseInt(val, 10))}
-                            >
-                              <SelectTrigger className="text-xs h-7 w-40">
-                                <SelectValue placeholder="Asignar línea" />
-                              </SelectTrigger>
-                              <SelectContent>
-                                {secciones.map((sec) => (
-                                  <SelectItem key={sec.id_seccion} value={String(sec.id_seccion)}>
-                                    {sec.nombre}
-                                  </SelectItem>
-                                ))}
-                              </SelectContent>
-                            </Select>
-                          </td>
-                          <td className="p-2 text-center">
-                            <button
-                              type="button"
-                              onClick={() => handleToggleDepositoEnPlanta(p)}
-                              title="Haga clic para alternar: Depósito unificado en Planta o con Depósito intermedio CL2"
-                              className="focus:outline-none transition-transform active:scale-95"
-                            >
-                              {p.deposito_en_planta ? (
-                                <Badge className="bg-blue-600 hover:bg-blue-700 text-white text-[10px] cursor-pointer shadow-xs">
-                                  En Planta (Unificado)
-                                </Badge>
-                              ) : (
-                                <Badge variant="outline" className="text-slate-600 border-slate-300 text-[10px] hover:bg-slate-100 cursor-pointer">
-                                  Con Depósito CL2
-                                </Badge>
-                              )}
-                            </button>
-                          </td>
-                          <td className="p-2 text-center">
-                            {p.tiene_parametros ? (
-                              <Badge className="bg-emerald-100 text-emerald-800 border-emerald-300 text-[10px]">
-                                Configurado
-                              </Badge>
-                            ) : (
-                              <Badge variant="outline" className="text-slate-400 text-[10px]">
-                                Sin recetas
-                              </Badge>
-                            )}
-                          </td>
-                          <td className="p-2 text-center">
-                            <div className="flex items-center justify-center gap-1">
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                onClick={() => handleOpenEditProveedor(p)}
-                                className="h-6 px-2 text-[11px] border-slate-300 text-slate-700 hover:bg-slate-100 flex items-center gap-1"
-                                title="Configurar proveedor"
-                              >
-                                <Settings className="w-3 h-3 text-slate-500" />
-                                Configurar
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                onClick={() => {
-                                  setAdminMaterialProvId(p.id_proveedor);
-                                  fetchProvMateriales(p.id_proveedor);
-                                  setAdminTab("materiales");
-                                }}
-                                className="h-6 px-2 text-[11px] text-blue-600 hover:text-blue-800 hover:bg-blue-50"
-                              >
-                                Materiales →
-                              </Button>
-                            </div>
+                          <td className="p-2 text-slate-600">
+                            {s.proveedores.length > 0 ? s.proveedores.map((p) => p.nombre).join(", ") : "Sin proveedores"}
                           </td>
                         </tr>
                       ))}
@@ -3221,13 +3143,13 @@ export function RundownVivo() {
                       <SelectValue placeholder="Seleccione proveedor" />
                     </SelectTrigger>
                     <SelectContent>
-                      {secciones.flatMap((s) =>
-                        s.proveedores.map((p) => (
-                          <SelectItem key={p.id_proveedor} value={String(p.id_proveedor)} className="text-xs">
-                            {p.nombre} ({s.nombre}) {p.tiene_parametros ? "✓" : ""}
-                          </SelectItem>
-                        ))
-                      )}
+                      {proveedoresActivos.map((p) => (
+                        <SelectItem key={p.id_proveedor} value={String(p.id_proveedor)} className="text-xs">
+                          {p.nombre}
+                          {p.nombres_secciones.length > 0 ? ` (${p.nombres_secciones.join(", ")})` : " (sin línea)"}
+                          {p.materiales_activos > 0 ? ` · ${p.materiales_activos} mat.` : ""}
+                        </SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
                 </div>
@@ -3313,30 +3235,9 @@ export function RundownVivo() {
                         className="text-xs h-8 bg-white mt-1"
                       />
                     </div>
-                    <div>
-                      <Label className="text-[11px] text-slate-600">Unidad</Label>
-                      <Input
-                        placeholder="MTS, UN, KG"
-                        value={newMaterialForm.unidad}
-                        onChange={(e) => setNewMaterialForm({ ...newMaterialForm, unidad: e.target.value })}
-                        className="text-xs h-8 bg-white mt-1 font-mono uppercase"
-                      />
-                    </div>
                   </div>
 
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-                    <div>
-                      <Label className="text-[11px] text-slate-600">Lote Estándar</Label>
-                      <Input
-                        type="number"
-                        placeholder="ej. 2464"
-                        value={newMaterialForm.lote_mts || ""}
-                        onChange={(e) =>
-                          setNewMaterialForm({ ...newMaterialForm, lote_mts: parseFloat(e.target.value) || 0 })
-                        }
-                        className="text-xs h-8 bg-white mt-1 font-mono"
-                      />
-                    </div>
                     <div>
                       <Label className="text-[11px] text-slate-600">Scrap (%)</Label>
                       <Input
@@ -3382,6 +3283,31 @@ export function RundownVivo() {
                         className="text-xs h-8 bg-white mt-1 font-mono"
                       />
                     </div>
+                    {lineasProveedorAdmin.length > 1 && (
+                      <div>
+                        <Label className="text-[11px] text-slate-600">Línea</Label>
+                        <Select
+                          value={newMaterialForm.id_seccion ? String(newMaterialForm.id_seccion) : "auto"}
+                          onValueChange={(val) =>
+                            setNewMaterialForm({ ...newMaterialForm, id_seccion: val === "auto" ? 0 : parseInt(val, 10) })
+                          }
+                        >
+                          <SelectTrigger className="text-xs h-8 bg-white mt-1">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="auto" className="text-xs">
+                              Primera línea ({lineasProveedorAdmin[0].nombre})
+                            </SelectItem>
+                            {lineasProveedorAdmin.map((l) => (
+                              <SelectItem key={l.id_seccion} value={String(l.id_seccion)} className="text-xs">
+                                {l.nombre}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex justify-end pt-1">
@@ -3408,6 +3334,7 @@ export function RundownVivo() {
                         <tr>
                           <th className="p-2 text-left">Material</th>
                           <th className="p-2 text-left">Descripción</th>
+                          {lineasProveedorAdmin.length > 1 && <th className="p-2 text-left">Línea</th>}
                           <th className="p-2 text-center">Unidad</th>
                           <th className="p-2 text-center">Lote</th>
                           <th className="p-2 text-center">Scrap</th>
@@ -3419,7 +3346,7 @@ export function RundownVivo() {
                       <tbody className="divide-y">
                         {provMaterialesList.length === 0 ? (
                           <tr>
-                            <td colSpan={8} className="p-6 text-center text-slate-400">
+                            <td colSpan={lineasProveedorAdmin.length > 1 ? 9 : 8} className="p-6 text-center text-slate-400">
                               No hay materiales configurados para este proveedor. Busque un insumo arriba para agregarlo.
                             </td>
                           </tr>
@@ -3430,6 +3357,30 @@ export function RundownVivo() {
                               <td className="p-2 text-slate-600 truncate max-w-[160px]" title={m.descripcion}>
                                 {m.descripcion}
                               </td>
+                              {lineasProveedorAdmin.length > 1 && (
+                                <td className="p-2">
+                                  <Select
+                                    value={m.id_seccion ? String(m.id_seccion) : "auto"}
+                                    onValueChange={(val) => handleCambiarLineaMaterial(m.id_parametro, val)}
+                                  >
+                                    <SelectTrigger
+                                      className={`text-[11px] h-7 w-36 bg-white ${m.id_seccion ? "" : "text-slate-500 italic"}`}
+                                    >
+                                      <SelectValue />
+                                    </SelectTrigger>
+                                    <SelectContent>
+                                      <SelectItem value="auto" className="text-xs">
+                                        Sin asignar ({lineasProveedorAdmin[0].nombre})
+                                      </SelectItem>
+                                      {lineasProveedorAdmin.map((l) => (
+                                        <SelectItem key={l.id_seccion} value={String(l.id_seccion)} className="text-xs">
+                                          {l.nombre}
+                                        </SelectItem>
+                                      ))}
+                                    </SelectContent>
+                                  </Select>
+                                </td>
+                              )}
                               <td className="p-2 text-center font-mono">{m.unidad}</td>
                               <td className="p-2 text-center font-mono">
                                 {m.tipo_empaque === "pallet" && m.lote_mts ? (
@@ -3748,7 +3699,7 @@ export function RundownVivo() {
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <Edit3 className="w-5 h-5 text-blue-600" />
-              <span>Ajustar Stock / Conteo Físico</span>
+              <span>Stock al cierre del {formatFechaCorta(stockForm.fecha)}</span>
             </DialogTitle>
           </DialogHeader>
 
@@ -3775,12 +3726,17 @@ export function RundownVivo() {
                     onValueChange={(val) => {
                       const mat = report?.materiales.find((m) => m.id_parametro === stockForm.id_parametro);
                       const dayCell = mat?.dias.find((d) => d.fecha === val);
+                      const esApertura = !dayCell && mat !== undefined && val === fechaApertura;
                       const curPlanta = dayCell?.stock_planta !== undefined
                         ? Math.round(dayCell.stock_planta)
-                        : Math.round(stockForm.stock_planta);
+                        : esApertura
+                          ? Math.round(mat.stock_inicial_planta)
+                          : Math.round(stockForm.stock_planta);
                       const curCl2 = dayCell?.stock_cl2 !== undefined
                         ? Math.round(dayCell.stock_cl2)
-                        : Math.round(stockForm.stock_cl2);
+                        : esApertura
+                          ? Math.max(0, Math.round(mat.stock_inicial_total - mat.stock_inicial_planta))
+                          : Math.round(stockForm.stock_cl2);
                       const valForDay = Math.round(curPlanta + curCl2);
                       setStockForm({
                         ...stockForm,
@@ -3795,13 +3751,13 @@ export function RundownVivo() {
                       <SelectValue placeholder="Seleccione fecha" />
                     </SelectTrigger>
                     <SelectContent className="max-h-56">
-                      {report?.columnas_fechas.map((f) => {
+                      {fechasStock.map((f) => {
                         const mat = report?.materiales.find((m) => m.id_parametro === stockForm.id_parametro);
                         const dayCell = mat?.dias.find((d) => d.fecha === f);
                         const fechaFmt = f.split("-").reverse().join("/");
                         return (
                           <SelectItem key={f} value={f} className="text-xs font-mono">
-                            {fechaFmt} ({dayCell?.dia_nombre || ""})
+                            {fechaFmt} ({dayCell?.dia_nombre || "cierre previo"})
                           </SelectItem>
                         );
                       })}
@@ -3864,9 +3820,16 @@ export function RundownVivo() {
                     onValueChange={(val) => {
                       const mat = report?.materiales.find((m) => m.id_parametro === stockForm.id_parametro);
                       const dayCell = mat?.dias.find((d) => d.fecha === val);
+                      const aperturaVal = mat
+                        ? Math.round(alcance === "planta" ? mat.stock_inicial_planta : mat.stock_inicial_total)
+                        : Math.round(stockForm.stock_inicial);
                       const curPlanta = dayCell?.stock_planta !== undefined
                         ? Math.round(dayCell.stock_planta)
-                        : (dayCell ? Math.round(dayCell.stock_final) : Math.round(stockForm.stock_inicial));
+                        : dayCell
+                          ? Math.round(dayCell.stock_final)
+                          : val === fechaApertura
+                            ? aperturaVal
+                            : Math.round(stockForm.stock_inicial);
                       setStockForm({
                         ...stockForm,
                         fecha: val,
@@ -3879,13 +3842,13 @@ export function RundownVivo() {
                       <SelectValue placeholder="Seleccione fecha" />
                     </SelectTrigger>
                     <SelectContent className="max-h-56">
-                      {report?.columnas_fechas.map((f) => {
+                      {fechasStock.map((f) => {
                         const mat = report?.materiales.find((m) => m.id_parametro === stockForm.id_parametro);
                         const dayCell = mat?.dias.find((d) => d.fecha === f);
                         const fechaFmt = f.split("-").reverse().join("/");
                         return (
                           <SelectItem key={f} value={f} className="text-xs font-mono">
-                            {fechaFmt} ({dayCell?.dia_nombre || ""})
+                            {fechaFmt} ({dayCell?.dia_nombre || "cierre previo"})
                           </SelectItem>
                         );
                       })}
@@ -3920,7 +3883,7 @@ export function RundownVivo() {
             </div>
 
             <p className="text-[11px] bg-blue-50/80 p-2.5 rounded-lg border border-blue-100 text-blue-900 leading-relaxed">
-              El valor ingresado se toma como el <strong>stock real definitivo</strong> para la fecha <strong>{stockForm.fecha}</strong> (fijando el valor final de ese día y calculando el desvío contra el teórico). A partir del día siguiente se reanuda el encadenamiento restando consumos y sumando ingresos.
+              El valor ingresado se toma como el <strong>stock real al cierre</strong> del <strong>{formatFechaCorta(stockForm.fecha)}</strong> (fijando el valor final de ese día y calculando el desvío contra el teórico). A partir del día siguiente se reanuda el encadenamiento restando consumos y sumando ingresos.
             </p>
           </div>
 
@@ -4073,18 +4036,7 @@ export function RundownVivo() {
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      {[
-                        { anio: 2027, mes: 3, label: "Marzo 2027" },
-                        { anio: 2027, mes: 4, label: "Abril 2027" },
-                        { anio: 2027, mes: 5, label: "Mayo 2027" },
-                        { anio: 2027, mes: 6, label: "Junio 2027" },
-                        { anio: 2027, mes: 7, label: "Julio 2027" },
-                        { anio: 2027, mes: 8, label: "Agosto 2027" },
-                        { anio: 2027, mes: 9, label: "Septiembre 2027" },
-                        { anio: 2027, mes: 10, label: "Octubre 2027" },
-                        { anio: 2027, mes: 11, label: "Noviembre 2027" },
-                        { anio: 2027, mes: 12, label: "Diciembre 2027" },
-                      ].map((item) => (
+                      {mesesFuturos(18).map((item) => (
                         <SelectItem key={`${item.anio}-${item.mes}`} value={`${item.anio}-${item.mes.toString().padStart(2, "0")}`} className="text-xs">
                           {item.label}
                         </SelectItem>
@@ -4565,185 +4517,6 @@ export function RundownVivo() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={editProvModalOpen} onOpenChange={setEditProvModalOpen}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-base font-bold text-slate-800">
-              <Settings className="w-4 h-4 text-blue-600" />
-              Configurar Proveedor
-            </DialogTitle>
-          </DialogHeader>
-
-          <div className="space-y-4 py-2">
-            <div className="space-y-1.5">
-              <Label className="text-xs font-semibold text-slate-700">Nombre del Proveedor</Label>
-              <Input
-                value={editProvForm.nombre}
-                onChange={(e) => setEditProvForm({ ...editProvForm, nombre: e.target.value })}
-                placeholder="Nombre del proveedor"
-                className="h-8 text-xs"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <Label className="text-xs font-semibold text-slate-700">Línea Asignada</Label>
-              <Select
-                value={editProvForm.id_seccion ? String(editProvForm.id_seccion) : ""}
-                onValueChange={(val) => setEditProvForm({ ...editProvForm, id_seccion: parseInt(val, 10) })}
-              >
-                <SelectTrigger className="h-8 text-xs">
-                  <SelectValue placeholder="Seleccionar línea" />
-                </SelectTrigger>
-                <SelectContent>
-                  {secciones.map((s) => (
-                    <SelectItem key={s.id_seccion} value={String(s.id_seccion)}>
-                      {s.nombre}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="p-3 bg-slate-50 border rounded-lg space-y-2">
-              <Label className="text-xs font-semibold text-slate-700">Modalidad de Depósito</Label>
-              <div className="flex items-start gap-2 pt-1">
-                <input
-                  type="checkbox"
-                  id="edit-prov-dep-planta"
-                  checked={editProvForm.deposito_en_planta}
-                  onChange={(e) => setEditProvForm({ ...editProvForm, deposito_en_planta: e.target.checked })}
-                  className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 h-4 w-4 mt-0.5 cursor-pointer"
-                />
-                <Label htmlFor="edit-prov-dep-planta" className="text-xs text-slate-700 font-normal cursor-pointer leading-relaxed">
-                  <span className="font-semibold text-slate-900 block">Depósito unificado en Planta</span>
-                  Stock único sin transferencias intermedias. Los cambios en el stock de planta y total se sincronizan en ambos rundowns.
-                </Label>
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <Label className="text-xs font-semibold text-slate-700">Umbrales de Semáforo de Riesgo</Label>
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1 p-2.5 rounded-md border border-red-200 bg-red-50/40">
-                  <Label className="text-[11px] font-bold text-red-900 flex items-center gap-1">
-                    <span className="w-2 h-2 rounded-full bg-red-600 inline-block" />
-                    Crítico / Rojo (&lt;)
-                  </Label>
-                  <div className="flex items-center gap-1.5">
-                    <Input
-                      type="number"
-                      min="0"
-                      step="0.5"
-                      value={editProvForm.dias_alerta_rojo}
-                      onChange={(e) =>
-                        setEditProvForm({
-                          ...editProvForm,
-                          dias_alerta_rojo: Math.max(0, parseFloat(e.target.value) || 0),
-                        })
-                      }
-                      className="h-7 font-mono text-xs bg-white"
-                    />
-                    <span className="text-[11px] text-slate-500">días</span>
-                  </div>
-                </div>
-
-                <div className="space-y-1 p-2.5 rounded-md border border-amber-200 bg-amber-50/40">
-                  <Label className="text-[11px] font-bold text-amber-900 flex items-center gap-1">
-                    <span className="w-2 h-2 rounded-full bg-amber-500 inline-block" />
-                    Atención / Amarillo (&lt;)
-                  </Label>
-                  <div className="flex items-center gap-1.5">
-                    <Input
-                      type="number"
-                      min="0"
-                      step="0.5"
-                      value={editProvForm.dias_alerta_amarillo}
-                      onChange={(e) =>
-                        setEditProvForm({
-                          ...editProvForm,
-                          dias_alerta_amarillo: Math.max(0, parseFloat(e.target.value) || 0),
-                        })
-                      }
-                      className="h-7 font-mono text-xs bg-white"
-                    />
-                    <span className="text-[11px] text-slate-500">días</span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="space-y-1 p-2.5 rounded-md border border-blue-200 bg-blue-50/50 mt-2">
-                <div className="flex items-center justify-between">
-                  <Label className="text-[11px] font-bold text-blue-900 flex items-center gap-1">
-                    <span className="w-2 h-2 rounded-full bg-blue-600 inline-block" />
-                    DOH Sugerido Planta (Objetivo)
-                  </Label>
-                  <span className="text-[10px] text-blue-600 font-medium">Cobertura piso de planta</span>
-                </div>
-                <div className="flex items-center gap-1.5 pt-1">
-                  <Input
-                    type="number"
-                    min="0.1"
-                    step="0.1"
-                    value={editProvForm.doh_sugerido_planta}
-                    onChange={(e) =>
-                      setEditProvForm({
-                        ...editProvForm,
-                        doh_sugerido_planta: Math.max(0.1, parseFloat(e.target.value) || 1.0),
-                      })
-                    }
-                    className="h-7 font-mono text-xs bg-white w-28"
-                  />
-                  <span className="text-[11px] text-slate-600">días de producción</span>
-                </div>
-                <p className="text-[10px] text-slate-500 pt-0.5">
-                  Días de stock a mantener en planta para la sugerencia de pedidos diaria (independiente del DOH de TBAR).
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2 pt-1">
-              <input
-                type="checkbox"
-                id="edit-prov-activo"
-                checked={editProvForm.activo}
-                onChange={(e) => setEditProvForm({ ...editProvForm, activo: e.target.checked })}
-                className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 h-4 w-4 cursor-pointer"
-              />
-              <Label htmlFor="edit-prov-activo" className="text-xs text-slate-700 font-medium cursor-pointer">
-                Proveedor activo en el sistema
-              </Label>
-            </div>
-          </div>
-
-          <DialogFooter className="pt-2 flex items-center justify-between">
-            <Button variant="outline" size="sm" onClick={() => setEditProvModalOpen(false)}>
-              Cancelar
-            </Button>
-            <Button
-              size="sm"
-              onClick={handleSubmitEditProveedor}
-              disabled={
-                isSavingEditProv ||
-                !editProvForm.nombre.trim() ||
-                editProvForm.dias_alerta_amarillo <= editProvForm.dias_alerta_rojo
-              }
-              className="bg-blue-600 hover:bg-blue-700 text-white gap-1.5"
-            >
-              {isSavingEditProv ? (
-                <>
-                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                  <span>Guardando...</span>
-                </>
-              ) : (
-                <>
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>Guardar Cambios</span>
-                </>
-              )}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </div>
   );
 }

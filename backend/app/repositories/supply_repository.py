@@ -40,7 +40,7 @@ BEGIN
         anio INT NOT NULL,
         mes INT NOT NULL CHECK (mes BETWEEN 1 AND 12),
         id_importacion INT NULL,
-        fecha_carga DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+        fecha_carga DATETIME2 NOT NULL DEFAULT CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2),
         CONSTRAINT PK_plan_mes_diario PRIMARY KEY (anio, mes)
     );
 END
@@ -73,33 +73,7 @@ class SupplyRepository:
         cursor = conn.cursor()
         try:
             today_ar = get_argentina_today()
-
-            cursor.execute(
-                """
-                SELECT COUNT(*) FROM dbo.produccion_planificada
-                WHERE YEAR(fecha) = ? AND MONTH(fecha) = ?
-                """,
-                (today_ar.year, today_ar.month),
-            )
-            r = cursor.fetchone()
-            if r and int(r[0]) > 0:
-                firm_year = today_ar.year
-                firm_month = today_ar.month
-            else:
-                cursor.execute(
-                    """
-                    SELECT TOP 1 YEAR(fecha) AS anio, MONTH(fecha) AS mes
-                    FROM dbo.produccion_planificada
-                    GROUP BY YEAR(fecha), MONTH(fecha)
-                    ORDER BY YEAR(fecha) DESC, MONTH(fecha) DESC
-                    """
-                )
-                f_row = cursor.fetchone()
-                if f_row:
-                    firm_year, firm_month = int(f_row[0]), int(f_row[1])
-                else:
-                    firm_year, firm_month = today_ar.year, today_ar.month
-
+            firm_year, firm_month = today_ar.year, today_ar.month
             firm_start_date = datetime.date(firm_year, firm_month, 1)
 
             cursor.execute(
@@ -127,8 +101,13 @@ class SupplyRepository:
             rows = cursor.fetchall()
 
             if rows:
-                daily_months_set = {(firm_year, firm_month)} | {
-                    ym for ym in self._leer_meses_diarios(cursor) if ym >= (firm_year, firm_month)
+                fechas_por_mes: Dict[Tuple[int, int], set] = {}
+                for r in rows:
+                    if float(r[2] or 0.0) > 0:
+                        fechas_por_mes.setdefault((r[1].year, r[1].month), set()).add(r[1])
+                meses_diarios = self._leer_meses_diarios(cursor)
+                daily_months_set = {
+                    ym for ym, fechas in fechas_por_mes.items() if ym in meses_diarios or len(fechas) > 1
                 }
 
                 daily_dates: Dict[datetime.date, str] = {}
@@ -239,45 +218,12 @@ class SupplyRepository:
                     items=items,
                 )
 
-            cursor.execute(
-                """
-                SELECT 
-                    s.codigo_tasa,
-                    s.codigo_sap_padre,
-                    COALESCE(m.nombre, s.codigo_sap_padre) AS descripcion
-                FROM dbo.set_componente s
-                LEFT JOIN dbo.material m ON s.codigo_sap_padre = m.id_material
-                WHERE s.activo = 1
-                GROUP BY s.codigo_tasa, s.codigo_sap_padre, m.nombre
-                ORDER BY s.codigo_tasa ASC
-                """
-            )
-            rows = cursor.fetchall()
-
-            items = []
-            for idx, r in enumerate(rows):
-                items.append(
-                    DemandRowOut(
-                        id=str(idx + 1),
-                        part_number=str(r[1]),
-                        tasa_code=str(r[0]),
-                        description=str(r[2]),
-                        dock="DK-01",
-                        box_type="RACK-A",
-                        qty_per_box=1,
-                        daily_values={},
-                        tentative_total=0.0,
-                        total=0.0,
-                        status="validado",
-                    )
-                )
-
             return SupplySummaryOut(
                 periodo="Sin importación previa",
                 total_demanda=0.0,
-                piezas_validadas=len(items),
-                total_piezas=len(items),
-                items=items,
+                piezas_validadas=0,
+                total_piezas=0,
+                items=[],
             )
         finally:
             cursor.close()
@@ -288,31 +234,7 @@ class SupplyRepository:
         cursor = conn.cursor()
         try:
             today_ar = get_argentina_today()
-            cursor.execute(
-                """
-                SELECT COUNT(*) FROM dbo.produccion_planificada
-                WHERE YEAR(fecha) = ? AND MONTH(fecha) = ?
-                """,
-                (today_ar.year, today_ar.month),
-            )
-            r = cursor.fetchone()
-            if r and int(r[0]) > 0:
-                firm_year = today_ar.year
-                firm_month = today_ar.month
-            else:
-                cursor.execute(
-                    """
-                    SELECT TOP 1 YEAR(fecha) AS anio, MONTH(fecha) AS mes
-                    FROM dbo.produccion_planificada
-                    GROUP BY YEAR(fecha), MONTH(fecha)
-                    ORDER BY YEAR(fecha) DESC, MONTH(fecha) DESC
-                    """
-                )
-                f_row = cursor.fetchone()
-                firm_year = int(f_row[0]) if f_row else today_ar.year
-                firm_month = int(f_row[1]) if f_row else today_ar.month
-
-            firm_start_date = datetime.date(firm_year, firm_month, 1)
+            firm_start_date = datetime.date(today_ar.year, today_ar.month, 1)
 
             cursor.execute(
                 """
@@ -384,10 +306,10 @@ class SupplyRepository:
                     UPDATE SET 
                         target.cantidad_planificada = src.cantidad_planificada,
                         target.id_usuario = src.id_usuario,
-                        target.fecha_carga = SYSDATETIME()
+                        target.fecha_carga = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                 WHEN NOT MATCHED BY TARGET THEN
                     INSERT (id_producto, fecha, cantidad_planificada, id_importacion, id_usuario, fecha_carga)
-                    VALUES (src.id_producto, src.fecha, src.cantidad_planificada, 1, src.id_usuario, SYSDATETIME());
+                    VALUES (src.id_producto, src.fecha, src.cantidad_planificada, 1, src.id_usuario, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2));
                 """,
                 (id_producto, fecha, int(round(float(cantidad))), user_id),
             )
@@ -403,7 +325,7 @@ class SupplyRepository:
                 USING (SELECT ? AS fecha) AS source
                 ON (target.fecha = source.fecha)
                 WHEN MATCHED THEN
-                    UPDATE SET es_laboral = ?, observacion = ?, fecha_actualizacion = SYSUTCDATETIME()
+                    UPDATE SET es_laboral = ?, observacion = ?, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                 WHEN NOT MATCHED THEN
                     INSERT (fecha, es_laboral, observacion) VALUES (?, ?, ?);
                 """,
@@ -418,8 +340,10 @@ class SupplyRepository:
         self,
         file_names: List[str],
         items: List[DemandRowOut],
-        plan_year: int = 2026,
+        plan_year: Optional[int] = None,
+        pn_reemplazados: Optional[List[str]] = None,
     ) -> int:
+        plan_year = plan_year or get_argentina_today().year
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
@@ -432,7 +356,7 @@ class SupplyRepository:
                     """
                     INSERT INTO dbo.usuario (username, password_hash, nombre, apellido, rol, activo, fecha_creacion)
                     OUTPUT INSERTED.id_usuario
-                    VALUES ('operario', 'hash_init', 'Operario', 'Sistema', 'operario_deposito', 1, SYSDATETIME())
+                    VALUES ('operario', 'hash_init', 'Operario', 'Sistema', 'operario_deposito', 1, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2))
                     """
                 )
                 id_usuario = int(cursor.fetchone()[0])
@@ -544,7 +468,7 @@ class SupplyRepository:
                         USING (SELECT ? AS anio, ? AS mes) AS source
                         ON target.anio = source.anio AND target.mes = source.mes
                         WHEN MATCHED THEN
-                            UPDATE SET id_importacion = ?, fecha_carga = SYSDATETIME()
+                            UPDATE SET id_importacion = ?, fecha_carga = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                         WHEN NOT MATCHED THEN
                             INSERT (anio, mes, id_importacion) VALUES (?, ?, ?);
                         """,
@@ -573,7 +497,7 @@ class SupplyRepository:
                         USING (SELECT ? AS fecha) AS source
                         ON (target.fecha = source.fecha)
                         WHEN MATCHED THEN
-                            UPDATE SET es_laboral = ?, observacion = ?, fecha_actualizacion = SYSUTCDATETIME()
+                            UPDATE SET es_laboral = ?, observacion = ?, fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                         WHEN NOT MATCHED THEN
                             INSERT (fecha, es_laboral, observacion) VALUES (?, ?, ?);
                         """,
@@ -613,24 +537,20 @@ class SupplyRepository:
                     staging_rows,
                 )
 
-                for anio_t, mes_t in meses_tentativos - daily_months:
+                for anio_c, mes_c in sorted(daily_months | meses_tentativos):
                     cursor.execute(
                         """
                         DELETE pp
                         FROM dbo.produccion_planificada pp
+                        INNER JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
                         WHERE pp.fecha >= ? AND pp.fecha < ?
-                          AND EXISTS (
-                              SELECT 1 FROM #staging_plan s
-                              WHERE s.id_producto = pp.id_producto
-                                AND s.fecha >= ? AND s.fecha < ?
-                                AND s.fecha <> pp.fecha
-                          )
+                          AND pp.id_importacion <> ?
+                          AND ia.nombre_archivo NOT LIKE 'Plan Semanal%'
                         """,
                         (
-                            datetime.date(anio_t, mes_t, 1),
-                            datetime.date(anio_t + (mes_t // 12), mes_t % 12 + 1, 1),
-                            datetime.date(anio_t, mes_t, 1),
-                            datetime.date(anio_t + (mes_t // 12), mes_t % 12 + 1, 1),
+                            datetime.date(anio_c, mes_c, 1),
+                            datetime.date(anio_c + (mes_c // 12), mes_c % 12 + 1, 1),
+                            id_importacion,
                         ),
                     )
 
@@ -644,13 +564,26 @@ class SupplyRepository:
                             target.cantidad_planificada = source.cantidad_planificada,
                             target.id_importacion = source.id_importacion,
                             target.id_usuario = source.id_usuario,
-                            target.fecha_carga = SYSDATETIME()
+                            target.fecha_carga = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)
                     WHEN NOT MATCHED BY TARGET THEN
                         INSERT (id_producto, fecha, cantidad_planificada, id_importacion, id_usuario, fecha_carga)
-                        VALUES (source.id_producto, source.fecha, source.cantidad_planificada, source.id_importacion, source.id_usuario, SYSDATETIME());
+                        VALUES (source.id_producto, source.fecha, source.cantidad_planificada, source.id_importacion, source.id_usuario, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2));
                     """
                 )
                 cursor.execute("DROP TABLE #staging_plan")
+
+            if pn_reemplazados and planned_dict:
+                desde = min(fecha for _, fecha in planned_dict.keys()).replace(day=1)
+                reemplazados = sorted(set(pn_reemplazados) - {pn for pn, _ in planned_dict.keys()})
+                for i in range(0, len(reemplazados), 1000):
+                    lote = reemplazados[i : i + 1000]
+                    cursor.execute(
+                        f"""
+                        DELETE FROM dbo.produccion_planificada
+                        WHERE fecha >= ? AND id_producto IN ({','.join('?' for _ in lote)})
+                        """,
+                        (desde, *lote),
+                    )
 
             conn.commit()
             return id_importacion

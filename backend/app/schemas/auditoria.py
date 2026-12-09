@@ -28,3 +28,20 @@ class AuditLogEntryOut(TraceEventOut):
 class AuditListResponse(BaseModel):
     orders: List[TraceOrderOut]
     total_orders: int
+
+
+class EventoAuditoriaOut(BaseModel):
+    id_evento: int
+    fecha: Optional[datetime] = None
+    entidad: str
+    id_entidad: Optional[str] = None
+    tipo_evento: str
+    usuario: str
+    detalle: str
+
+
+class EventosAuditoriaResponse(BaseModel):
+    items: List[EventoAuditoriaOut]
+    total: int
+    page: int
+    page_size: int

@@ -1,12 +1,20 @@
 import csv
 import io
 import os
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import BinaryIO, Dict, Iterator, List, Optional, Set, Tuple, Union
 
 import openpyxl
 
-from app.schemas.bom import BomComponenteDirecto, BomParseResult, BomRelationRecord, MaterialRecord
+from app.schemas.bom import (
+    BomComponenteDirecto,
+    BomParseResult,
+    BomRelationRecord,
+    MaterialRecord,
+    SdParseResult,
+    SdSetRecord,
+)
 
 
 def clean_quantity(raw: Union[str, float, int, None]) -> Decimal:
@@ -38,15 +46,56 @@ def is_header_row(cols: List[str]) -> bool:
     return False
 
 
-def extract_row_data(cols: List[str]) -> Optional[Tuple[int, str, str, Decimal, str]]:
+@dataclass(frozen=True)
+class FormatoBom:
+    col_sd: Optional[int]
+    col_pn: int
+    niveles: int
+    col_desc: int
+    col_cant: int
+    col_un: int
+
+
+FORMATO_BOM_CLASICO = FormatoBom(col_sd=None, col_pn=0, niveles=6, col_desc=6, col_cant=7, col_un=8)
+FORMATO_BOM_CON_SD = FormatoBom(col_sd=0, col_pn=1, niveles=7, col_desc=8, col_cant=9, col_un=10)
+
+
+def _es_numero(valor: str) -> bool:
+    texto = valor.strip()
+    if not texto:
+        return False
+    if "." in texto and "," in texto:
+        texto = texto.replace(".", "").replace(",", ".")
+    else:
+        texto = texto.replace(",", ".")
+    try:
+        float(texto)
+        return True
+    except ValueError:
+        return False
+
+
+def detectar_formato_bom(filas: List[List[str]]) -> FormatoBom:
+    votos_sd = votos_clasico = 0
+    for cols in filas[:500]:
+        if len(cols) > FORMATO_BOM_CON_SD.col_cant and _es_numero(cols[FORMATO_BOM_CON_SD.col_cant]):
+            votos_sd += 1
+        if len(cols) > FORMATO_BOM_CLASICO.col_cant and _es_numero(cols[FORMATO_BOM_CLASICO.col_cant]):
+            votos_clasico += 1
+    return FORMATO_BOM_CON_SD if votos_sd > votos_clasico else FORMATO_BOM_CLASICO
+
+
+def extract_row_data(
+    cols: List[str], formato: FormatoBom = FORMATO_BOM_CLASICO
+) -> Optional[Tuple[int, str, str, Decimal, str]]:
     part_number: str = ""
     level: int = -1
 
-    for idx in range(min(6, len(cols))):
+    for idx in range(formato.col_pn, min(formato.col_pn + formato.niveles, len(cols))):
         val = cols[idx].strip()
         if val:
             part_number = val.upper()
-            level = idx
+            level = idx - formato.col_pn
             break
 
     if not part_number or level == -1:
@@ -56,18 +105,38 @@ def extract_row_data(cols: List[str]) -> Optional[Tuple[int, str, str, Decimal, 
         part_number = part_number[:30]
 
     desc: str = ""
-    if len(cols) > 6 and cols[6].strip():
-        desc = cols[6].strip()[:100]
+    if len(cols) > formato.col_desc and cols[formato.col_desc].strip():
+        desc = cols[formato.col_desc].strip()[:100]
 
     qty: Decimal = Decimal("1.0000")
-    if len(cols) > 7 and cols[7].strip():
-        qty = clean_quantity(cols[7])
+    if len(cols) > formato.col_cant and cols[formato.col_cant].strip():
+        qty = clean_quantity(cols[formato.col_cant])
 
     unit: str = "UN"
-    if len(cols) > 8 and cols[8].strip():
-        unit = cols[8].strip()[:10]
+    if len(cols) > formato.col_un and cols[formato.col_un].strip():
+        unit = cols[formato.col_un].strip()[:10]
 
     return level, part_number, desc, qty, unit
+
+
+def _columnas_por_encabezado(cols: List[str]) -> Optional[Tuple[int, int, int]]:
+    def buscar(*claves: str) -> int:
+        for idx in range(3, len(cols)):
+            nombre = cols[idx].strip().upper()
+            if nombre and any(nombre.startswith(c) for c in claves):
+                return idx
+        return -1
+
+    c_desc = buscar("DESCRIP", "TEXTO", "PART NAME", "DENOMIN")
+    c_cant = buscar("CANT", "CTD", "QTY", "USO")
+    c_un = buscar("UNIDAD", "UM", "UOM", "UN")
+    if c_cant == -1:
+        return None
+    return (
+        c_desc if c_desc != -1 else c_cant - 1,
+        c_cant,
+        c_un if c_un != -1 else c_cant + 1,
+    )
 
 
 class BomParser:
@@ -82,23 +151,40 @@ class BomParser:
         current_root_product: Optional[str] = None
         total_lineas = 0
         orden_secuencia = 0
+        sd_raices: Dict[Tuple[str, str], SdSetRecord] = {}
+        sd_actual: str = ""
 
-        rows_iterator = BomParser._get_row_iterator(source)
+        filas = [[str(c) if c is not None else "" for c in fila] for fila in BomParser._get_row_iterator(source)]
+        formato = detectar_formato_bom(filas)
 
-        for raw_cols in rows_iterator:
+        for str_cols in filas:
             total_lineas += 1
-            if not raw_cols:
+            if not str_cols:
                 continue
 
-            str_cols = [str(c) if c is not None else "" for c in raw_cols]
             if is_header_row(str_cols):
                 continue
+            if (
+                formato.col_sd is not None
+                and len(str_cols) > formato.col_cant
+                and str_cols[formato.col_cant].strip()
+                and not _es_numero(str_cols[formato.col_cant])
+            ):
+                continue
 
-            extracted = extract_row_data(str_cols)
+            if formato.col_sd is not None and len(str_cols) > formato.col_sd and str_cols[formato.col_sd].strip():
+                sd_actual = str_cols[formato.col_sd].strip().upper()[:30]
+
+            extracted = extract_row_data(str_cols, formato)
             if extracted is None:
                 continue
 
             level, part_number, desc, qty, unit = extracted
+            if formato.col_sd is not None and level == 0 and sd_actual:
+                sd_raices.setdefault(
+                    (sd_actual, part_number),
+                    SdSetRecord(codigo_sd=sd_actual, id_set=part_number, descripcion_sd="", cantidad=qty, unidad=unit),
+                )
 
             if part_number not in materiales:
                 materiales[part_number] = MaterialRecord(
@@ -162,6 +248,89 @@ class BomParser:
             relaciones=relaciones,
             total_lineas_archivo=total_lineas,
             hijos_por_padre=hijos_por_padre,
+            sd_raices=list(sd_raices.values()),
+            formato_con_sd=formato.col_sd is not None,
+        )
+
+    @staticmethod
+    def parse_sd_sets(source: Union[str, BinaryIO, io.BytesIO]) -> SdParseResult:
+        materiales: Dict[str, MaterialRecord] = {}
+        sd_sets: Dict[Tuple[str, str], SdSetRecord] = {}
+        set_productos: Dict[str, List[BomComponenteDirecto]] = {}
+        bloque_actual: List[BomComponenteDirecto] = []
+        set_actual: Optional[str] = None
+        sd_actual: Optional[str] = None
+        sd_desc: str = ""
+        columnas: Optional[Tuple[int, int, int]] = None
+        total_lineas = 0
+
+        def cerrar_bloque() -> None:
+            if set_actual and bloque_actual and set_actual not in set_productos:
+                set_productos[set_actual] = list(bloque_actual)
+
+        def registrar_material(codigo: str, desc: str, unidad: str) -> None:
+            if codigo not in materiales:
+                materiales[codigo] = MaterialRecord(id_material=codigo, nombre=(desc or codigo)[:100], unidad=unidad)
+            elif desc and materiales[codigo].nombre == codigo:
+                materiales[codigo].nombre = desc[:100]
+
+        for raw_cols in BomParser._get_row_iterator(source):
+            total_lineas += 1
+            cols = [str(c).strip() if c is not None else "" for c in raw_cols] + [""] * 11
+
+            if is_header_row(cols) or any(c.upper() in ("SD", "SET") for c in cols[:3]):
+                detectadas = _columnas_por_encabezado(cols)
+                if detectadas:
+                    columnas = detectadas
+                continue
+
+            if not any(cols[i] for i in range(3)):
+                continue
+
+            if columnas:
+                c_desc, c_cant, c_un = columnas
+            elif any(cols[i] for i in (8, 9, 10)):
+                c_desc, c_cant, c_un = 8, 9, 10
+            else:
+                c_desc, c_cant, c_un = 3, 4, 5
+            desc = cols[c_desc][:100]
+            cantidad = clean_quantity(cols[c_cant])
+            unidad = (cols[c_un] or "UN")[:10]
+            sd_fila = cols[0].upper()[:30]
+            set_fila = cols[1].upper()[:30]
+            producto = cols[2].upper()[:30]
+
+            if sd_fila and sd_fila != sd_actual:
+                cerrar_bloque()
+                sd_actual = sd_fila
+                sd_desc = desc if not set_fila and not producto else ""
+                set_actual, bloque_actual = None, []
+
+            if set_fila and set_fila != set_actual:
+                cerrar_bloque()
+                bloque_actual = []
+                set_actual = set_fila
+                registrar_material(set_actual, "" if producto else desc, unidad)
+                if sd_actual and (sd_actual, set_actual) not in sd_sets:
+                    sd_sets[(sd_actual, set_actual)] = SdSetRecord(
+                        codigo_sd=sd_actual,
+                        id_set=set_actual,
+                        descripcion_sd=sd_desc,
+                        cantidad=cantidad if cantidad > 0 and not producto else Decimal("1.0000"),
+                        unidad=unidad,
+                    )
+
+            if not producto or not set_actual or producto == set_actual or cantidad <= 0:
+                continue
+            registrar_material(producto, desc, unidad)
+            bloque_actual.append(BomComponenteDirecto(id_hijo=producto, cantidad=cantidad, unidad=unidad))
+
+        cerrar_bloque()
+        return SdParseResult(
+            materiales=materiales,
+            sd_sets=list(sd_sets.values()),
+            set_productos=set_productos,
+            total_lineas_archivo=total_lineas,
         )
 
     @staticmethod
@@ -213,10 +382,10 @@ class BomParser:
     ) -> Dict[str, Dict[str, Tuple[Decimal, str]]]:
         memo: Dict[str, Dict[str, Tuple[Decimal, str]]] = {}
 
-        def explotar_pieza(pieza: str, en_curso: Set[str]) -> Dict[str, Tuple[Decimal, str]]:
+        def explotar_pieza(pieza: str, camino: List[str]) -> Dict[str, Tuple[Decimal, str]]:
             if pieza in memo:
                 return memo[pieza]
-            en_curso.add(pieza)
+            camino.append(pieza)
             resultado: Dict[str, Tuple[Decimal, str]] = {}
 
             def acumular(insumo: str, factor: Decimal, unidad: str) -> None:
@@ -224,66 +393,46 @@ class BomParser:
                 resultado[insumo] = (previo[0] + factor, previo[1]) if previo else (factor, unidad)
 
             for comp in hijos_por_padre.get(pieza, []):
+                if comp.id_hijo in camino:
+                    ciclo = camino[camino.index(comp.id_hijo):] + [comp.id_hijo]
+                    raise ValueError(f"La BOM tiene un ciclo: {' -> '.join(ciclo)}")
                 acumular(comp.id_hijo, comp.cantidad, comp.unidad)
-                if comp.id_hijo in hijos_por_padre and comp.id_hijo not in en_curso:
-                    for insumo, (factor, unidad) in explotar_pieza(comp.id_hijo, en_curso).items():
+                if comp.id_hijo in hijos_por_padre:
+                    for insumo, (factor, unidad) in explotar_pieza(comp.id_hijo, camino).items():
                         acumular(insumo, factor * comp.cantidad, unidad)
 
-            en_curso.discard(pieza)
+            camino.pop()
             memo[pieza] = resultado
             return resultado
 
-        return {pieza: explotar_pieza(pieza, set()) for pieza in hijos_por_padre}
+        return {pieza: explotar_pieza(pieza, []) for pieza in hijos_por_padre}
 
     @staticmethod
     def _get_row_iterator(source: Union[str, BinaryIO, io.BytesIO]) -> Iterator[List[str]]:
         if isinstance(source, str):
             with open(source, "rb") as f:
-                header_bytes = f.read(4)
-                f.seek(0)
-                if header_bytes.startswith(b"PK\x03\x04"):
-                    wb = openpyxl.load_workbook(source, read_only=True, data_only=True)
-                    ws = wb.active
-                    for row in ws.iter_rows(values_only=True):
-                        yield [str(c) if c is not None else "" for c in row]
-                    wb.close()
-                    return
-
-            encodings = ["utf-8", "latin-1", "cp1252"]
-            for enc in encodings:
-                try:
-                    with open(source, mode="r", encoding=enc) as f:
-                        reader = csv.reader(f, delimiter="\t")
-                        for row in reader:
-                            yield row
-                    return
-                except UnicodeDecodeError:
-                    continue
-            raise ValueError(f"No se pudo decodificar el archivo {source} con codificaciones estándar.")
-
+                contenido = f.read()
         else:
-            header_bytes = source.read(4)
-            source.seek(0)
-            if header_bytes.startswith(b"PK\x03\x04"):
-                wb = openpyxl.load_workbook(source, read_only=True, data_only=True)
-                ws = wb.active
-                for row in ws.iter_rows(values_only=True):
+            contenido = source.read()
+
+        if contenido.startswith(b"PK\x03\x04"):
+            wb = openpyxl.load_workbook(io.BytesIO(contenido), read_only=True, data_only=True)
+            try:
+                for row in wb.active.iter_rows(values_only=True):
                     yield [str(c) if c is not None else "" for c in row]
+            finally:
                 wb.close()
-                return
+            return
 
-            content = source.read()
-            text_data = None
-            for enc in ["utf-8", "latin-1", "cp1252"]:
-                try:
-                    text_data = content.decode(enc)
-                    break
-                except UnicodeDecodeError:
-                    continue
+        texto: Optional[str] = None
+        for enc in ("utf-8-sig", "cp1252", "latin-1"):
+            try:
+                texto = contenido.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        if texto is None:
+            raise ValueError("No se pudo decodificar el archivo con codificaciones estándar.")
 
-            if text_data is None:
-                raise ValueError("No se pudo decodificar el stream binario.")
-
-            reader = csv.reader(io.StringIO(text_data), delimiter="\t")
-            for row in reader:
-                yield row
+        for row in csv.reader(io.StringIO(texto), delimiter="\t"):
+            yield row
