@@ -79,6 +79,7 @@ export interface MaterialRundownDiaOut {
   dia_semana: number;
   stock_inicial: number;
   ingreso_contenedores: number;
+  ingreso_rundown: number;
   consumo: number;
   stock_cierre: number;
   doh: number;

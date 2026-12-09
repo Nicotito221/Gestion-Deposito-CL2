@@ -1768,7 +1768,7 @@ export function ContenedoresPlanificacion() {
                           <React.Fragment key={fila.id_material}>
                             <tr className="bg-white hover:bg-slate-50/70">
                               <td
-                                rowSpan={4}
+                                rowSpan={5}
                                 className="py-3 px-4 border-r border-b border-slate-300 align-top sticky left-0 bg-white z-10"
                               >
                                 <div className="flex flex-wrap items-center gap-1.5">
@@ -1797,7 +1797,7 @@ export function ContenedoresPlanificacion() {
                               </td>
 
                               <td
-                                rowSpan={4}
+                                rowSpan={5}
                                 className="py-3 px-3 text-right border-r border-b border-slate-300 align-top bg-slate-50/50"
                               >
                                 <div className="font-mono font-bold text-sm text-slate-900">
@@ -1840,6 +1840,25 @@ export function ContenedoresPlanificacion() {
                                     }`}
                                   >
                                     {ing > 0 ? `+${ing.toLocaleString("es-AR")}` : "—"}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+
+                            <tr className="bg-white">
+                              <td className="py-1.5 px-3 text-[11px] font-medium text-slate-500 border-r border-slate-200 bg-slate-50/40">
+                                ± Arribos rundown
+                              </td>
+                              {fila.dias.map((d) => {
+                                const arr = Math.round(Number(d.ingreso_rundown));
+                                return (
+                                  <td
+                                    key={`arr-${d.dia_semana}`}
+                                    className={`py-1.5 px-4 text-right font-mono text-xs border-r border-slate-100 ${
+                                      arr !== 0 ? "text-slate-700 font-semibold" : "text-slate-300"
+                                    }`}
+                                  >
+                                    {arr > 0 ? `+${arr.toLocaleString("es-AR")}` : arr < 0 ? arr.toLocaleString("es-AR") : "—"}
                                   </td>
                                 );
                               })}

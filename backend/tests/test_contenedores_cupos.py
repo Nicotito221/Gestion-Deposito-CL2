@@ -91,19 +91,37 @@ def test_formatos_aceptados(nombre: str, esperado: bool):
     assert es_excel(nombre) is esperado
 
 
-def test_stock_de_partida_es_el_cierre_total_del_rundown_del_dia_anterior(monkeypatch):
-    llamadas: List[Tuple[datetime.date, set]] = []
+class _Celda:
+    def __init__(self, fecha: datetime.date, planta: float, cl2: float, uso: float) -> None:
+        self.fecha = fecha.strftime("%Y-%m-%d")
+        self.stock_planta = planta
+        self.stock_cl2 = cl2
+        self.uso = uso
+
+
+class _Material:
+    def __init__(self, id_material: str, dias: list) -> None:
+        self.id_material = id_material
+        self.dias = dias
+
+
+def test_cada_dia_toma_el_rundown_y_guarda_el_resultado(monkeypatch):
+    domingo = LUNES - datetime.timedelta(days=1)
+    martes = LUNES + datetime.timedelta(days=1)
+    llamadas: List[str] = []
 
     class RundownFalso:
-        def get_cierre_stocks_map(self, fecha: datetime.date, materiales: set) -> dict:
-            llamadas.append((fecha, set(materiales)))
-            return {"MAT-1": {"stock_planta": 40.0, "stock_cl2": 60.0, "stock_total": 100.0}}
+        def get_supplier_rundown(self, identifier: str, alcance: str, periodo: str, materiales: set) -> object:
+            llamadas.append(periodo)
+            dias = [_Celda(domingo, 40, 60, 0), _Celda(LUNES, 30, 60, 10), _Celda(martes, 80, 60, 5)]
+            return type("Reporte", (), {"materiales": [_Material("MAT-1", dias)]})()
 
     monkeypatch.setattr(rs, "RundownService", RundownFalso)
     servicio = ContenedorService(repository=RepoFalso([], [], []))  # type: ignore[arg-type]
-    domingo = LUNES - datetime.timedelta(days=1)
+    fechas = [domingo, LUNES, martes]
 
-    assert servicio._stock_total_cierre(domingo, {"MAT-1"}) == {"MAT-1": 100}
-    assert servicio._stock_total_cierre(domingo, {"MAT-1"}) == {"MAT-1": 100}
-    assert llamadas == [(domingo, {"MAT-1"})]
-    assert servicio._stock_total_cierre(domingo, set()) == {}
+    esperado = {"MAT-1": {domingo: (100, 0), LUNES: (90, 10), martes: (140, 5)}}
+    assert servicio._rundown_por_dia(fechas, {"MAT-1"}) == esperado
+    assert servicio._rundown_por_dia(fechas, {"MAT-1"}) == esperado
+    assert llamadas == ["2033-03"]
+    assert servicio._rundown_por_dia(fechas, set()) == {}

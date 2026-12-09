@@ -133,6 +133,7 @@ class MaterialRundownDiaOut(BaseModel):
     dia_semana: int
     stock_inicial: Decimal
     ingreso_contenedores: Decimal
+    ingreso_rundown: Decimal = Decimal("0")
     consumo: Decimal
     stock_cierre: Decimal
     doh: float

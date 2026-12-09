@@ -37,7 +37,7 @@ from app.services.contenedor_parser import (
     parse_shipment_workbook_por_hoja,
 )
 
-_SEGUNDOS_CACHE_CIERRE = 60
+_SEGUNDOS_CACHE_RUNDOWN = 60
 
 _PERIODO_TEXTO = {"DIARIO": "diario", "SEMANAL": "semanal", "MENSUAL": "mensual"}
 
@@ -87,25 +87,47 @@ class ContenedorService:
     ) -> None:
         self.repo = repository or ContenedorRepository(connection_factory)
         self._get_connection = connection_factory
-        self._cache_cierre: Dict[Tuple[datetime.date, FrozenSet[str]], Tuple[float, Dict[str, Decimal]]] = {}
-        self._lock_cache_cierre = threading.Lock()
+        self._cache_rundown: Dict[
+            Tuple[datetime.date, datetime.date, FrozenSet[str]],
+            Tuple[float, Dict[str, Dict[datetime.date, Tuple[Decimal, Decimal]]]],
+        ] = {}
+        self._lock_cache_rundown = threading.Lock()
 
-    def _stock_total_cierre(self, fecha: datetime.date, materiales: Set[str]) -> Dict[str, Decimal]:
-        if not materiales:
+    def _rundown_por_dia(
+        self, fechas: List[datetime.date], materiales: Set[str]
+    ) -> Dict[str, Dict[datetime.date, Tuple[Decimal, Decimal]]]:
+        if not materiales or not fechas:
             return {}
-        clave = (fecha, frozenset(materiales))
+        clave = (min(fechas), max(fechas), frozenset(materiales))
         ahora = time.monotonic()
-        with self._lock_cache_cierre:
-            en_cache = self._cache_cierre.get(clave)
+        with self._lock_cache_rundown:
+            en_cache = self._cache_rundown.get(clave)
             if en_cache and en_cache[0] > ahora:
                 return en_cache[1]
         from app.services.rundown_service import RundownService
 
-        cierre = RundownService().get_cierre_stocks_map(fecha, set(materiales))
-        resultado = {m_id: Decimal(str(v["stock_total"])) for m_id, v in cierre.items()}
-        with self._lock_cache_cierre:
-            self._cache_cierre = {k: v for k, v in self._cache_cierre.items() if v[0] > ahora}
-            self._cache_cierre[clave] = (ahora + _SEGUNDOS_CACHE_CIERRE, resultado)
+        rundown = RundownService()
+        buscadas = {f.strftime("%Y-%m-%d"): f for f in fechas}
+        resultado: Dict[str, Dict[datetime.date, Tuple[Decimal, Decimal]]] = {}
+        for periodo in sorted({f"{f.year:04d}-{f.month:02d}" for f in fechas}):
+            reporte = rundown.get_supplier_rundown(
+                identifier="TODOS", alcance="total", periodo=periodo, materiales=set(materiales)
+            )
+            for m in reporte.materiales:
+                por_dia = resultado.setdefault(m.id_material, {})
+                for celda in m.dias:
+                    fecha = buscadas.get(celda.fecha)
+                    if fecha is None:
+                        continue
+                    if fecha in por_dia:
+                        continue
+                    por_dia[fecha] = (
+                        Decimal(str(celda.stock_planta)) + Decimal(str(celda.stock_cl2)),
+                        Decimal(str(celda.uso)),
+                    )
+        with self._lock_cache_rundown:
+            self._cache_rundown = {k: v for k, v in self._cache_rundown.items() if v[0] > ahora}
+            self._cache_rundown[clave] = (ahora + _SEGUNDOS_CACHE_RUNDOWN, resultado)
         return resultado
 
     def inspect_excel_sheets(self, file_content: bytes) -> List[str]:
@@ -227,6 +249,7 @@ class ContenedorService:
         Dict[str, Decimal],
         Set[str],
         Dict[str, str],
+        Dict[Tuple[str, datetime.date], Decimal],
     ]:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
@@ -300,13 +323,6 @@ class ContenedorService:
                     if resolved:
                         materiales_importacion.add(resolved)
 
-            cierre_rundown = self._stock_total_cierre(
-                min(fechas_semana) - datetime.timedelta(days=1), materiales_importacion
-            )
-            for m_id, total in cierre_rundown.items():
-                if m_id in materiales:
-                    materiales[m_id]["stock_actual"] = total
-
             fecha_min = min(fechas_semana)
             fecha_max = max(fechas_semana)
 
@@ -368,7 +384,25 @@ class ContenedorService:
                     if tot_mes > 0:
                         promedios_fallback[m_id] = tot_mes / Decimal(str(dias_activos))
 
-            return materiales, consumos_map, promedios_fallback, materiales_importacion, origen_por_material
+            otros_ingresos: Dict[Tuple[str, datetime.date], Decimal] = {}
+            dia_previo = min(fechas_semana) - datetime.timedelta(days=1)
+            rundown = self._rundown_por_dia([dia_previo] + list(fechas_semana), materiales_importacion)
+            for m_id, por_dia in rundown.items():
+                if dia_previo not in por_dia or any(f not in por_dia for f in fechas_semana):
+                    continue
+                materiales.setdefault(m_id, {"id_material": m_id, "nombre": m_id, "unidad": "UN"})
+                materiales[m_id]["stock_actual"] = por_dia[dia_previo][0]
+                promedios_fallback.pop(m_id, None)
+                cierre_anterior = por_dia[dia_previo][0]
+                for f in fechas_semana:
+                    cierre, uso = por_dia[f]
+                    consumos_map[(m_id, f)] = uso
+                    otros = cierre - cierre_anterior + uso
+                    if otros != 0:
+                        otros_ingresos[(m_id, f)] = otros
+                    cierre_anterior = cierre
+
+            return materiales, consumos_map, promedios_fallback, materiales_importacion, origen_por_material, otros_ingresos
         finally:
             cursor.close()
             conn.close()
@@ -390,6 +424,7 @@ class ContenedorService:
             promedios_fallback,
             materiales_importacion,
             origen_por_material,
+            otros_ingresos,
         ) = self._get_materiales_y_consumos_semana(fechas_semana, origen=origen)
 
         todos_contenedores = self.repo.get_contenedores_disponibles(
@@ -461,7 +496,8 @@ class ContenedorService:
                 ingreso = ingresos_por_dia_mat[dia_idx].get(mat_id, Decimal("0"))
                 consumo_exacto = consumos_map.get((mat_id, f_dia), Decimal("0"))
                 consumo = consumo_exacto if tot_consumo > 0 else promedio_consumo
-                stock_cierre = stock_ini + ingreso - consumo
+                ingreso_rundown = otros_ingresos.get((mat_id, f_dia), Decimal("0"))
+                stock_cierre = stock_ini + ingreso + ingreso_rundown - consumo
                 stock_cursor = stock_cierre
 
                 if promedio_consumo > 0:
@@ -493,6 +529,7 @@ class ContenedorService:
                         dia_semana=dia_idx,
                         stock_inicial=round(stock_ini, 2),
                         ingreso_contenedores=round(ingreso, 2),
+                        ingreso_rundown=round(ingreso_rundown, 2),
                         consumo=round(consumo, 2),
                         stock_cierre=round(stock_cierre, 2),
                         doh=round(doh_val, 2),
@@ -558,6 +595,7 @@ class ContenedorService:
             promedios_fallback,
             materiales_importacion,
             _,
+            otros_ingresos,
         ) = self._get_materiales_y_consumos_semana(fechas_semana, origen=origen)
 
         candidatos = self.repo.get_contenedores_disponibles(
@@ -601,7 +639,11 @@ class ContenedorService:
                         if usa_fallback.get(m_id)
                         else consumos_map.get((m_id, f_dia), Decimal("0"))
                     )
-                    cierre_proyectado = stock_dinamico.get(m_id, Decimal("0")) - cons_dia
+                    cierre_proyectado = (
+                        stock_dinamico.get(m_id, Decimal("0"))
+                        + otros_ingresos.get((m_id, f_dia), Decimal("0"))
+                        - cons_dia
+                    )
                     if prom > 0:
                         doh_estimado = float(cierre_proyectado / prom)
                     else:
@@ -657,7 +699,11 @@ class ContenedorService:
                     if usa_fallback.get(m_id)
                     else consumos_map.get((m_id, f_dia), Decimal("0"))
                 )
-                stock_dinamico[m_id] = stock_dinamico.get(m_id, Decimal("0")) - cons_dia
+                stock_dinamico[m_id] = (
+                    stock_dinamico.get(m_id, Decimal("0"))
+                    + otros_ingresos.get((m_id, f_dia), Decimal("0"))
+                    - cons_dia
+                )
 
         return self.simular_plan_semanal(fecha_lunes, asignacion, origen)
 
