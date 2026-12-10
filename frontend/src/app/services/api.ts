@@ -55,6 +55,11 @@ export interface BomEstructuraItem {
   cantidad: number;
   unidad: string;
   orden: number;
+  id_extension: number | null;
+  cantidad_corregida: number | null;
+  unidad_corregida: string | null;
+  dado_de_baja: boolean;
+  observacion_correccion: string | null;
 }
 
 export interface BomEstructuraResponse {
@@ -3603,6 +3608,7 @@ export interface BomExtensionItem {
   cantidad: number;
   unidad: string;
   observacion: string | null;
+  es_baja: boolean;
 }
 
 export interface BomExtensionInput {
@@ -3652,6 +3658,43 @@ export async function eliminarBomExtension(idExtension: number): Promise<BomExte
     throw new Error(err.detail || "Error al eliminar la línea de extensión");
   }
   return res.json();
+}
+
+export interface BomBajaInput {
+  id_padre: string;
+  id_hijo: string;
+  observacion?: string | null;
+}
+
+export interface BomReemplazoInput {
+  id_padre: string;
+  id_hijo_actual: string;
+  id_hijo_nuevo: string;
+  nombre_hijo_nuevo?: string | null;
+  cantidad: number;
+  unidad: string;
+  observacion?: string | null;
+}
+
+async function postBomCorreccion(ruta: string, body: BomBajaInput | BomReemplazoInput, error: string): Promise<BomExtensionResult> {
+  const res = await apiFetch(`${API_BASE_URL}/api/bom/extension/${ruta}`, {
+    method: "POST",
+    headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || error);
+  }
+  return res.json();
+}
+
+export function darDeBajaBomComponente(data: BomBajaInput): Promise<BomExtensionResult> {
+  return postBomCorreccion("baja", data, "Error al dar de baja el componente");
+}
+
+export function reemplazarBomComponente(data: BomReemplazoInput): Promise<BomExtensionResult> {
+  return postBomCorreccion("reemplazo", data, "Error al reemplazar el componente");
 }
 
 export interface BomExtensionImportResult {

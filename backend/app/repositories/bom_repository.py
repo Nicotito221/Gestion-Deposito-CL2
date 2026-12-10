@@ -394,9 +394,11 @@ class BomRepository:
             data_query = f"""
                 SELECT b.id_bom, b.id_version, b.nivel, b.id_producto_raiz, b.id_padre, b.id_hijo,
                        ISNULL(m.nombre, b.id_hijo) AS descripcion_hijo,
-                       CAST(b.cantidad AS FLOAT) AS cantidad, b.unidad, b.orden
+                       CAST(b.cantidad AS FLOAT) AS cantidad, b.unidad, b.orden,
+                       x.id_extension, CAST(x.cantidad AS FLOAT), x.unidad, x.es_baja, x.observacion
                 FROM dbo.bom_estructura b
                 LEFT JOIN dbo.material m ON b.id_hijo = m.id_material
+                LEFT JOIN dbo.bom_extension x ON x.id_padre = b.id_padre AND x.id_hijo = b.id_hijo
                 WHERE {where_sql}
                 ORDER BY b.orden ASC, b.id_bom ASC
                 OFFSET ? ROWS FETCH NEXT ? ROWS ONLY
@@ -417,6 +419,11 @@ class BomRepository:
                     cantidad=float(r[7]),
                     unidad=str(r[8]),
                     orden=int(r[9]),
+                    id_extension=int(r[10]) if r[10] is not None else None,
+                    cantidad_corregida=float(r[11]) if r[10] is not None and not r[13] else None,
+                    unidad_corregida=str(r[12]) if r[10] is not None and not r[13] else None,
+                    dado_de_baja=bool(r[13]) if r[10] is not None else False,
+                    observacion_correccion=str(r[14]) if r[14] else None,
                 )
                 for r in rows
             ]

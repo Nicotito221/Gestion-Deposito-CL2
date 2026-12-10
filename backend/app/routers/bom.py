@@ -9,12 +9,14 @@ from app.core.auth_deps import require_editor_planificacion, require_user
 
 from app.repositories.bom_repository import BomRepository
 from app.schemas.bom import (
+    BomBajaInput,
     BomEstructuraResponse,
     BomExtensionImportResult,
     BomExtensionItem,
     BomExtensionResult,
     BomExtensionUpsert,
     BomImportResult,
+    BomReemplazoInput,
     BomVersionOut,
     SdSetImportResult,
     SetComponenteCreate,
@@ -218,6 +220,30 @@ def guardar_extension(
     id_usuario = payload.get("id_usuario")
     try:
         return _bom_service.guardar_extension(data, int(id_usuario) if id_usuario is not None else None)
+    except BomExtensionError as err:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(err))
+
+
+@router.post("/extension/baja", response_model=BomExtensionResult)
+def dar_de_baja_componente(
+    data: BomBajaInput,
+    payload: Dict[str, Any] = Depends(require_editor_planificacion),
+) -> BomExtensionResult:
+    id_usuario = payload.get("id_usuario")
+    try:
+        return _bom_service.dar_de_baja(data, int(id_usuario) if id_usuario is not None else None)
+    except BomExtensionError as err:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(err))
+
+
+@router.post("/extension/reemplazo", response_model=BomExtensionResult)
+def reemplazar_componente(
+    data: BomReemplazoInput,
+    payload: Dict[str, Any] = Depends(require_editor_planificacion),
+) -> BomExtensionResult:
+    id_usuario = payload.get("id_usuario")
+    try:
+        return _bom_service.reemplazar_componente(data, int(id_usuario) if id_usuario is not None else None)
     except BomExtensionError as err:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(err))
 

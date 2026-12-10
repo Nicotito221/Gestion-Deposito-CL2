@@ -53,6 +53,8 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { CalendarioLaboralModal } from "../components/CalendarioLaboralModal";
+import { BomLineaDialog } from "../components/BomLineaDialog";
+import { BomExtensionPanel } from "../components/BomExtensionPanel";
 import {
   getBomVersions,
   getBomEstructuraActiva,
@@ -145,6 +147,7 @@ export function SupplyOrderBom() {
   const [pageEstructura, setPageEstructura] = useState<number>(1);
   const [pageSizeEstructura] = useState<number>(100);
   const [loadingEstructura, setLoadingEstructura] = useState<boolean>(false);
+  const [lineaEditando, setLineaEditando] = useState<BomEstructuraItem | null>(null);
 
   const [calModalOpen, setCalModalOpen] = useState<boolean>(false);
 
@@ -217,6 +220,12 @@ export function SupplyOrderBom() {
 
   const estructuraParamsRef = useRef({ page: pageEstructura, search: searchEstructura });
   estructuraParamsRef.current = { page: pageEstructura, search: searchEstructura };
+
+  const recargarEstructura = useCallback(() => {
+    fetchEstructura(estructuraParamsRef.current.page, estructuraParamsRef.current.search);
+  }, [fetchEstructura]);
+
+  const cerrarLineaEditando = useCallback(() => setLineaEditando(null), []);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -1604,25 +1613,30 @@ export function SupplyOrderBom() {
                           <TableHead>Descripción Hijo</TableHead>
                           <TableHead className="text-right">Cantidad / Uso</TableHead>
                           <TableHead>Unidad</TableHead>
+                          {canEdit && <TableHead className="w-12" />}
                         </TableRow>
                       </TableHeader>
                       <TableBody>
                         {loadingEstructura ? (
                           <TableRow>
-                            <TableCell colSpan={7} className="text-center text-slate-400 py-10">
+                            <TableCell colSpan={canEdit ? 8 : 7} className="text-center text-slate-400 py-10">
                               <RefreshCw className="w-5 h-5 animate-spin mx-auto text-blue-600 mb-2" />
                               <span className="text-xs">Cargando componentes de la página {pageEstructura}...</span>
                             </TableCell>
                           </TableRow>
                         ) : bomEstructura.length === 0 ? (
                           <TableRow>
-                            <TableCell colSpan={7} className="text-center text-slate-400 py-8">
+                            <TableCell colSpan={canEdit ? 8 : 7} className="text-center text-slate-400 py-8">
                               No se encontraron componentes en la versión activa de BOM
                             </TableCell>
                           </TableRow>
                         ) : (
                           bomEstructura.map((it) => (
-                            <TableRow key={it.id_bom}>
+                            <TableRow
+                              key={it.id_bom}
+                              className={it.dado_de_baja ? "bg-red-50/60 text-slate-400" : it.id_extension !== null ? "bg-amber-50/60" : ""}
+                              title={it.observacion_correccion ?? undefined}
+                            >
                               <TableCell className="text-center">
                                 <Badge
                                   variant="outline"
@@ -1645,16 +1659,49 @@ export function SupplyOrderBom() {
                               <TableCell className="font-mono text-xs text-slate-600">
                                 {it.id_padre}
                               </TableCell>
-                              <TableCell className="font-mono text-xs font-bold text-blue-700">
+                              <TableCell className={`font-mono text-xs font-bold ${it.dado_de_baja ? "line-through text-red-400" : "text-blue-700"}`}>
                                 {it.id_hijo}
+                                {it.dado_de_baja && (
+                                  <Badge variant="outline" className="ml-2 text-[10px] px-1.5 py-0 no-underline border-red-200 text-red-600">
+                                    Baja
+                                  </Badge>
+                                )}
                               </TableCell>
                               <TableCell className="text-xs text-slate-700 max-w-[240px] truncate" title={it.descripcion_hijo || ""}>
                                 {it.descripcion_hijo || it.id_hijo}
                               </TableCell>
                               <TableCell className="text-right font-mono font-bold text-slate-900">
-                                {it.cantidad.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}
+                                {it.cantidad_corregida !== null ? (
+                                  <div className="flex flex-col items-end">
+                                    <span className="text-amber-700">
+                                      {it.cantidad_corregida.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 6 })}
+                                    </span>
+                                    <span className="text-[10px] font-normal text-slate-400 line-through">
+                                      SAP {it.cantidad.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 6 })}
+                                    </span>
+                                  </div>
+                                ) : (
+                                  <span className={it.dado_de_baja ? "line-through text-slate-400" : ""}>
+                                    {it.cantidad.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}
+                                  </span>
+                                )}
                               </TableCell>
-                              <TableCell className="text-xs text-slate-600">{it.unidad}</TableCell>
+                              <TableCell className="text-xs text-slate-600">{it.unidad_corregida ?? it.unidad}</TableCell>
+                              {canEdit && (
+                                <TableCell className="p-1">
+                                  {it.id_padre !== it.id_hijo && (
+                                    <Button
+                                      variant="ghost"
+                                      size="sm"
+                                      className="h-7 w-7 p-0 text-slate-500 hover:text-blue-700"
+                                      title="Corregir componente"
+                                      onClick={() => setLineaEditando(it)}
+                                    >
+                                      <Edit2 className="w-3.5 h-3.5" />
+                                    </Button>
+                                  )}
+                                </TableCell>
+                              )}
                             </TableRow>
                           ))
                         )}
@@ -1692,6 +1739,10 @@ export function SupplyOrderBom() {
                         <ChevronRight className="w-3.5 h-3.5 ml-1" />
                       </Button>
                     </div>
+                  </div>
+
+                  <div className="mt-6">
+                    <BomExtensionPanel puedeEditar={canEdit} onCambio={recargarEstructura} />
                   </div>
                 </>
               ) : (
@@ -1811,6 +1862,8 @@ export function SupplyOrderBom() {
           </Card>
         </TabsContent>
       </Tabs>
+
+      <BomLineaDialog linea={lineaEditando} onClose={cerrarLineaEditando} onGuardado={recargarEstructura} />
 
       <Dialog open={relationDialogOpen} onOpenChange={setRelationDialogOpen}>
         <DialogContent className="sm:max-w-lg">
