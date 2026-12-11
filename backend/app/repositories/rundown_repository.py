@@ -51,6 +51,14 @@ def sumas_plan_semanal(items: List[Any]) -> List[Tuple[str, date, float]]:
     return [(pid, f, cant) for (pid, f), cant in grupos.items()]
 
 
+def accion_calendario_dia(es_laboral: bool, fecha_planificada: bool, mes_con_plan: bool) -> Optional[str]:
+    if not es_laboral:
+        return "borrar" if fecha_planificada else None
+    if mes_con_plan and not fecha_planificada:
+        return "completar"
+    return None
+
+
 def clave_factura(factura_numero: Optional[str]) -> str:
     return (factura_numero or "").strip()
 
@@ -1892,8 +1900,13 @@ class RundownRepository:
             )
             fechas_existentes = {r[0] for r in cursor.fetchall()}
 
+            for f, es_lab, _, _ in dias:
+                if accion_calendario_dia(es_lab, f in fechas_existentes, True) == "borrar":
+                    cursor.execute("DELETE FROM dbo.produccion_planificada WHERE fecha = ?", (f,))
+                    fechas_existentes.discard(f)
+
             for f, es_lab, _, factor in dias:
-                if not es_lab or f in fechas_existentes or not fechas_existentes:
+                if accion_calendario_dia(es_lab, f in fechas_existentes, bool(fechas_existentes)) != "completar":
                     continue
                 cursor.execute(
                     f"""
