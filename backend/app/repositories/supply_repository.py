@@ -101,13 +101,8 @@ class SupplyRepository:
             rows = cursor.fetchall()
 
             if rows:
-                fechas_por_mes: Dict[Tuple[int, int], set] = {}
-                for r in rows:
-                    if float(r[2] or 0.0) > 0:
-                        fechas_por_mes.setdefault((r[1].year, r[1].month), set()).add(r[1])
-                meses_diarios = self._leer_meses_diarios(cursor)
-                daily_months_set = {
-                    ym for ym, fechas in fechas_por_mes.items() if ym in meses_diarios or len(fechas) > 1
+                daily_months_set = {(firm_year, firm_month)} | {
+                    ym for ym in self._leer_meses_diarios(cursor) if ym >= (firm_year, firm_month)
                 }
 
                 daily_dates: Dict[datetime.date, str] = {}
