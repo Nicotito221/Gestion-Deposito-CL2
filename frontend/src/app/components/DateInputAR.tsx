@@ -24,12 +24,12 @@ function isoADisplay(iso: string): string {
   return m ? `${m[3]}/${m[2]}/${m[1]}` : "";
 }
 
-function isoAFecha(iso: string | undefined): Date | undefined {
+export function isoAFecha(iso: string | undefined): Date | undefined {
   const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || "");
   return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : undefined;
 }
 
-function fechaAIso(d: Date): string {
+export function fechaAIso(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 

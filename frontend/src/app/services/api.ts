@@ -1,4 +1,4 @@
-const API_BASE_URL =
+export const API_BASE_URL =
   import.meta.env.VITE_API_URL ||
   (typeof window !== "undefined" && window.location.port === "5174"
     ? `http://${window.location.hostname || "127.0.0.1"}:8002`
@@ -31,6 +31,50 @@ export async function apiFetch(input: string, init: RequestInit = {}): Promise<R
     window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
   }
   return res;
+}
+
+export function detalleError(contenido: unknown): string | null {
+  if (typeof contenido !== "object" || contenido === null || !("detail" in contenido)) return null;
+  const detalle = (contenido as { detail: unknown }).detail;
+  if (typeof detalle === "string") return detalle;
+  if (Array.isArray(detalle)) {
+    const mensajes = detalle
+      .map((d) => (typeof d === "object" && d !== null && "msg" in d ? String((d as { msg: unknown }).msg) : ""))
+      .filter(Boolean);
+    return mensajes.length > 0 ? mensajes.join("; ") : null;
+  }
+  return null;
+}
+
+export function mensajeError(err: unknown, porDefecto: string): string {
+  return err instanceof Error && err.message ? err.message : porDefecto;
+}
+
+export async function leerJson<T>(res: Response, mensajePorDefecto: string): Promise<T> {
+  if (!res.ok) {
+    const contenido: unknown = await res.json().catch(() => null);
+    throw new Error(detalleError(contenido) ?? mensajePorDefecto);
+  }
+  return (await res.json()) as T;
+}
+
+export async function descargarRespuesta(res: Response, nombrePorDefecto: string, mensajeError: string): Promise<void> {
+  if (!res.ok) {
+    const contenido: unknown = await res.json().catch(() => null);
+    throw new Error(detalleError(contenido) ?? mensajeError);
+  }
+  const blob = await res.blob();
+  const disposition = res.headers.get("Content-Disposition") || "";
+  const match = disposition.match(/filename\*?=(?:utf-8'')?([^;]+)/i);
+  const nombre = match && match[1] ? decodeURIComponent(match[1].replace(/['"]/g, "")) : nombrePorDefecto;
+  const url = window.URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = nombre;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.URL.revokeObjectURL(url);
 }
 
 export const IS_SUPABASE_ACTIVE = Boolean(SUPABASE_URL && SUPABASE_ANON_KEY && !isLocalHostname);
@@ -394,25 +438,7 @@ export async function downloadExcelConsolidado(
   }
   const qs = params.toString();
   const res = await apiFetch(`${API_BASE_URL}/api/suministro/exportar/excel${qs ? `?${qs}` : ""}`);
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || "Error al descargar el archivo Excel consolidado");
-  }
-  const blob = await res.blob();
-  const disposition = res.headers.get("Content-Disposition") || "";
-  let filename = "Consolidado_Demanda_BOM_Consumo.xlsx";
-  const match = disposition.match(/filename\*?=(?:utf-8'')?([^;]+)/i);
-  if (match && match[1]) {
-    filename = decodeURIComponent(match[1].replace(/['"]/g, ""));
-  }
-  const url = window.URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.URL.revokeObjectURL(url);
+  await descargarRespuesta(res, "Consolidado_Demanda_BOM_Consumo.xlsx", "Error al descargar el archivo Excel consolidado");
 }
 
 export async function downloadSapPirTxt(
@@ -433,25 +459,7 @@ export async function downloadSapPirTxt(
   const qs = params.toString();
   const q = qs ? `?${qs}` : "";
   const res = await apiFetch(`${API_BASE_URL}/api/suministro/exportar/sap-pir${q}`);
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || "Error al descargar archivo SAP PIR");
-  }
-  const blob = await res.blob();
-  const disposition = res.headers.get("Content-Disposition") || "";
-  let filename = "Demanda_SAP_PIR.txt";
-  const match = disposition.match(/filename\*?=(?:utf-8'')?([^;]+)/i);
-  if (match && match[1]) {
-    filename = decodeURIComponent(match[1].replace(/['"]/g, ""));
-  }
-  const url = window.URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.URL.revokeObjectURL(url);
+  await descargarRespuesta(res, "Demanda_SAP_PIR.txt", "Error al descargar archivo SAP PIR");
 }
 
 export interface RundownDayCell {
@@ -2249,159 +2257,22 @@ export async function updatePreparacionPedido(
         p_preparador: preparador,
       }),
     });
-    if (rpcRes.status !== 404) {
-      if (!rpcRes.ok) {
-        const err = (await rpcRes.json().catch(() => ({}))) as { message?: string };
-        throw new Error(err.message || "Error al confirmar la preparación del pedido");
-      }
-      const resultado = (await rpcRes.json()) as { id_remito: string; estado: string };
-      const pedidoConfirmado = await getPedidoDetalle(idPedido);
-      return {
-        pedido: pedidoConfirmado,
-        id_remito: resultado.id_remito,
-        mensaje:
-          resultado.estado === "completo"
-            ? `Pedido #${idPedido} completado exitosamente. Remito ${resultado.id_remito} emitido.`
-            : `Pedido #${idPedido} confirmado como parcial. Remito ${resultado.id_remito} emitido.`,
-      };
+    if (rpcRes.status === 404) {
+      throw new Error("Falta instalar en Supabase la función confirmar_preparacion_cl2. Avisá al administrador.");
     }
-
-    const inputMap = new Map<string, PreparacionItemUpdate>();
-    for (const it of data.items) {
-      inputMap.set(it.id_material, it);
+    if (!rpcRes.ok) {
+      const err = (await rpcRes.json().catch(() => ({}))) as { message?: string };
+      throw new Error(err.message || "Error al confirmar la preparación del pedido");
     }
-
-    const deltaItems: {
-      id_material: string;
-      nombre_material: string;
-      unidad: string;
-      delta: number;
-    }[] = [];
-
-    let allCompleted = true;
-
-    for (const mat of currentOrder.items) {
-      const cPed = mat.cantidad_pedida;
-      const cPrev = mat.cantidad_entregada || 0;
-      const cPend = Math.max(0, Math.round((cPed - cPrev) * 100) / 100);
-      const inp = inputMap.get(mat.id_material);
-      let delta = 0;
-
-      if (cPend > 0) {
-        if (inp) {
-          const cInput = inp.cantidad_preparada;
-          delta = cInput > cPend ? Math.max(0, Math.min(cInput - cPrev, cPend)) : Math.max(0, Math.min(cInput, cPend));
-        } else if (data.accion === "confirmar_completo") {
-          delta = cPend;
-        }
-        if (data.accion === "confirmar_completo" && delta === 0 && (!inp || inp.cantidad_preparada === 0)) {
-          delta = cPend;
-        }
-      }
-
-      delta = Math.round(delta * 100) / 100;
-      const nuevaEntregada = Math.round((cPrev + delta) * 100) / 100;
-      const estItem = nuevaEntregada >= cPed && cPed > 0 ? "completo" : nuevaEntregada > 0 ? "parcial" : "pendiente";
-      if (nuevaEntregada < cPed) {
-        allCompleted = false;
-      }
-
-      const lotSize = mat.tamanio_lote && mat.tamanio_lote > 1 ? mat.tamanio_lote : 1;
-      const isPallet = mat.tipo_empaque === "pallet" || mat.tipo_empaque === "rollo" || lotSize > 1;
-      const palEnt = isPallet ? Math.round(nuevaEntregada / lotSize) : 0;
-      const palPend =
-        mat.cantidad_pallets != null ? Math.max(0, mat.cantidad_pallets - palEnt) : null;
-
-      await exigirOk(fetch(
-        `${SUPABASE_URL}/rest/v1/pedidos_cl2_detalle?id_pedido=eq.${idPedido}&id_material=eq.${encodeURIComponent(mat.id_material)}`,
-        {
-          method: "PATCH",
-          headers: getAuthHeaders(),
-          body: JSON.stringify({
-            cantidad_preparada: nuevaEntregada,
-            cantidad_entregada: nuevaEntregada,
-            cantidad_pallets_preparada: palEnt,
-            cantidad_pallets_entregada: palEnt,
-            cantidad_pallets_pendiente: palPend,
-            estado: estItem,
-            comentario: inp?.comentario || mat.comentario || null,
-          }),
-        }
-      ), "No se pudo registrar la preparación en CL2");
-
-      if (delta > 0) {
-        deltaItems.push({
-          id_material: mat.id_material,
-          nombre_material: mat.nombre_material || mat.id_material,
-          unidad: mat.unidad || "UN",
-          delta,
-        });
-      }
-    }
-
-    const nuevoEstado = allCompleted ? "completo" : "parcial";
-    const nowIso = new Date().toISOString();
-
-    await exigirOk(fetch(`${SUPABASE_URL}/rest/v1/pedidos_cl2?id_pedido=eq.${idPedido}`, {
-      method: "PATCH",
-      headers: getAuthHeaders(),
-      body: JSON.stringify({
-        estado: nuevoEstado,
-        preparado_por_nombre: preparador,
-        fecha_despacho: nowIso,
-        ...(nuevoEstado === "completo" ? { fecha_entrega: nowIso } : {}),
-        ...(data.comentario ? { comentario: data.comentario } : {}),
-      }),
-    }), "No se pudo registrar la preparación en CL2");
-
-    const seq = (currentOrder.remitos?.length || 0) + 1;
-    const idRemitoGenerado = `RC-${String(idPedido).padStart(6, "0")}-${String(seq).padStart(2, "0")}`;
-    const obsRemito =
-      data.comentario || `Remito de entrega #${seq} por pedido #${idPedido} para sector ${currentOrder.sector}`;
-
-    await exigirOk(fetch(`${SUPABASE_URL}/rest/v1/remitos_cl2`, {
-      method: "POST",
-      headers: getAuthHeaders(),
-      body: JSON.stringify({
-        id_remito: idRemitoGenerado,
-        id_pedido: idPedido,
-        fecha_emision: nowIso,
-        fecha_entrega: nowIso,
-        estado: "emitido",
-        operador_nombre: preparador,
-        observacion: obsRemito,
-      }),
-    }), "No se pudo registrar la preparación en CL2");
-
-    if (deltaItems.length > 0) {
-      const remitoItems = deltaItems.map((d) => ({
-        id_remito: idRemitoGenerado,
-        id_material: d.id_material,
-        nombre_material: d.nombre_material,
-        unidad: d.unidad,
-        cantidad: d.delta,
-        cantidad_facturada: d.delta,
-        cantidad_recibida: d.delta,
-        conforme: true,
-      }));
-
-      await exigirOk(fetch(`${SUPABASE_URL}/rest/v1/remitos_cl2_detalle`, {
-        method: "POST",
-        headers: getAuthHeaders(),
-        body: JSON.stringify(remitoItems),
-      }), "No se pudo registrar la preparación en CL2");
-    }
-
-    const pedidoActualizado = await getPedidoDetalle(idPedido);
-    const msg =
-      nuevoEstado === "completo"
-        ? `Pedido #${idPedido} completado exitosamente. Remito ${idRemitoGenerado} emitido.`
-        : `Pedido #${idPedido} confirmado como parcial. Remito ${idRemitoGenerado} emitido.`;
-
+    const resultado = (await rpcRes.json()) as { id_remito: string; estado: string };
+    const pedidoConfirmado = await getPedidoDetalle(idPedido);
     return {
-      pedido: pedidoActualizado,
-      id_remito: idRemitoGenerado,
-      mensaje: msg,
+      pedido: pedidoConfirmado,
+      id_remito: resultado.id_remito,
+      mensaje:
+        resultado.estado === "completo"
+          ? `Pedido #${idPedido} completado exitosamente. Remito ${resultado.id_remito} emitido.`
+          : `Pedido #${idPedido} confirmado como parcial. Remito ${resultado.id_remito} emitido.`,
     };
   }
 

@@ -20,6 +20,7 @@ import {
   LogOut,
   Menu,
   X,
+  Ship,
 } from "lucide-react";
 import { cn } from "./ui/utils";
 import { useAuth } from "../context/AuthContext";
@@ -54,6 +55,7 @@ const navGroups: NavGroup[] = [
       { path: "/conteo", label: "Conteo de planta", icon: ClipboardList, roles: PERMISOS_RUTA["/conteo"] },
       { path: "/rundown", label: "Rundown vivo", icon: BarChart2, roles: PERMISOS_RUTA["/rundown"] },
       { path: "/suministro-bom", label: "Suministro y BOM", icon: FileSpreadsheet, roles: PERMISOS_RUTA["/suministro-bom"] },
+      { path: "/contenedores-planificacion", label: "Contenedores en planificación", icon: Ship, roles: PERMISOS_RUTA["/contenedores-planificacion"] },
       { path: "/despachos-terceros", label: "Despachos a terceros", icon: Truck, roles: PERMISOS_RUTA["/despachos-terceros"] },
       { path: "/stock", label: "Control Stock TBAR", icon: Layers, roles: PERMISOS_RUTA["/stock"] },
     ],
@@ -123,6 +125,7 @@ function NavContent({
               item.path === "/conteo" ||
               item.path === "/rundown" ||
               item.path === "/suministro-bom" ||
+              item.path === "/contenedores-planificacion" ||
               item.path === "/despachos-terceros" ||
               item.path === "/stock" ||
               item.path === "/nuevo-pedido" ||

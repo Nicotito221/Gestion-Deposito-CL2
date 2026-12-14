@@ -48,16 +48,22 @@ ALTER TABLE dbo.bom_explosion_plana ALTER COLUMN factor_consumo_total DECIMAL(18
 IF OBJECT_ID(N'dbo.bom_componente_directo', N'U') IS NOT NULL
     ALTER TABLE dbo.bom_componente_directo ALTER COLUMN cantidad DECIMAL(18, 8) NOT NULL;
 IF OBJECT_ID(N'dbo.bom_extension', N'U') IS NOT NULL
+   AND NOT EXISTS (
+       SELECT 1 FROM sys.columns
+       WHERE object_id = OBJECT_ID('dbo.bom_extension') AND name = 'cantidad' AND precision = 18 AND scale = 8
+   )
 BEGIN
-    DECLARE @ck_extension SYSNAME;
-    SELECT @ck_extension = cc.name
+    DECLARE @ck_extension NVARCHAR(MAX) = N'';
+    SELECT @ck_extension = @ck_extension + N'ALTER TABLE dbo.bom_extension DROP CONSTRAINT ' + QUOTENAME(cc.name) + N';'
     FROM sys.check_constraints cc
-    INNER JOIN sys.columns c ON c.object_id = cc.parent_object_id AND c.column_id = cc.parent_column_id
-    WHERE cc.parent_object_id = OBJECT_ID('dbo.bom_extension') AND c.name = 'cantidad';
-    IF @ck_extension IS NOT NULL
-        EXEC('ALTER TABLE dbo.bom_extension DROP CONSTRAINT ' + @ck_extension);
+    LEFT JOIN sys.columns c ON c.object_id = cc.parent_object_id AND c.column_id = cc.parent_column_id
+    WHERE cc.parent_object_id = OBJECT_ID('dbo.bom_extension')
+      AND (c.name = 'cantidad' OR cc.name = 'CK_bom_extension_cantidad');
+    EXEC sp_executesql @ck_extension;
     ALTER TABLE dbo.bom_extension ALTER COLUMN cantidad DECIMAL(18, 8) NOT NULL;
-    IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = 'CK_bom_extension_cantidad')
+    IF COL_LENGTH('dbo.bom_extension', 'es_baja') IS NOT NULL
+        EXEC(N'ALTER TABLE dbo.bom_extension WITH CHECK ADD CONSTRAINT CK_bom_extension_cantidad CHECK (es_baja = 1 OR cantidad > 0)');
+    ELSE
         ALTER TABLE dbo.bom_extension WITH CHECK ADD CONSTRAINT CK_bom_extension_cantidad CHECK (cantidad > 0);
 END
 IF OBJECT_ID(N'dbo.bom_set_producto', N'U') IS NOT NULL

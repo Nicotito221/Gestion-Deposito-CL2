@@ -8,6 +8,7 @@ export const PERMISOS_RUTA: Record<string, string[]> = {
   "/conteo": [...PLANIFICACION, "contador_ciclico", "operario_planta"],
   "/rundown": [...PLANIFICACION, "operario_planta", "supervisor"],
   "/suministro-bom": [...PLANIFICACION, "operario_planta", "supervisor"],
+  "/contenedores-planificacion": [...PLANIFICACION],
   "/despachos-terceros": [...PLANIFICACION, "operario_planta", "supervisor"],
   "/stock": [...PLANIFICACION, "operario_planta", "supervisor"],
   "/configuracion-materiales": [...PLANIFICACION, "supervisor"],

@@ -5,7 +5,8 @@ from typing import Optional
 from dotenv import load_dotenv
 import pyodbc
 
-load_dotenv()
+_ENV_PATH = Path(__file__).resolve().parent.parent.parent / ".env"
+load_dotenv(dotenv_path=_ENV_PATH)
 
 DB_SERVER: str = os.getenv("DB_SERVER", r".\SQLEXPRESS")
 DB_NAME: str = os.getenv("DB_NAME", "GestionDeposito")

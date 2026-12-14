@@ -20,6 +20,7 @@ import { SupplyOrderBom } from "./pages/SupplyOrderBom";
 import { DespachosTerceros } from "./pages/DespachosTerceros";
 import { MaterialConfig } from "./pages/MaterialConfig";
 import { UserManagement } from "./pages/UserManagement";
+import { ContenedoresPlanificacion } from "./pages/ContenedoresPlanificacion";
 import { Proveedores } from "./pages/Proveedores";
 import { PERMISOS_RUTA } from "./permisos";
 
@@ -220,6 +221,18 @@ export const router = createBrowserRouter([
             blockedSectors={["CL2"]}
           >
             <CyclicCount />
+          </ProtectedRoute>
+        ),
+      },
+      {
+        path: "contenedores-planificacion",
+        element: (
+          <ProtectedRoute
+            roles={PERMISOS_RUTA["/contenedores-planificacion"]}
+            blockedRoles={["deposito", "operario_deposito"]}
+            blockedSectors={["CL2"]}
+          >
+            <ContenedoresPlanificacion />
           </ProtectedRoute>
         ),
       },
