@@ -1,12 +1,13 @@
 import os
 import time
 from decimal import Decimal
-from typing import BinaryIO, Dict, List, Optional, Tuple, Union
+from typing import BinaryIO, Dict, List, Optional, Sequence, Tuple, Union
 
 import pyodbc
 
 from app.core.config import get_db_connection
 from app.schemas.bom import (
+    BomBajaInput,
     BomComponenteDirecto,
     BomExtensionImportResult,
     BomExtensionItem,
@@ -14,6 +15,7 @@ from app.schemas.bom import (
     BomExtensionUpsert,
     BomImportResult,
     BomParseResult,
+    BomReemplazoInput,
     SdParseResult,
     SdSetImportResult,
 )
@@ -25,6 +27,30 @@ FACTOR_QUANTUM: Decimal = Decimal("0.00000001")
 
 class BomExtensionError(ValueError):
     pass
+
+
+def _componente(hijo: object, cantidad: object, unidad: object) -> BomComponenteDirecto:
+    return BomComponenteDirecto(id_hijo=str(hijo), cantidad=Decimal(cantidad), unidad=str(unidad))
+
+
+def combinar_componentes(
+    directos: Sequence[Sequence[object]],
+    filas_set: Sequence[Sequence[object]],
+    correcciones: Sequence[Sequence[object]],
+) -> Dict[str, List[BomComponenteDirecto]]:
+    hijos: Dict[str, Dict[str, BomComponenteDirecto]] = {}
+    for padre, hijo, cant, unidad in directos:
+        hijos.setdefault(str(padre), {})[str(hijo)] = _componente(hijo, cant, unidad)
+    for id_set in {str(r[0]) for r in filas_set}:
+        hijos[id_set] = {}
+    for padre, hijo, cant, unidad in filas_set:
+        hijos[str(padre)][str(hijo)] = _componente(hijo, cant, unidad)
+    for padre, hijo, cant, unidad, es_baja in correcciones:
+        if es_baja:
+            hijos.get(str(padre), {}).pop(str(hijo), None)
+        else:
+            hijos.setdefault(str(padre), {})[str(hijo)] = _componente(hijo, cant, unidad)
+    return {padre: list(comps.values()) for padre, comps in hijos.items() if comps}
 
 
 class BomService:
@@ -173,29 +199,15 @@ class BomService:
             "SELECT id_padre, id_hijo, cantidad, unidad FROM dbo.bom_componente_directo WHERE id_version = ?",
             id_version,
         )
-        hijos: Dict[str, Dict[str, BomComponenteDirecto]] = {}
-        for padre, hijo, cant, unidad in cursor.fetchall():
-            hijos.setdefault(str(padre), {})[str(hijo)] = BomComponenteDirecto(
-                id_hijo=str(hijo), cantidad=Decimal(cant), unidad=str(unidad)
-            )
-
+        directos = cursor.fetchall()
         cursor.execute("SELECT id_set, id_producto, cantidad, unidad FROM dbo.bom_set_producto")
         filas_set = cursor.fetchall()
-        for id_set in {str(r[0]) for r in filas_set}:
-            hijos[id_set] = {}
-        for padre, hijo, cant, unidad in filas_set:
-            hijos[str(padre)][str(hijo)] = BomComponenteDirecto(
-                id_hijo=str(hijo), cantidad=Decimal(cant), unidad=str(unidad)
-            )
-
-        cursor.execute("SELECT id_padre, id_hijo, cantidad, unidad FROM dbo.bom_extension")
-        for padre, hijo, cant, unidad in cursor.fetchall():
-            hijos.setdefault(str(padre), {})[str(hijo)] = BomComponenteDirecto(
-                id_hijo=str(hijo), cantidad=Decimal(cant), unidad=str(unidad)
-            )
+        cursor.execute("SELECT id_padre, id_hijo, cantidad, unidad, es_baja FROM dbo.bom_extension")
+        correcciones = cursor.fetchall()
+        hijos = combinar_componentes(directos, filas_set, correcciones)
 
         try:
-            explosion = BomParser.explotar({p: list(c.values()) for p, c in hijos.items()})
+            explosion = BomParser.explotar(hijos)
         except ValueError as err:
             raise BomExtensionError(str(err)) from err
         filas_explosion = [
@@ -289,7 +301,7 @@ class BomService:
                 """
                 SELECT e.id_extension, e.id_padre, COALESCE(mp.nombre, e.id_padre),
                        e.id_hijo, COALESCE(mh.nombre, e.id_hijo),
-                       CAST(e.cantidad AS FLOAT), e.unidad, e.observacion
+                       CAST(e.cantidad AS FLOAT), e.unidad, e.observacion, e.es_baja
                 FROM dbo.bom_extension e
                 LEFT JOIN dbo.material mp ON mp.id_material = e.id_padre
                 LEFT JOIN dbo.material mh ON mh.id_material = e.id_hijo
@@ -306,6 +318,7 @@ class BomService:
                     cantidad=float(r[5]),
                     unidad=str(r[6]),
                     observacion=str(r[7]) if r[7] else None,
+                    es_baja=bool(r[8]),
                 )
                 for r in cursor.fetchall()
             ]
@@ -313,38 +326,141 @@ class BomService:
             cursor.close()
             conn.close()
 
+    def _asegurar_material(self, cursor: pyodbc.Cursor, id_material: str, nombre: Optional[str], unidad: str) -> None:
+        cursor.execute(
+            """
+            IF NOT EXISTS (SELECT 1 FROM dbo.material WHERE id_material = ?)
+                INSERT INTO dbo.material (id_material, nombre, unidad, controla_stock)
+                VALUES (?, ?, ?, 1)
+            """,
+            (id_material, id_material, (nombre or id_material)[:100], unidad),
+        )
+
+    def _upsert_linea(
+        self,
+        cursor: pyodbc.Cursor,
+        id_padre: str,
+        id_hijo: str,
+        cantidad: float,
+        unidad: str,
+        observacion: Optional[str],
+        es_baja: bool,
+        id_usuario: Optional[int],
+    ) -> None:
+        cursor.execute(
+            """
+            MERGE dbo.bom_extension AS target
+            USING (SELECT ? AS id_padre, ? AS id_hijo) AS source
+            ON target.id_padre = source.id_padre AND target.id_hijo = source.id_hijo
+            WHEN MATCHED THEN
+                UPDATE SET cantidad = ?, unidad = ?, observacion = ?, es_baja = ?,
+                           fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2), id_usuario_actualizacion = ?
+            WHEN NOT MATCHED THEN
+                INSERT (id_padre, id_hijo, cantidad, unidad, observacion, es_baja, id_usuario_creacion)
+                VALUES (source.id_padre, source.id_hijo, ?, ?, ?, ?, ?);
+            """,
+            (
+                id_padre, id_hijo,
+                cantidad, unidad, observacion, int(es_baja), id_usuario,
+                cantidad, unidad, observacion, int(es_baja), id_usuario,
+            ),
+        )
+
+    def _unidad_base(self, cursor: pyodbc.Cursor, id_version: int, id_padre: str, id_hijo: str) -> Optional[str]:
+        cursor.execute(
+            """
+            SELECT TOP 1 unidad FROM (
+                SELECT unidad FROM dbo.bom_componente_directo
+                WHERE id_version = ? AND id_padre = ? AND id_hijo = ?
+                UNION ALL
+                SELECT unidad FROM dbo.bom_set_producto
+                WHERE id_set = ? AND id_producto = ?
+            ) base
+            """,
+            (id_version, id_padre, id_hijo, id_padre, id_hijo),
+        )
+        row = cursor.fetchone()
+        return str(row[0]) if row else None
+
+    def _baja_linea(
+        self,
+        cursor: pyodbc.Cursor,
+        id_version: int,
+        id_padre: str,
+        id_hijo: str,
+        observacion: Optional[str],
+        id_usuario: Optional[int],
+    ) -> None:
+        unidad_base = self._unidad_base(cursor, id_version, id_padre, id_hijo)
+        if unidad_base is not None:
+            self._upsert_linea(cursor, id_padre, id_hijo, 0, unidad_base, observacion, True, id_usuario)
+            return
+        cursor.execute(
+            "DELETE FROM dbo.bom_extension WHERE id_padre = ? AND id_hijo = ? AND es_baja = 0",
+            (id_padre, id_hijo),
+        )
+        if cursor.rowcount == 0:
+            raise BomExtensionError(f"{id_hijo} no es componente de {id_padre}.")
+
     def guardar_extension(self, data: BomExtensionUpsert, id_usuario: Optional[int]) -> BomExtensionResult:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         cursor.fast_executemany = True
         try:
             id_version = self._version_vigente_regenerable(cursor)
-            for id_mat, nombre in ((data.id_padre, data.nombre_padre), (data.id_hijo, data.nombre_hijo)):
-                cursor.execute(
-                    """
-                    IF NOT EXISTS (SELECT 1 FROM dbo.material WHERE id_material = ?)
-                        INSERT INTO dbo.material (id_material, nombre, unidad, controla_stock)
-                        VALUES (?, ?, ?, 1)
-                    """,
-                    (id_mat, id_mat, (nombre or id_mat)[:100], data.unidad),
+            if data.cantidad == 0:
+                self._baja_linea(cursor, id_version, data.id_padre, data.id_hijo, data.observacion, id_usuario)
+            else:
+                self._asegurar_material(cursor, data.id_padre, data.nombre_padre, data.unidad)
+                self._asegurar_material(cursor, data.id_hijo, data.nombre_hijo, data.unidad)
+                self._upsert_linea(
+                    cursor, data.id_padre, data.id_hijo, data.cantidad, data.unidad, data.observacion, False, id_usuario
                 )
-            cursor.execute(
-                """
-                MERGE dbo.bom_extension AS target
-                USING (SELECT ? AS id_padre, ? AS id_hijo) AS source
-                ON target.id_padre = source.id_padre AND target.id_hijo = source.id_hijo
-                WHEN MATCHED THEN
-                    UPDATE SET cantidad = ?, unidad = ?, observacion = ?,
-                               fecha_actualizacion = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2), id_usuario_actualizacion = ?
-                WHEN NOT MATCHED THEN
-                    INSERT (id_padre, id_hijo, cantidad, unidad, observacion, id_usuario_creacion)
-                    VALUES (source.id_padre, source.id_hijo, ?, ?, ?, ?);
-                """,
-                (
-                    data.id_padre, data.id_hijo,
-                    data.cantidad, data.unidad, data.observacion, id_usuario,
-                    data.cantidad, data.unidad, data.observacion, id_usuario,
-                ),
+            filas = self._regenerar_explosion(cursor, id_version)
+            conn.commit()
+            return BomExtensionResult(ok=True, filas_explosion=filas)
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            cursor.close()
+            conn.close()
+
+    def dar_de_baja(self, data: BomBajaInput, id_usuario: Optional[int]) -> BomExtensionResult:
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        cursor.fast_executemany = True
+        try:
+            id_version = self._version_vigente_regenerable(cursor)
+            self._baja_linea(cursor, id_version, data.id_padre, data.id_hijo, data.observacion, id_usuario)
+            filas = self._regenerar_explosion(cursor, id_version)
+            conn.commit()
+            return BomExtensionResult(ok=True, filas_explosion=filas)
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            cursor.close()
+            conn.close()
+
+    def reemplazar_componente(self, data: BomReemplazoInput, id_usuario: Optional[int]) -> BomExtensionResult:
+        if data.id_hijo_nuevo == data.id_padre:
+            raise BomExtensionError("El padre y el componente no pueden ser el mismo PN.")
+        if data.id_hijo_nuevo == data.id_hijo_actual:
+            raise BomExtensionError("El PN nuevo es igual al actual.")
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        cursor.fast_executemany = True
+        try:
+            id_version = self._version_vigente_regenerable(cursor)
+            observacion = data.observacion or f"Reemplaza a {data.id_hijo_actual}"[:250]
+            self._baja_linea(
+                cursor, id_version, data.id_padre, data.id_hijo_actual,
+                data.observacion or f"Reemplazado por {data.id_hijo_nuevo}"[:250], id_usuario,
+            )
+            self._asegurar_material(cursor, data.id_hijo_nuevo, data.nombre_hijo_nuevo, data.unidad)
+            self._upsert_linea(
+                cursor, data.id_padre, data.id_hijo_nuevo, data.cantidad, data.unidad, observacion, False, id_usuario
             )
             filas = self._regenerar_explosion(cursor, id_version)
             conn.commit()
@@ -501,7 +617,7 @@ class BomService:
             for i in range(0, len(padres), 1000):
                 lote = padres[i : i + 1000]
                 cursor.execute(
-                    f"DELETE FROM dbo.bom_extension WHERE id_padre IN ({','.join('?' for _ in lote)})",
+                    f"DELETE FROM dbo.bom_extension WHERE es_baja = 0 AND id_padre IN ({','.join('?' for _ in lote)})",
                     lote,
                 )
 
@@ -511,6 +627,11 @@ class BomService:
                 for (padre, hijo), (unidad, cant) in lineas.items()
                 if padre != hijo and cant > 0
             ]
+            if filas:
+                cursor.executemany(
+                    "DELETE FROM dbo.bom_extension WHERE es_baja = 1 AND id_padre = ? AND id_hijo = ?",
+                    [(f[0], f[1]) for f in filas],
+                )
             for i in range(0, len(filas), BATCH_SIZE):
                 cursor.executemany(
                     """

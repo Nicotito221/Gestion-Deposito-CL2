@@ -6,13 +6,11 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 import openpyxl
 
+from app.core.codigos import normalizar_codigo
 from app.core.time import get_argentina_today
+from app.schemas.contenedor import estado_sin_arribo
 
-ESTADOS_SIN_ARRIBO = ("CANCELL", "CANCELLED", "SIN EMBARQUE", "NO SHIPMENT", "VESSEL OMITE LCH")
-
-
-def _norm_cont(val: str) -> str:
-    return re.sub(r"[\s\-_]+", "", val)
+_FILAS_MUESTRA_COLUMNAS = 500
 
 
 _CONTAINER_CODE_RE = re.compile(r"^[A-Z]{4}\d{6,7}$")
@@ -47,7 +45,7 @@ def _parse_qty(val: Any) -> Optional[Decimal]:
 
 
 def _codigo_contenedor(val: Any) -> str:
-    codigo = _norm_cont(_clean_cell_str(val).upper())
+    codigo = normalizar_codigo(_clean_cell_str(val))
     return codigo if _CONTAINER_CODE_RE.match(codigo) else ""
 
 
@@ -58,8 +56,26 @@ def es_excel(filename: str) -> bool:
     return nombre.endswith((".xlsx", ".xlsm"))
 
 
+def _abrir_libro(file_content: bytes) -> Any:
+    return openpyxl.load_workbook(io.BytesIO(file_content), read_only=True, data_only=True)
+
+
+def _filas_hoja(sheet: Any) -> List[Tuple[Any, ...]]:
+    sheet.reset_dimensions()
+    return [tuple(r) for r in sheet.iter_rows(values_only=True)]
+
+
+def _filas_csv(file_content: bytes) -> List[List[str]]:
+    text = file_content.decode("utf-8-sig", errors="replace")
+    lineas = text.splitlines()
+    if not lineas:
+        return []
+    delimiter = ";" if ";" in lineas[0] else ","
+    return list(csv.reader(io.StringIO(text), delimiter=delimiter))
+
+
 def get_excel_sheet_names(file_content: bytes) -> List[str]:
-    wb = openpyxl.load_workbook(io.BytesIO(file_content), read_only=True, data_only=True)
+    wb = _abrir_libro(file_content)
     try:
         return wb.sheetnames
     finally:
@@ -130,51 +146,33 @@ def parse_conversion_file(
     filename: str,
     default_origen: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    rows: List[Dict[str, Any]] = []
-    is_excel = es_excel(filename)
-
-    if is_excel:
-        wb = openpyxl.load_workbook(io.BytesIO(file_content), data_only=True)
-        sheet = wb.active
-        for idx, row in enumerate(sheet.iter_rows(values_only=True), start=1):
-            if idx == 1 or not row or not any(row):
-                continue
-            pn_raw = _clean_cell_str(row[0])
-            if not pn_raw or pn_raw.lower() in ("pn", "part number"):
-                continue
-            id_mat_raw = _clean_cell_str(row[1]) if len(row) > 1 else ""
-            sd_raw = _clean_cell_str(row[2]) if len(row) > 2 else ""
-            origen_val = _clean_cell_str(row[3]) if len(row) > 3 else ""
-
-            rows.append({
-                "pn_factura": pn_raw,
-                "id_material": id_mat_raw or None,
-                "sd": sd_raw or None,
-                "origen": origen_val or default_origen or None,
-            })
-        wb.close()
+    if es_excel(filename):
+        wb = _abrir_libro(file_content)
+        try:
+            raw_rows: List[Any] = _filas_hoja(wb.active)
+        finally:
+            wb.close()
     else:
-        text = file_content.decode("utf-8-sig", errors="replace")
-        delimiter = ";" if ";" in text.splitlines()[0] else ","
-        reader = csv.reader(io.StringIO(text), delimiter=delimiter)
-        for idx, row in enumerate(reader, start=1):
-            if idx == 1 or not row or not any(row):
-                continue
-            pn_raw = _clean_cell_str(row[0])
-            if not pn_raw or pn_raw.lower() in ("pn", "part number"):
-                continue
-            id_mat_raw = _clean_cell_str(row[1]) if len(row) > 1 else ""
-            sd_raw = _clean_cell_str(row[2]) if len(row) > 2 else ""
-            origen_val = _clean_cell_str(row[3]) if len(row) > 3 else ""
+        raw_rows = _filas_csv(file_content)
 
-            rows.append({
-                "pn_factura": pn_raw,
-                "id_material": id_mat_raw or None,
-                "sd": sd_raw or None,
-                "origen": origen_val or default_origen or None,
-            })
+    por_pn: Dict[str, Dict[str, Any]] = {}
+    for row in raw_rows[1:]:
+        if not row or not any(row):
+            continue
+        pn_raw = _clean_cell_str(row[0])
+        if not pn_raw or pn_raw.lower() in ("pn", "part number"):
+            continue
+        id_mat_raw = _clean_cell_str(row[1]) if len(row) > 1 else ""
+        sd_raw = _clean_cell_str(row[2]) if len(row) > 2 else ""
+        origen_val = _clean_cell_str(row[3]) if len(row) > 3 else ""
+        por_pn[pn_raw] = {
+            "pn_factura": pn_raw[:100],
+            "id_material": id_mat_raw[:100] or None,
+            "sd": sd_raw[:50] or None,
+            "origen": (origen_val or default_origen or "")[:50] or None,
+        }
 
-    return rows
+    return list(por_pn.values())
 
 
 def parse_shipment_file(
@@ -183,21 +181,19 @@ def parse_shipment_file(
     sheet_name: Optional[str] = None,
     origen: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    is_excel = es_excel(filename)
-    if not is_excel:
-        text = file_content.decode("utf-8-sig", errors="replace")
-        delimiter = ";" if ";" in text.splitlines()[0] else ","
-        reader = csv.reader(io.StringIO(text), delimiter=delimiter)
-        raw_rows = [r for r in reader]
+    if not es_excel(filename):
+        raw_rows: List[Any] = _filas_csv(file_content)
     else:
-        wb = openpyxl.load_workbook(io.BytesIO(file_content), data_only=True)
-        target_sheet_name = sheet_name or origen
-        if target_sheet_name and target_sheet_name in wb.sheetnames:
-            sheet = wb[target_sheet_name]
-        else:
-            sheet = wb.active
-        raw_rows = list(sheet.iter_rows(values_only=True))
-        wb.close()
+        wb = _abrir_libro(file_content)
+        try:
+            target_sheet_name = sheet_name or origen
+            if target_sheet_name and target_sheet_name in wb.sheetnames:
+                sheet = wb[target_sheet_name]
+            else:
+                sheet = wb.active
+            raw_rows = _filas_hoja(sheet)
+        finally:
+            wb.close()
 
     return _parse_shipment_rows(raw_rows, origen)
 
@@ -206,13 +202,13 @@ def parse_shipment_workbook_por_hoja(
     file_content: bytes,
     hojas: List[str],
 ) -> Dict[str, Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]]:
-    wb = openpyxl.load_workbook(io.BytesIO(file_content), data_only=True)
+    wb = _abrir_libro(file_content)
     try:
         resultado: Dict[str, Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]] = {}
         for hoja in hojas:
             if hoja not in wb.sheetnames:
                 continue
-            raw_rows = list(wb[hoja].iter_rows(values_only=True))
+            raw_rows = _filas_hoja(wb[hoja])
             resultado[hoja] = _parse_shipment_rows(raw_rows, hoja.strip().upper())
         return resultado
     finally:
@@ -238,35 +234,39 @@ def _parse_shipment_rows(
     col_po = -1
 
     for i, row in enumerate(raw_rows):
-        row_str = " ".join([str(c or "").upper() for c in row])
-        if "STATUS" in row_str and ("CONT" in row_str or "INVOICE" in row_str or "LINE" in row_str):
-            header_idx = i
-            for c_idx, cell in enumerate(row):
-                c_clean = re.sub(r"\s+", " ", str(cell or "").strip().upper())
-                if "EXPORT INVOICE" in c_clean or "INVOICE" in c_clean:
+        celdas = [re.sub(r"\s+", " ", str(c or "").strip().upper()) for c in row]
+        if "STATUS" not in celdas or not any("CONT" in c or "INVOICE" in c or "LINE" in c for c in celdas):
+            continue
+        header_idx = i
+        prioridad_invoice = 0
+        for c_idx, c_clean in enumerate(celdas):
+            if "INVOICE" in c_clean:
+                prioridad = 3 if "EXPORT INVOICE" in c_clean else 2 if c_clean in ("INVOICE", "INVOICE NO", "INVOICE NO.", "INVOICE NUMBER") else 0
+                if prioridad and prioridad > prioridad_invoice:
                     col_invoice = c_idx
-                elif c_clean == "STATUS":
-                    col_status = c_idx
-                elif "ETA BSAS" in c_clean or "ETA ZAE" in c_clean:
-                    if "REV" in c_clean:
-                        col_eta_rev = c_idx
-                    elif "BRIVGE" in c_clean:
-                        col_eta_brivge = c_idx
-                    elif col_eta_should == -1:
-                        col_eta_should = c_idx
-                elif "VESSEL" in c_clean and col_vessel == -1:
-                    col_vessel = c_idx
-                elif "BL N" in c_clean or "BOOKING" in c_clean or "ORDEN DE COMPRA" in c_clean:
-                    col_po = c_idx
-            break
+                    prioridad_invoice = prioridad
+            elif c_clean == "STATUS":
+                col_status = c_idx
+            elif "ETA BSAS" in c_clean or "ETA ZAE" in c_clean:
+                if "REV" in c_clean:
+                    col_eta_rev = c_idx
+                elif "BRIVGE" in c_clean:
+                    col_eta_brivge = c_idx
+                elif col_eta_should == -1:
+                    col_eta_should = c_idx
+            elif "VESSEL" in c_clean and col_vessel == -1:
+                col_vessel = c_idx
+            elif "BL N" in c_clean or "BOOKING" in c_clean or "ORDEN DE COMPRA" in c_clean:
+                col_po = c_idx
+        break
 
     if header_idx == -1:
         return [], []
 
     coincidencias_por_col: Dict[int, int] = {}
-    for row in raw_rows[header_idx + 1:]:
+    for row in raw_rows[header_idx + 1:header_idx + 1 + _FILAS_MUESTRA_COLUMNAS]:
         for c_idx, cell in enumerate(row or ()):
-            if _codigo_contenedor(cell):
+            if isinstance(cell, str) and _codigo_contenedor(cell):
                 coincidencias_por_col[c_idx] = coincidencias_por_col.get(c_idx, 0) + 1
     cols_contenedor = sorted(coincidencias_por_col, key=lambda c: (-coincidencias_por_col[c], c))[:2]
     if cols_contenedor:
@@ -287,14 +287,14 @@ def _parse_shipment_rows(
         if not num_cont:
             continue
 
-        sec_cont = raw_cont2 if (raw_cont2 and _norm_cont(raw_cont2) != _norm_cont(num_cont)) else None
+        sec_cont = raw_cont2 if (raw_cont2 and normalizar_codigo(raw_cont2) != normalizar_codigo(num_cont)) else None
 
-        raw_fac = _clean_cell_str(row[col_invoice]).upper() if col_invoice != -1 and col_invoice < len(row) else ""
+        raw_fac = _clean_cell_str(row[col_invoice]).upper()[:100] if col_invoice != -1 and col_invoice < len(row) else ""
         if not raw_fac:
             raw_fac = f"FAC_{num_cont}"
 
-        status_val = _clean_cell_str(row[col_status]).upper() if col_status != -1 and col_status < len(row) else ""
-        puede_arribar = status_val not in ESTADOS_SIN_ARRIBO
+        status_val = _clean_cell_str(row[col_status]).upper()[:255] if col_status != -1 and col_status < len(row) else ""
+        puede_arribar = not estado_sin_arribo(status_val)
 
         eta_dt: Optional[datetime.date] = None
         for c_eta in eta_cols:
@@ -303,31 +303,34 @@ def _parse_shipment_rows(
                 if eta_dt:
                     break
 
-        is_arrived = ("ARRIVED" in status_val) or (puede_arribar and eta_dt is not None and eta_dt <= today_val)
+        vessel_val = _clean_cell_str(row[col_vessel])[:150] if col_vessel != -1 and col_vessel < len(row) else ""
+        po_val = _clean_cell_str(row[col_po])[:100] if col_po != -1 and col_po < len(row) else ""
 
-        vessel_val = _clean_cell_str(row[col_vessel]) if col_vessel != -1 and col_vessel < len(row) else None
-        po_val = _clean_cell_str(row[col_po]) if col_po != -1 and col_po < len(row) else None
+        previo_cont = contenedores_map.get(num_cont, {})
+        contenedor = {
+            "numero_contenedor": num_cont,
+            "codigo_secundario": sec_cont or previo_cont.get("codigo_secundario"),
+            "numero_factura": raw_fac,
+            "origen": origen,
+            "fecha_eta_shipment": eta_dt or previo_cont.get("fecha_eta_shipment"),
+            "estado_tracking": status_val or previo_cont.get("estado_tracking"),
+            "vessel": vessel_val or previo_cont.get("vessel"),
+        }
+        contenedores_map[num_cont] = contenedor
 
-        final_eta = eta_dt or facturas_map.get(raw_fac, {}).get("fecha_arribo_pais")
-        final_arrived = is_arrived or facturas_map.get(raw_fac, {}).get("arribada", False) or (
-            puede_arribar and final_eta is not None and final_eta <= today_val
-        )
-
+        previa = facturas_map.get(raw_fac, {})
+        etas = [e for e in (previa.get("fecha_arribo_pais"), contenedor["fecha_eta_shipment"]) if e]
+        eta_factura = min(etas) if etas else None
         facturas_map[raw_fac] = {
             "numero_factura": raw_fac,
             "origen": origen,
-            "fecha_arribo_pais": final_eta,
-            "arribada": final_arrived,
-            "estado_tracking": status_val if status_val else facturas_map.get(raw_fac, {}).get("estado_tracking", "EN TRANSITO"),
-            "vessel": vessel_val or facturas_map.get(raw_fac, {}).get("vessel"),
-            "orden_compra": po_val or facturas_map.get(raw_fac, {}).get("orden_compra"),
-        }
-
-        contenedores_map[num_cont] = {
-            "numero_contenedor": num_cont,
-            "codigo_secundario": sec_cont or contenedores_map.get(num_cont, {}).get("codigo_secundario"),
-            "numero_factura": raw_fac,
-            "origen": origen,
+            "fecha_arribo_pais": eta_factura,
+            "arribada": bool(previa.get("arribada")) or (
+                puede_arribar and ("ARRIVED" in status_val or (eta_dt is not None and eta_dt <= today_val))
+            ),
+            "estado_tracking": status_val or previa.get("estado_tracking") or "EN TRANSITO",
+            "vessel": vessel_val or previa.get("vessel"),
+            "orden_compra": po_val or previa.get("orden_compra"),
         }
 
     return list(facturas_map.values()), list(contenedores_map.values())
@@ -338,21 +341,18 @@ def parse_packing_list_file(
     filename: str,
     default_origen: Optional[str] = None,
 ) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, Dict[str, Any]]]:
-    is_excel = es_excel(filename)
-    if not is_excel:
-        text = file_content.decode("utf-8-sig", errors="replace")
-        delimiter = ";" if ";" in text.splitlines()[0] else ","
-        raw_rows = [r for r in csv.reader(io.StringIO(text), delimiter=delimiter)]
+    if not es_excel(filename):
+        raw_rows: List[Any] = _filas_csv(file_content)
     else:
-        wb = openpyxl.load_workbook(io.BytesIO(file_content), data_only=True)
-        target_sheet = None
-        for name in wb.sheetnames:
-            if "INBOUND" in name.upper() or "IMPORT" in name.upper():
-                target_sheet = wb[name]
-                break
-        sheet = target_sheet if target_sheet is not None else wb.active
-        raw_rows = list(sheet.iter_rows(values_only=True))
-        wb.close()
+        wb = _abrir_libro(file_content)
+        try:
+            nombre_hoja = next(
+                (n for n in wb.sheetnames if "INBOUND" in n.upper() or "IMPORT" in n.upper()),
+                None,
+            )
+            raw_rows = _filas_hoja(wb[nombre_hoja] if nombre_hoja else wb.active)
+        finally:
+            wb.close()
 
     header_idx = -1
     col_container = -1
@@ -402,15 +402,16 @@ def parse_packing_list_file(
 
     # 1. TABULAR INBOUND PLAN FORMAT
     if header_idx != -1:
-        contenedor_map: Dict[str, Dict[str, Decimal]] = {}
+        contenedor_map: Dict[str, Dict[Tuple[str, Optional[str]], Decimal]] = {}
         contenedor_meta: Dict[str, Dict[str, Any]] = {}
         clave_por_norm: Dict[str, str] = {}
+        cantidad_por_factura: Dict[str, Dict[str, Decimal]] = {}
 
         for row in raw_rows[header_idx + 1:]:
             if not row or not any(row):
                 continue
-            c_raw = _clean_cell_str(row[col_container]).upper() if col_container < len(row) else ""
-            pn_raw = _clean_cell_str(row[col_pn]).upper() if col_pn < len(row) else ""
+            c_raw = normalizar_codigo(_clean_cell_str(row[col_container]))[:100] if col_container < len(row) else ""
+            pn_raw = _clean_cell_str(row[col_pn]).upper()[:100] if col_pn < len(row) else ""
             qty_raw = _clean_cell_str(row[col_qty]) if col_qty < len(row) else ""
 
             if not c_raw or not pn_raw or not qty_raw:
@@ -420,7 +421,7 @@ def parse_packing_list_file(
             if cant is None or cant <= 0:
                 continue
 
-            c_raw = clave_por_norm.setdefault(_norm_cont(c_raw), c_raw)
+            c_raw = clave_por_norm.setdefault(normalizar_codigo(c_raw), c_raw)
 
             eta_dt: Optional[datetime.date] = None
             if col_eta != -1 and col_eta < len(row) and row[col_eta] is not None:
@@ -428,28 +429,35 @@ def parse_packing_list_file(
 
             invoice_raw: Optional[str] = None
             if col_invoice != -1 and col_invoice < len(row) and row[col_invoice] is not None:
-                invoice_raw = _clean_cell_str(row[col_invoice]).upper() or None
+                invoice_raw = _clean_cell_str(row[col_invoice]).upper()[:100] or None
 
             if c_raw not in contenedor_map:
                 contenedor_map[c_raw] = {}
-                contenedor_meta[c_raw] = {
-                    "eta": eta_dt,
-                    "invoice_no": invoice_raw,
-                    "origen": default_origen,
-                }
-            else:
-                if eta_dt and not contenedor_meta[c_raw].get("eta"):
-                    contenedor_meta[c_raw]["eta"] = eta_dt
-                if invoice_raw and not contenedor_meta[c_raw].get("invoice_no"):
-                    contenedor_meta[c_raw]["invoice_no"] = invoice_raw
+                contenedor_meta[c_raw] = {"eta": eta_dt, "invoice_no": None, "origen": default_origen}
+            elif eta_dt and not contenedor_meta[c_raw].get("eta"):
+                contenedor_meta[c_raw]["eta"] = eta_dt
+            if invoice_raw:
+                por_factura = cantidad_por_factura.setdefault(c_raw, {})
+                por_factura[invoice_raw] = por_factura.get(invoice_raw, Decimal("0")) + cant
 
-            contenedor_map[c_raw][pn_raw] = contenedor_map[c_raw].get(pn_raw, Decimal("0")) + cant
+            clave = (pn_raw, invoice_raw)
+            contenedor_map[c_raw][clave] = contenedor_map[c_raw].get(clave, Decimal("0")) + cant
+
+        for c_num, por_factura in cantidad_por_factura.items():
+            contenedor_meta[c_num]["invoice_no"] = max(por_factura.items(), key=lambda kv: (kv[1], kv[0]))[0]
 
         result_map: Dict[str, List[Dict[str, Any]]] = {}
         for c_num, pns in contenedor_map.items():
+            factura_contenedor = contenedor_meta[c_num].get("invoice_no")
+            if factura_contenedor:
+                unificadas: Dict[Tuple[str, Optional[str]], Decimal] = {}
+                for (pn, factura), qty in pns.items():
+                    clave = (pn, factura or factura_contenedor)
+                    unificadas[clave] = unificadas.get(clave, Decimal("0")) + qty
+                pns = unificadas
             result_map[c_num] = [
-                {"pn_factura": pn, "cantidad": qty}
-                for pn, qty in pns.items()
+                {"pn_factura": pn, "cantidad": qty, "numero_factura": factura}
+                for (pn, factura), qty in pns.items()
             ]
 
         return result_map, contenedor_meta
@@ -499,11 +507,11 @@ def parse_packing_list_file(
         c_name = _clean_cell_str(header[col_idx]).upper()
         if not c_name or c_name in ("GRAND TOTAL", "TOTAL", "TOTAL GENERAL"):
             continue
-        c_norm = _norm_cont(c_name)
+        c_norm = normalizar_codigo(c_name)
         if not _CONTAINER_CODE_RE.match(c_norm):
             columnas_invalidas.append(c_name)
             continue
-        container_cols[col_idx] = clave_matriz_por_norm.setdefault(c_norm, c_name)
+        container_cols[col_idx] = clave_matriz_por_norm.setdefault(c_norm, c_norm)
 
     if not container_cols:
         detalle = f" Encabezados encontrados: {', '.join(columnas_invalidas[:8])}." if columnas_invalidas else ""

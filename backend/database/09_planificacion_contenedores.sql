@@ -38,7 +38,7 @@ BEGIN
         origen VARCHAR(50) NULL,
         fecha_arribo_pais DATE NULL,
         arribada BIT NOT NULL DEFAULT 0,
-        estado_tracking VARCHAR(50) NULL DEFAULT 'PENDIENTE',
+        estado_tracking VARCHAR(255) NULL DEFAULT 'PENDIENTE',
         vessel VARCHAR(150) NULL,
         orden_compra VARCHAR(100) NULL,
         observaciones VARCHAR(255) NULL,

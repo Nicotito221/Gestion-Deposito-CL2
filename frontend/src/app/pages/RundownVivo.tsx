@@ -1,5 +1,13 @@
 import { useState, useMemo, useEffect, useCallback, useRef } from "react";
 import { DateInputAR } from "../components/DateInputAR";
+import {
+  BadgeCobertura,
+  BarraMaterialRundown,
+  EncabezadoDiasRundown,
+  claseStockFinal,
+  EtiquetaBarra,
+  esCeldaCritica as esCeldaCriticaRundown,
+} from "../components/rundown/RundownBloque";
 import { useNavigate, useSearchParams } from "react-router";
 import { Card, CardContent } from "../components/ui/card";
 import { Button } from "../components/ui/button";
@@ -147,7 +155,7 @@ function fechaLocalISO(d: Date = new Date()): string {
 }
 
 function esCeldaCritica(d: { stock_final: number; dias_cobertura: number | null }, diasRojo: number): boolean {
-  return d.stock_final <= 0 || (d.dias_cobertura !== null && d.dias_cobertura < diasRojo);
+  return esCeldaCriticaRundown(d.stock_final, d.dias_cobertura, diasRojo);
 }
 
 function coberturaOrden(dias: { dias_cobertura: number | null }[]): number {
@@ -2081,16 +2089,8 @@ export function RundownVivo() {
                     className={`p-0 transition-opacity ${idx > 0 ? "border-t-4 border-[oklch(0.59_0_0)]" : ""} ${materialesRecalculando.has(mat.id_material) ? "opacity-60 pointer-events-none" : ""}`}
                     aria-busy={materialesRecalculando.has(mat.id_material)}
                   >
-                    <div className="bg-[oklch(0.59_0_0)] border-b border-[oklch(0.50_0_0)]">
-                      <div className="sticky left-0 z-20 px-4 py-2 flex items-center gap-3 w-fit bg-[oklch(0.59_0_0)] border-r border-[oklch(0.50_0_0)] shadow-xs">
-                        <span className="font-mono text-base font-bold text-white tracking-wide">
-                          {mat.id_material}
-                        </span>
-                        {mat.nombre_proveedor && (
-                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-black/30 text-white/95 border border-white/20 tracking-wide uppercase shadow-xs">
-                            {mat.nombre_proveedor}
-                          </span>
-                        )}
+                    <BarraMaterialRundown idMaterial={mat.id_material}>
+                        {mat.nombre_proveedor && <EtiquetaBarra>{mat.nombre_proveedor}</EtiquetaBarra>}
 
                         <Button
                           variant="outline"
@@ -2130,23 +2130,16 @@ export function RundownVivo() {
                           </strong>
                           <Edit3 className="w-3 h-3 text-slate-500 hover:text-slate-700 ml-0.5" />
                         </button>
-                      </div>
-                    </div>
+                    </BarraMaterialRundown>
 
                     <table className="w-full border-collapse text-xs">
-                      <thead>
-                        <tr className="bg-[oklch(0.93_0_0)] border-b-2 border-[oklch(0.59_0_0)]">
-                          <th className="sticky left-0 z-10 bg-[oklch(0.93_0_0)] text-left font-bold text-slate-800 px-3 py-2 w-48 border-r border-[oklch(0.80_0_0)]">
-                            Concepto / Fecha
-                          </th>
-                          {mat.dias.map((d) => (
-                            <th key={d.fecha} className="px-2 py-1.5 text-center font-bold text-slate-800 min-w-[90px] border-r border-[oklch(0.85_0_0)] bg-[oklch(0.93_0_0)]">
-                              <div className="text-[11px] font-mono text-slate-900 font-bold">{d.dia_nombre.split(" ")[0]}</div>
-                              <div className="text-[10px] text-slate-600 font-semibold">{d.dia_nombre.split(" ")[1]}</div>
-                            </th>
-                          ))}
-                        </tr>
-                      </thead>
+                      <EncabezadoDiasRundown
+                        dias={mat.dias.map((d) => ({
+                          clave: d.fecha,
+                          titulo: d.dia_nombre.split(" ")[0],
+                          subtitulo: d.dia_nombre.split(" ")[1],
+                        }))}
+                      />
                       <tbody className="divide-y divide-slate-100">
                         <tr className="hover:bg-slate-50/50">
                           <td className="sticky left-0 z-10 bg-white font-medium text-slate-600 px-3 py-1.5 border-r border-slate-200 flex items-center gap-1.5">
@@ -2733,11 +2726,7 @@ export function RundownVivo() {
                               title={`Stock al cierre del ${formatFechaCorta(d.fecha)}. Clic para editar o cargar conteo físico`}
                               className={`px-2 py-2 text-center font-mono text-xs border-r border-slate-200 cursor-pointer transition-colors hover:ring-2 hover:ring-blue-500/50 ${d.tiene_ajuste
                                   ? "ring-1 ring-blue-500 bg-blue-50/60 font-black text-blue-900"
-                                  : d.stock_final <= 0
-                                    ? "bg-red-200 text-red-900 font-black"
-                                    : d.stock_final < 500
-                                      ? "text-amber-800 font-bold"
-                                      : "text-slate-900 font-bold"
+                                  : claseStockFinal(d.stock_final)
                                 }`}
                             >
                               <div className="flex items-center justify-center gap-1">
@@ -2759,14 +2748,6 @@ export function RundownVivo() {
                           {mat.dias.map((d) => {
                             const cellId = `cell-risk-${mat.id_material}-${d.fecha}`;
                             const isHighlighted = highlightedRiskId === cellId;
-                            const isCritical = esCeldaCritica(d, diasRojoActual);
-
-                            let badgeClass = "bg-emerald-100 text-emerald-800 border-emerald-300";
-                            if (isCritical) {
-                              badgeClass = "bg-red-600 text-white font-bold animate-pulse";
-                            } else if (d.dias_cobertura !== null && d.dias_cobertura <= diasAmarilloActual) {
-                              badgeClass = "bg-amber-100 text-amber-800 border-amber-300 font-semibold";
-                            }
                             return (
                               <td
                                 key={d.fecha}
@@ -2776,9 +2757,12 @@ export function RundownVivo() {
                                     : ""
                                   }`}
                               >
-                                <span className={`inline-block px-1.5 py-0.5 rounded text-[11px] font-mono border ${badgeClass}`}>
-                                  {d.dias_cobertura === null || d.dias_cobertura >= 900 ? "—" : `${d.dias_cobertura.toFixed(1)}d`}
-                                </span>
+                                <BadgeCobertura
+                                  cobertura={d.dias_cobertura}
+                                  stock={d.stock_final}
+                                  diasRojo={diasRojoActual}
+                                  diasAmarillo={diasAmarilloActual}
+                                />
                               </td>
                             );
                           })}

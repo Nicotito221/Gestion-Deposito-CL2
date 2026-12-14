@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, GitBranchPlus, Plus, Trash2, Upload } from "lucide-react";
+import { ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, GitBranchPlus, Plus, RotateCcw, Trash2, Upload } from "lucide-react";
 import { toast } from "sonner";
 import { Card, CardContent } from "./ui/card";
 import { Button } from "./ui/button";
@@ -87,8 +87,8 @@ export function BomExtensionPanel({ puedeEditar, onCambio }: BomExtensionPanelPr
 
   const guardar = async () => {
     const cantidad = parseFloat(form.cantidad.replace(",", "."));
-    if (!form.idPadre.trim() || !form.idHijo.trim() || !Number.isFinite(cantidad) || cantidad <= 0) {
-      toast.error("Completá padre, componente y una cantidad mayor a 0.");
+    if (!form.idPadre.trim() || !form.idHijo.trim() || !Number.isFinite(cantidad) || cantidad < 0) {
+      toast.error("Completá padre, componente y una cantidad (0 para sacarlo de la BOM).");
       return;
     }
     setTrabajando(true);
@@ -101,7 +101,10 @@ export function BomExtensionPanel({ puedeEditar, onCambio }: BomExtensionPanelPr
         cantidad,
         unidad: form.unidad.trim() || "UN",
       });
-      toast.success(`Extensión guardada. Explosión recalculada (${res.filas_explosion.toLocaleString("es-AR")} filas).`);
+      toast.success(
+        `${cantidad === 0 ? `${form.idHijo.trim().toUpperCase()} sacado de ${form.idPadre.trim().toUpperCase()}.` : "Línea guardada."} ` +
+          `Explosión recalculada (${res.filas_explosion.toLocaleString("es-AR")} filas).`
+      );
       setExpandidos((prev) => new Set(prev).add(form.idPadre.trim().toUpperCase()));
       setForm((prev) => ({ ...FORMULARIO_VACIO, idPadre: prev.idPadre, nombrePadre: prev.nombrePadre }));
       await cargar();
@@ -117,7 +120,11 @@ export function BomExtensionPanel({ puedeEditar, onCambio }: BomExtensionPanelPr
     setTrabajando(true);
     try {
       await eliminarBomExtension(linea.id_extension);
-      toast.success(`Se quitó ${linea.id_hijo} de ${linea.id_padre}.`);
+      toast.success(
+        linea.es_baja
+          ? `${linea.id_hijo} vuelve a ${linea.id_padre} con el valor de SAP.`
+          : `Se quitó la corrección de ${linea.id_hijo} en ${linea.id_padre}.`
+      );
       await cargar();
       onCambio?.();
     } catch (e) {
@@ -151,7 +158,7 @@ export function BomExtensionPanel({ puedeEditar, onCambio }: BomExtensionPanelPr
       nombrePadre: "",
       idHijo: linea.id_hijo,
       nombreHijo: "",
-      cantidad: String(linea.cantidad),
+      cantidad: linea.es_baja ? "" : String(linea.cantidad),
       unidad: linea.unidad,
     });
   };
@@ -164,9 +171,9 @@ export function BomExtensionPanel({ puedeEditar, onCambio }: BomExtensionPanelPr
             <GitBranchPlus className="w-5 h-5" />
           </div>
           <div className="flex-1">
-            <h2 className="text-base font-semibold text-slate-900">Extensión de BOM</h2>
+            <h2 className="text-base font-semibold text-slate-900">Correcciones y extensión de BOM</h2>
             <p className="text-xs text-slate-500">
-              BOM complementaria de SAP o componentes cargados a mano. Se suma a la BOM general y se mantiene al reimportarla. Archivo: A = PN padre, B = componente, C = descripción, D = cantidad, E = unidad (sin encabezado). El padre
+              Cambios de uso, bajas y reemplazos de PN hechos sobre la BOM de SAP, más componentes cargados a mano. Se aplican sobre la BOM general y se mantienen al reimportarla. Si ya hay una línea para el mismo padre y componente, guardarla pisa la cantidad de SAP. Archivo: A = PN padre, B = componente, C = descripción, D = cantidad, E = unidad (sin encabezado). El padre
               puede ser un PN que no está en la BOM; si el componente es un subconjunto de la BOM, se sigue
               explotando hacia abajo.
             </p>
@@ -217,7 +224,7 @@ export function BomExtensionPanel({ puedeEditar, onCambio }: BomExtensionPanelPr
             </div>
             <div className="col-span-1 grid grid-cols-2 gap-1">
               <div>
-                <label className="text-xs font-medium text-slate-600">Cantidad</label>
+                <label className="text-xs font-medium text-slate-600" title="0 = sacar de la BOM">Cantidad (0 = baja)</label>
                 <Input inputMode="decimal" value={form.cantidad} onChange={(e) => actualizar("cantidad", e.target.value)} className="h-9 text-sm text-right" />
               </div>
               <div>
@@ -304,24 +311,31 @@ export function BomExtensionPanel({ puedeEditar, onCambio }: BomExtensionPanelPr
                         >
                           <TableCell className="text-xs" />
                           <TableCell className="text-xs">
-                            <div className="font-mono">{l.id_hijo}</div>
+                            <div className="flex items-center gap-1.5">
+                              <span className={`font-mono ${l.es_baja ? "line-through text-red-500" : ""}`}>{l.id_hijo}</span>
+                              {l.es_baja && (
+                                <span className="rounded border border-red-200 bg-red-50 px-1.5 text-[10px] font-medium text-red-600">Baja</span>
+                              )}
+                            </div>
                             {l.nombre_hijo !== l.id_hijo && <div className="text-slate-500">{l.nombre_hijo}</div>}
+                            {l.observacion && <div className="text-[11px] italic text-slate-400">{l.observacion}</div>}
                           </TableCell>
-                          <TableCell className="text-xs text-right">{l.cantidad.toLocaleString("es-AR")}</TableCell>
+                          <TableCell className="text-xs text-right">{l.es_baja ? "—" : l.cantidad.toLocaleString("es-AR")}</TableCell>
                           <TableCell className="text-xs">{l.unidad}</TableCell>
                           {puedeEditar && (
                             <TableCell className="p-1">
                               <Button
                                 variant="ghost"
                                 size="sm"
-                                className="h-7 w-7 p-0 text-red-600"
+                                className={`h-7 w-7 p-0 ${l.es_baja ? "text-slate-600" : "text-red-600"}`}
+                                title={l.es_baja ? "Volver a SAP" : "Quitar corrección"}
                                 disabled={trabajando}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   eliminar(l);
                                 }}
                               >
-                                <Trash2 className="w-4 h-4" />
+                                {l.es_baja ? <RotateCcw className="w-4 h-4" /> : <Trash2 className="w-4 h-4" />}
                               </Button>
                             </TableCell>
                           )}

@@ -713,7 +713,7 @@ BEGIN
 END;
 GO
 
--- 16. CONFIGURACION Y USUARIO ADMINISTRADOR INICIAL
+-- 16. CONFIGURACION INICIAL (el usuario admin lo crea init_db.seed_admin_user)
 IF NOT EXISTS (SELECT 1 FROM dbo.configuracion_sistema WHERE clave = 'factor_consumo_siguiente')
 BEGIN
     INSERT INTO dbo.configuracion_sistema (clave, valor, descripcion)
@@ -721,22 +721,4 @@ BEGIN
 END;
 GO
 
-IF NOT EXISTS (SELECT 1 FROM dbo.usuario WHERE username = 'admin')
-BEGIN
-    INSERT INTO dbo.usuario (
-        username, password_hash, nombre, apellido, rol, activo, sector, email, eliminado
-    )
-    VALUES (
-        'admin',
-        'pbkdf2:sha256:100000$1bb0bd8c5fc22632dd0bd84a22592b45$6be11acd451f56f83ef75f969c9655d8be37dbf579641925a0f25286ef199ffe',
-        'Administrador',
-        'Sistema',
-        'administrador',
-        1,
-        'TODOS',
-        'admin@gestiondeposito.com',
-        0
-    );
-END;
-GO
 

@@ -79,6 +79,45 @@ class BomExtensionItem(BaseModel):
     cantidad: float
     unidad: str
     observacion: Optional[str] = None
+    es_baja: bool = False
+
+
+def _normalizar_codigo(v: str) -> str:
+    limpio = v.strip().upper()
+    if not limpio:
+        raise ValueError("El código no puede estar vacío.")
+    return limpio
+
+
+class BomBajaInput(BaseModel):
+    id_padre: str = Field(..., min_length=1, max_length=30)
+    id_hijo: str = Field(..., min_length=1, max_length=30)
+    observacion: Optional[str] = Field(None, max_length=250)
+
+    @field_validator("id_padre", "id_hijo")
+    @classmethod
+    def _codigo(cls, v: str) -> str:
+        return _normalizar_codigo(v)
+
+
+class BomReemplazoInput(BaseModel):
+    id_padre: str = Field(..., min_length=1, max_length=30)
+    id_hijo_actual: str = Field(..., min_length=1, max_length=30)
+    id_hijo_nuevo: str = Field(..., min_length=1, max_length=30)
+    nombre_hijo_nuevo: Optional[str] = Field(None, max_length=100)
+    cantidad: float = Field(..., gt=0)
+    unidad: str = Field("UN", min_length=1, max_length=10)
+    observacion: Optional[str] = Field(None, max_length=250)
+
+    @field_validator("id_padre", "id_hijo_actual", "id_hijo_nuevo")
+    @classmethod
+    def _codigo(cls, v: str) -> str:
+        return _normalizar_codigo(v)
+
+    @field_validator("unidad")
+    @classmethod
+    def _unidad(cls, v: str) -> str:
+        return v.strip().upper() or "UN"
 
 
 class BomExtensionUpsert(BaseModel):
@@ -86,17 +125,14 @@ class BomExtensionUpsert(BaseModel):
     nombre_padre: Optional[str] = Field(None, max_length=100)
     id_hijo: str = Field(..., min_length=1, max_length=30)
     nombre_hijo: Optional[str] = Field(None, max_length=100)
-    cantidad: float = Field(..., gt=0)
+    cantidad: float = Field(..., ge=0)
     unidad: str = Field("UN", min_length=1, max_length=10)
     observacion: Optional[str] = Field(None, max_length=250)
 
     @field_validator("id_padre", "id_hijo")
     @classmethod
     def _codigo(cls, v: str) -> str:
-        limpio = v.strip().upper()
-        if not limpio:
-            raise ValueError("El código no puede estar vacío.")
-        return limpio
+        return _normalizar_codigo(v)
 
     @field_validator("unidad")
     @classmethod
@@ -152,6 +188,11 @@ class BomEstructuraItemOut(BaseModel):
     cantidad: float
     unidad: str
     orden: int
+    id_extension: Optional[int] = None
+    cantidad_corregida: Optional[float] = None
+    unidad_corregida: Optional[str] = None
+    dado_de_baja: bool = False
+    observacion_correccion: Optional[str] = None
 
 
 class BomEstructuraResponse(BaseModel):

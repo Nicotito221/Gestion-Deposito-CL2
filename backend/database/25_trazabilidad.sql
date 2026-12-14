@@ -39,7 +39,7 @@ EXEC sp_executesql @drop_checks;
 ALTER TABLE dbo.auditoria ADD CONSTRAINT CK_auditoria_entidad CHECK (entidad IN (
     'pedido', 'remito', 'conteo', 'stock', 'material', 'proveedor',
     'producto', 'bom', 'produccion', 'importacion', 'etiqueta_qr', 'sistema',
-    'ingreso', 'arribo', 'rundown', 'calendario'
+    'ingreso', 'arribo', 'rundown', 'calendario', 'contenedor'
 ));
 ALTER TABLE dbo.auditoria ADD CONSTRAINT CK_auditoria_tipo_evento CHECK (tipo_evento IN (
     'login', 'solicitud', 'preparacion', 'despacho', 'entrega', 'aprobacion',

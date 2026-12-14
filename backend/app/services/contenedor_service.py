@@ -1,4 +1,5 @@
 import io
+import logging
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
@@ -6,18 +7,27 @@ import datetime
 from decimal import Decimal
 import threading
 import time
-from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 import pyodbc
 
 from app.core.config import get_db_connection
-from app.repositories.contenedor_repository import ContenedorRepository
+from app.core.time import get_argentina_today
+from app.repositories.auditoria_repository import AuditoriaRepository
+from app.repositories.contenedor_repository import ContenedorRepository, Disponibilidad, LineaFactura
+from app.repositories.rundown_repository import RundownRepository
+from app.repositories.stock_repository import StockRepository
+from app.services.rundown_simulacion import calcular_cobertura
 from app.schemas.contenedor import (
+    VENTANA_DIAS_DEFAULT,
     ContenedorOut,
+    FacturaPrevisualizableOut,
     ContenedorPnConversionCreate,
     ContenedorPnConversionOut,
     ConversionImportResult,
     MaterialRundownDiaOut,
     MaterialRundownFilaOut,
+    ProyeccionMensualFilaOut,
+    ProyeccionMensualOut,
     PackingListImportResult,
     PlanTraccionSemanalCreate,
     PlanTraccionSemanalOut,
@@ -27,6 +37,7 @@ from app.schemas.contenedor import (
     ShipmentImportResult,
     SimulacionRundownOut,
     UsoMensualOrigen,
+    VentanaOrigen,
 )
 from app.services.contenedor_parser import (
     es_excel,
@@ -38,15 +49,74 @@ from app.services.contenedor_parser import (
 )
 
 _SEGUNDOS_CACHE_RUNDOWN = 60
+_SEGUNDOS_CACHE_DATOS = 60
 
 _PERIODO_TEXTO = {"DIARIO": "diario", "SEMANAL": "semanal", "MENSUAL": "mensual"}
+_DOH_ALERTA = 2.0
+_DOH_CRITICA = 4.0
+_DOH_SIN_CONSUMO = 999.0
+_PESO_RIESGO = {"QUIEBRE": Decimal("25"), "ALERTA": Decimal("10"), "CRITICA": Decimal("3")}
+_NIVELES_EXTREMOS = ("QUIEBRE", "ALERTA")
+
+logger = logging.getLogger(__name__)
+
+
+def _limite_arribo(arribados_only: bool, anio: Optional[int], semana: Optional[int]) -> Optional[datetime.date]:
+    if not arribados_only:
+        return None
+    if anio is not None and semana is not None:
+        return datetime.date.fromisocalendar(anio, semana, 5)
+    return get_argentina_today()
+
+
+def filtrar_por_ventana(
+    facturas: List[Dict[str, Any]],
+    contenedores: List[Dict[str, Any]],
+    ventanas: Dict[str, int],
+    hoy: datetime.date,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
+    def vigente(c: Dict[str, Any]) -> bool:
+        eta = c.get("fecha_eta_shipment")
+        if eta is None:
+            return True
+        dias = ventanas.get(str(c.get("origen") or "").strip().upper(), VENTANA_DIAS_DEFAULT)
+        return eta >= hoy - datetime.timedelta(days=dias)
+
+    vigentes = [c for c in contenedores if vigente(c)]
+    con_contenedores = {str(c["numero_factura"]).strip().upper() for c in vigentes}
+    activas = [f for f in facturas if str(f["numero_factura"]).strip().upper() in con_contenedores]
+    return activas, vigentes, len(contenedores) - len(vigentes)
+
+
+def _normalizar_origen(origen: Optional[str]) -> Optional[str]:
+    return origen.strip().upper() if origen and origen.strip() else None
+
+
+def _puede_traccionarse(contenedor: ContenedorOut, fecha: datetime.date) -> bool:
+    if contenedor.sin_eta:
+        return False
+    return contenedor.disponible_desde is None or contenedor.disponible_desde <= fecha
+
+
+def _criticidad(doh: float) -> str:
+    if doh <= 0:
+        return "QUIEBRE"
+    if doh <= _DOH_ALERTA:
+        return "ALERTA"
+    if doh <= _DOH_CRITICA:
+        return "CRITICA"
+    return "SEGURA"
 
 
 class _ControlCupos:
     def __init__(self, reglas: List[ReglaTraccionOrigen], uso_externo: List[UsoMensualOrigen]) -> None:
         self.topes: Dict[str, Dict[str, int]] = {}
+        self.minimos_diarios: Dict[str, int] = {}
         for r in reglas:
-            self.topes.setdefault(r.origen.strip().upper(), {})[r.periodo] = r.cantidad_max
+            origen = r.origen.strip().upper()
+            self.topes.setdefault(origen, {})[r.periodo] = r.cantidad_max
+            if r.periodo == "DIARIO" and r.cantidad_min:
+                self.minimos_diarios[origen] = r.cantidad_min
         self.conteo: Dict[Tuple[Any, ...], int] = {
             ("MENSUAL", u.origen.strip().upper(), u.anio, u.mes): u.cantidad for u in uso_externo
         }
@@ -72,6 +142,9 @@ class _ControlCupos:
                 return f"El origen {o} ya alcanzó el tope {_PERIODO_TEXTO[periodo]} de {tope} contenedores."
         return None
 
+    def usados_en_dia(self, origen: str, fecha: datetime.date) -> int:
+        return self.conteo.get(("DIARIO", origen, fecha), 0)
+
     def registrar(self, origen: Optional[str], fecha: datetime.date) -> None:
         if not origen:
             return
@@ -84,14 +157,52 @@ class ContenedorService:
         self,
         repository: Optional[ContenedorRepository] = None,
         connection_factory=get_db_connection,
+        calendario: Optional[RundownRepository] = None,
+        stock: Optional[StockRepository] = None,
+        auditoria: Optional[AuditoriaRepository] = None,
     ) -> None:
         self.repo = repository or ContenedorRepository(connection_factory)
+        self._calendario = calendario or RundownRepository()
+        self._stock = stock or StockRepository(connection_factory)
+        self._auditoria = auditoria or AuditoriaRepository()
         self._get_connection = connection_factory
         self._cache_rundown: Dict[
             Tuple[datetime.date, datetime.date, FrozenSet[str]],
             Tuple[float, Dict[str, Dict[datetime.date, Tuple[Decimal, Decimal]]]],
         ] = {}
         self._lock_cache_rundown = threading.Lock()
+        self._cache_datos: Dict[Tuple[Any, ...], Tuple[float, Any]] = {}
+
+    def _cacheado(self, clave: Tuple[Any, ...], cargar: Callable[[], Any]) -> Any:
+        ahora = time.monotonic()
+        with self._lock_cache_rundown:
+            en_cache = self._cache_datos.get(clave)
+            if en_cache and en_cache[0] > ahora:
+                return en_cache[1]
+        valor = cargar()
+        with self._lock_cache_rundown:
+            self._cache_datos = {k: v for k, v in self._cache_datos.items() if v[0] > ahora}
+            self._cache_datos[clave] = (ahora + _SEGUNDOS_CACHE_DATOS, valor)
+        return valor
+
+    def _invalidar_cache(self) -> None:
+        with self._lock_cache_rundown:
+            self._cache_datos = {}
+            self._cache_rundown = {}
+
+    def _contenedores_semana(
+        self,
+        origen: Optional[str],
+        anio: Optional[int] = None,
+        semana: Optional[int] = None,
+        arribo_hasta: Optional[datetime.date] = None,
+    ) -> List[ContenedorOut]:
+        return self._cacheado(
+            ("contenedores", origen, anio, semana, arribo_hasta),
+            lambda: self.repo.get_contenedores_disponibles(
+                arribo_hasta=arribo_hasta, origen=origen, anio=anio, semana=semana
+            ),
+        )
 
     def _rundown_por_dia(
         self, fechas: List[datetime.date], materiales: Set[str]
@@ -113,18 +224,17 @@ class ContenedorService:
             reporte = rundown.get_supplier_rundown(
                 identifier="TODOS", alcance="total", periodo=periodo, materiales=set(materiales)
             )
+            anio_p, mes_p = int(periodo[:4]), int(periodo[5:7])
+            vispera_mes = datetime.date(anio_p, mes_p, 1) - datetime.timedelta(days=1)
             for m in reporte.materiales:
                 por_dia = resultado.setdefault(m.id_material, {})
                 for celda in m.dias:
                     fecha = buscadas.get(celda.fecha)
-                    if fecha is None:
+                    if fecha is None or fecha in por_dia:
                         continue
-                    if fecha in por_dia:
-                        continue
-                    por_dia[fecha] = (
-                        Decimal(str(celda.stock_planta)) + Decimal(str(celda.stock_cl2)),
-                        Decimal(str(celda.uso)),
-                    )
+                    por_dia[fecha] = (Decimal(str(celda.stock_final)), Decimal(str(celda.uso)))
+                if vispera_mes.strftime("%Y-%m-%d") in buscadas and vispera_mes not in por_dia:
+                    por_dia[vispera_mes] = (Decimal(str(m.stock_inicial)), Decimal("0"))
         with self._lock_cache_rundown:
             self._cache_rundown = {k: v for k, v in self._cache_rundown.items() if v[0] > ahora}
             self._cache_rundown[clave] = (ahora + _SEGUNDOS_CACHE_RUNDOWN, resultado)
@@ -138,6 +248,7 @@ class ContenedorService:
         file_content: bytes,
         filename: str,
         default_origen: Optional[str] = None,
+        id_usuario: Optional[int] = None,
     ) -> ConversionImportResult:
         rows = parse_conversion_file(file_content, filename, default_origen)
         if not rows:
@@ -149,6 +260,8 @@ class ContenedorService:
             )
 
         res = self.repo.upsert_pn_conversions(rows)
+        self._invalidar_cache()
+        self._auditar(filename[:50], "importacion", id_usuario, f"Conversión de PN: {res['insertados']} nuevas, {res['actualizados']} actualizadas")
         return ConversionImportResult(
             total_filas=len(rows),
             insertados=res["insertados"],
@@ -163,17 +276,15 @@ class ContenedorService:
         sheet_name: Optional[str] = None,
         origen: Optional[str] = None,
         hojas: Optional[List[str]] = None,
+        id_usuario: Optional[int] = None,
     ) -> ShipmentImportResult:
         detalle_hojas = ""
         if hojas and es_excel(filename):
             por_hoja = parse_shipment_workbook_por_hoja(file_content, hojas)
             facturas = [f for fac, _ in por_hoja.values() for f in fac]
             contenedores = [c for _, conts in por_hoja.values() for c in conts]
-            resumen = [f"{hoja}: {len(conts)}" for hoja, (_, conts) in por_hoja.items() if conts]
-            if resumen:
-                detalle_hojas = f" Contenedores por origen: {', '.join(resumen)}."
         else:
-            facturas, contenedores = parse_shipment_file(file_content, filename, sheet_name, origen)
+            facturas, contenedores = parse_shipment_file(file_content, filename, sheet_name, _normalizar_origen(origen))
         if not facturas and not contenedores:
             return ShipmentImportResult(
                 total_filas=0,
@@ -182,26 +293,63 @@ class ContenedorService:
                 mensaje="No se encontraron registros de shipment válidos en la hoja seleccionada.",
             )
 
+        facturas, contenedores, fuera = filtrar_por_ventana(
+            facturas, contenedores, self._ventanas_por_origen(), get_argentina_today()
+        )
+        total_filas = len(contenedores) + fuera
+        if not facturas:
+            return ShipmentImportResult(
+                total_filas=total_filas,
+                facturas_procesadas=0,
+                contenedores_procesados=0,
+                contenedores_fuera_ventana=fuera,
+                mensaje=f"Todos los contenedores del archivo ({fuera}) son anteriores a la ventana de activos de su origen.",
+            )
+
         res = self.repo.upsert_shipment_data(facturas, contenedores)
+        self._invalidar_cache()
         nuevos = res.get("contenedores_nuevos", 0)
         actualizados = res.get("contenedores_actualizados", 0)
         sin_cambios = res.get("contenedores_sin_cambios", 0)
+        sin_fusionar: List[str] = res.get("duplicados_sin_fusionar", [])
+        por_origen: Dict[str, int] = {}
+        for c in contenedores:
+            clave = str(c.get("origen") or "S/O")
+            por_origen[clave] = por_origen.get(clave, 0) + 1
+        self._auditar(
+            filename[:50], "importacion", id_usuario,
+            f"V-T Shipment: {nuevos} nuevos, {actualizados} actualizados, {fuera} fuera de ventana",
+        )
+        if por_origen:
+            detalle_hojas = " Activos por origen: " + ", ".join(f"{o}: {n}" for o, n in sorted(por_origen.items())) + "."
+        if sin_fusionar:
+            detalle_hojas += (
+                f" Atención: {len(sin_fusionar)} contenedor(es) figuran duplicados (código principal y secundario) "
+                f"con cada registro confirmado en una semana distinta, así que no se unificaron: "
+                f"{', '.join(sin_fusionar[:10])}{'…' if len(sin_fusionar) > 10 else ''}. Revisá cuál de los dos planes corresponde."
+            )
         return ShipmentImportResult(
-            total_filas=len(contenedores),
+            total_filas=total_filas,
             facturas_procesadas=res["facturas_procesadas"],
             contenedores_procesados=res["contenedores_procesados"],
+            contenedores_fuera_ventana=fuera,
             mensaje=(
-                f"V-T Shipment procesado: {nuevos} contenedores nuevos, "
-                f"{actualizados} actualizados y {sin_cambios} históricos omitidos sin cambios.{detalle_hojas}"
+                f"V-T Shipment procesado: {nuevos} contenedores nuevos, {actualizados} actualizados, "
+                f"{sin_cambios} sin cambios y {fuera} viejos omitidos por estar fuera de la ventana.{detalle_hojas}"
             ),
         )
+
+    def _ventanas_por_origen(self) -> Dict[str, int]:
+        return {v.origen.strip().upper(): v.ventana_dias for v in self.repo.get_ventanas()}
 
     def import_packing_list(
         self,
         file_content: bytes,
         filename: str,
         default_origen: Optional[str] = None,
+        id_usuario: Optional[int] = None,
     ) -> PackingListImportResult:
+        default_origen = _normalizar_origen(default_origen)
         cont_map, cont_meta = parse_packing_list_file(file_content, filename, default_origen=default_origen)
         if not cont_map:
             return PackingListImportResult(
@@ -212,11 +360,22 @@ class ContenedorService:
             )
 
         res = self.repo.upsert_packing_list(cont_map, contenedor_meta=cont_meta, default_origen=default_origen)
+        self._invalidar_cache()
+        omitidos = res.get("contenedores_confirmados_omitidos", 0)
+        self._auditar(
+            filename[:50], "importacion", id_usuario,
+            f"Inbound Plan: {res['contenedores_procesados']} contenedores, {res['detalles_guardados']} piezas",
+        )
+        aviso = f" {omitidos} contenedor(es) ya confirmados en un plan no se modificaron." if omitidos else ""
         return PackingListImportResult(
             contenedores_procesados=res["contenedores_procesados"],
             detalles_guardados=res["detalles_guardados"],
             piezas_sin_mapeo=res["piezas_sin_mapeo"],
-            mensaje=f"Inbound Plan procesado: {res['contenedores_procesados']} contenedores con {res['detalles_guardados']} piezas vinculadas ({res['piezas_sin_mapeo']} sin mapeo BOM).",
+            contenedores_confirmados_omitidos=omitidos,
+            mensaje=(
+                f"Inbound Plan procesado: {res['contenedores_procesados']} contenedores con {res['detalles_guardados']} "
+                f"piezas vinculadas ({res['piezas_sin_mapeo']} sin mapeo BOM).{aviso}"
+            ),
         )
 
     def get_contenedores_disponibles(
@@ -227,7 +386,7 @@ class ContenedorService:
         semana: Optional[int] = None,
     ) -> List[ContenedorOut]:
         return self.repo.get_contenedores_disponibles(
-            arribados_only=arribados_only,
+            arribo_hasta=_limite_arribo(arribados_only, anio, semana),
             origen=origen,
             anio=anio,
             semana=semana,
@@ -237,7 +396,9 @@ class ContenedorService:
         return self.repo.get_pn_conversions(origen=origen)
 
     def save_pn_conversion(self, data: ContenedorPnConversionCreate) -> Dict[str, int]:
-        return self.repo.upsert_pn_conversions([data.model_dump()])
+        res = self.repo.upsert_pn_conversions([data.model_dump()])
+        self._invalidar_cache()
+        return res
 
     def _get_materiales_y_consumos_semana(
         self,
@@ -251,172 +412,108 @@ class ContenedorService:
         Dict[str, str],
         Dict[Tuple[str, datetime.date], Decimal],
     ]:
-        conn: pyodbc.Connection = self._get_connection()
-        cursor = conn.cursor()
-        try:
-            cursor.execute(
-                """
-                SELECT m.id_material, m.nombre, COALESCE(m.unidad, 'UN'),
-                       CAST(ISNULL(sd.stock_actual, 0.0) + ISNULL(sd.stock_planta, 0.0) AS DECIMAL(18,4)) AS stock_actual
-                FROM dbo.material m
-                LEFT JOIN dbo.stock_deposito sd ON m.id_material = sd.id_material
-                WHERE m.activo = 1
-                """
-            )
-            materiales = {
-                str(r[0]).strip(): {
-                    "id_material": str(r[0]).strip(),
-                    "nombre": str(r[1] or r[0]).strip(),
-                    "unidad": str(r[2] or "UN").strip(),
-                    "stock_actual": Decimal(str(r[3] or 0)),
-                }
-                for r in cursor.fetchall()
+        origen = _normalizar_origen(origen)
+        return self._cacheado(
+            ("materiales", tuple(fechas_semana), origen),
+            lambda: self._cargar_materiales_y_consumos(fechas_semana, origen),
+        )
+
+    def _cargar_materiales_y_consumos(
+        self,
+        fechas_semana: List[datetime.date],
+        origen: Optional[str],
+    ) -> Tuple[
+        Dict[str, Dict[str, Any]],
+        Dict[Tuple[str, datetime.date], Decimal],
+        Dict[str, Decimal],
+        Set[str],
+        Dict[str, str],
+        Dict[Tuple[str, datetime.date], Decimal],
+    ]:
+        materiales_importacion: Set[str] = set()
+        origen_por_material: Dict[str, str] = {}
+        for c in self._contenedores_semana(origen):
+            for det in c.detalles:
+                if det.id_material:
+                    materiales_importacion.add(det.id_material)
+                    if c.origen:
+                        origen_por_material.setdefault(det.id_material, c.origen)
+        if not materiales_importacion:
+            for conv in self.repo.get_pn_conversions(origen=origen):
+                if conv.id_material:
+                    materiales_importacion.add(conv.id_material.strip())
+                    if conv.origen:
+                        origen_por_material.setdefault(conv.id_material.strip(), conv.origen.strip().upper())
+
+        lista = sorted(materiales_importacion)
+        fecha_min, fecha_max = min(fechas_semana), max(fechas_semana)
+        info = self.repo.get_info_materiales(lista)
+        consumos_map = self.repo.get_consumo_planificado(lista, fecha_min, fecha_max)
+        promedios_fallback = self.repo.get_consumo_promedio_mes(lista, fecha_min)
+
+        materiales: Dict[str, Dict[str, Any]] = {
+            m: {
+                "id_material": m,
+                "nombre": info.get(m, (m, "UN"))[0],
+                "unidad": info.get(m, (m, "UN"))[1],
+                "stock_actual": Decimal("0"),
+                "desde_rundown": False,
             }
+            for m in lista
+        }
 
-            bom_mats = set(materiales.keys())
-            materiales_importacion: Set[str] = set()
-            origen_por_material: Dict[str, str] = {}
+        otros_ingresos: Dict[Tuple[str, datetime.date], Decimal] = {}
+        dia_previo = fecha_min - datetime.timedelta(days=1)
+        rundown = self._rundown_por_dia([dia_previo] + list(fechas_semana), materiales_importacion)
+        for m_id, por_dia in rundown.items():
+            if m_id not in materiales or dia_previo not in por_dia or any(f not in por_dia for f in fechas_semana):
+                continue
+            materiales[m_id]["stock_actual"] = por_dia[dia_previo][0]
+            materiales[m_id]["desde_rundown"] = True
+            promedios_fallback.pop(m_id, None)
+            cierre_anterior = por_dia[dia_previo][0]
+            for f in fechas_semana:
+                cierre, uso = por_dia[f]
+                consumos_map[(m_id, f)] = uso
+                otros = cierre - cierre_anterior + uso
+                if otros != 0:
+                    otros_ingresos[(m_id, f)] = otros
+                cierre_anterior = cierre
 
-            cursor.execute(
-                "SELECT id_material, pn_factura, origen FROM dbo.contenedor_pn_conversion WHERE activo = 1"
-            )
-            for r in cursor.fetchall():
-                orig_conv = str(r[2]).strip() if r[2] else None
-                for raw_c in (r[0], r[1]):
-                    if not raw_c:
-                        continue
-                    code = str(raw_c).strip()
-                    resolved = self.repo._resolve_to_bom_code(code, bom_mats) or code
-                    if resolved and orig_conv:
-                        origen_por_material[resolved] = orig_conv
+        sin_rundown = [m for m in lista if not materiales[m]["desde_rundown"]]
+        for m_id, total in self._stock.get_stock_total_por_material(sin_rundown).items():
+            if m_id in materiales:
+                materiales[m_id]["stock_actual"] = Decimal(str(total))
 
-            cursor.execute(
-                """
-                SELECT DISTINCT cd.id_material, cd.pn_factura, COALESCE(c.origen, f.origen)
-                FROM dbo.contenedor_detalle cd
-                INNER JOIN dbo.contenedor c ON cd.id_contenedor = c.id_contenedor
-                INNER JOIN dbo.contenedor_factura f ON c.id_factura = f.id_factura
-                """
-            )
-            for r in cursor.fetchall():
-                code = str(r[0] or r[1] or "").strip()
-                resolved = self.repo._resolve_to_bom_code(code, bom_mats) or code
-                if not resolved:
-                    continue
-                orig_row = (str(r[2]).strip() if r[2] else None) or origen_por_material.get(resolved)
-                if orig_row and resolved not in origen_por_material:
-                    origen_por_material[resolved] = orig_row
-                if origen and orig_row != origen:
-                    continue
-                materiales_importacion.add(resolved)
+        for clave, duplicado in self.repo.get_transitos_rundown_de_contenedores(lista, fecha_min, fecha_max).items():
+            if clave in otros_ingresos:
+                restante = otros_ingresos[clave] - duplicado
+                if restante == 0:
+                    del otros_ingresos[clave]
+                else:
+                    otros_ingresos[clave] = restante
 
-            if not materiales_importacion:
-                sql_conv = "SELECT id_material, pn_factura, origen FROM dbo.contenedor_pn_conversion WHERE activo = 1"
-                params_conv: List[Any] = []
-                if origen:
-                    sql_conv += " AND origen = ?"
-                    params_conv.append(origen)
-                cursor.execute(sql_conv, params_conv)
-                for r in cursor.fetchall():
-                    code = str(r[0] or r[1] or "").strip()
-                    resolved = self.repo._resolve_to_bom_code(code, bom_mats) or code
-                    if resolved:
-                        materiales_importacion.add(resolved)
+        return materiales, consumos_map, promedios_fallback, materiales_importacion, origen_por_material, otros_ingresos
 
-            fecha_min = min(fechas_semana)
-            fecha_max = max(fechas_semana)
+    def _dias_laborables(self, fechas: List[datetime.date]) -> Set[datetime.date]:
+        def cargar() -> Set[datetime.date]:
+            overrides = self._calendario.get_calendario_overrides(min(fechas), max(fechas))
+            return {f for f in fechas if (overrides[f][0] if f in overrides else f.weekday() < 5)}
 
-            cursor.execute(
-                """
-                SELECT b.id_material_insumo, p.fecha,
-                       CAST(SUM(p.cantidad_planificada * b.factor_consumo_total) AS DECIMAL(18,4)) AS consumo
-                FROM dbo.produccion_planificada p
-                INNER JOIN dbo.bom_explosion_plana b ON p.id_producto = b.id_producto_raiz
-                INNER JOIN dbo.bom_version v ON v.id_version = b.id_version AND v.es_vigente = 1
-                WHERE p.fecha >= ? AND p.fecha <= ?
-                GROUP BY b.id_material_insumo, p.fecha
-                """,
-                (fecha_min, fecha_max),
-            )
-            consumos_map: Dict[Tuple[str, datetime.date], Decimal] = {
-                (str(r[0]).strip(), r[1]): Decimal(str(r[2] or 0)) for r in cursor.fetchall()
-            }
-
-            cursor.execute(
-                """
-                SELECT TOP 1 YEAR(fecha), MONTH(fecha)
-                FROM dbo.produccion_planificada
-                WHERE cantidad_planificada > 0
-                GROUP BY YEAR(fecha), MONTH(fecha)
-                ORDER BY YEAR(fecha) DESC, MONTH(fecha) DESC
-                """
-            )
-            ultimo_mes = cursor.fetchone()
-            promedios_fallback: Dict[str, Decimal] = {}
-            if ultimo_mes:
-                u_anio, u_mes = int(ultimo_mes[0]), int(ultimo_mes[1])
-                cursor.execute(
-                    """
-                    SELECT COUNT(DISTINCT fecha)
-                    FROM dbo.produccion_planificada
-                    WHERE YEAR(fecha) = ? AND MONTH(fecha) = ? AND cantidad_planificada > 0
-                    """,
-                    (u_anio, u_mes),
-                )
-                dias_activos_row = cursor.fetchone()
-                dias_activos = max(int(dias_activos_row[0] or 20), 1)
-
-                cursor.execute(
-                    """
-                    SELECT b.id_material_insumo,
-                           CAST(SUM(p.cantidad_planificada * b.factor_consumo_total) AS DECIMAL(18,4)) AS consumo_mes
-                    FROM dbo.produccion_planificada p
-                    INNER JOIN dbo.bom_explosion_plana b ON p.id_producto = b.id_producto_raiz
-                    INNER JOIN dbo.bom_version v ON v.id_version = b.id_version AND v.es_vigente = 1
-                    WHERE YEAR(p.fecha) = ? AND MONTH(p.fecha) = ?
-                    GROUP BY b.id_material_insumo
-                    """,
-                    (u_anio, u_mes),
-                )
-                for r in cursor.fetchall():
-                    m_id = str(r[0]).strip()
-                    tot_mes = Decimal(str(r[1] or 0))
-                    if tot_mes > 0:
-                        promedios_fallback[m_id] = tot_mes / Decimal(str(dias_activos))
-
-            otros_ingresos: Dict[Tuple[str, datetime.date], Decimal] = {}
-            dia_previo = min(fechas_semana) - datetime.timedelta(days=1)
-            rundown = self._rundown_por_dia([dia_previo] + list(fechas_semana), materiales_importacion)
-            for m_id, por_dia in rundown.items():
-                if dia_previo not in por_dia or any(f not in por_dia for f in fechas_semana):
-                    continue
-                materiales.setdefault(m_id, {"id_material": m_id, "nombre": m_id, "unidad": "UN"})
-                materiales[m_id]["stock_actual"] = por_dia[dia_previo][0]
-                promedios_fallback.pop(m_id, None)
-                cierre_anterior = por_dia[dia_previo][0]
-                for f in fechas_semana:
-                    cierre, uso = por_dia[f]
-                    consumos_map[(m_id, f)] = uso
-                    otros = cierre - cierre_anterior + uso
-                    if otros != 0:
-                        otros_ingresos[(m_id, f)] = otros
-                    cierre_anterior = cierre
-
-            return materiales, consumos_map, promedios_fallback, materiales_importacion, origen_por_material, otros_ingresos
-        finally:
-            cursor.close()
-            conn.close()
+        return set(self._cacheado(("laborables", tuple(fechas)), cargar))
 
     def simular_plan_semanal(
         self,
         fecha_lunes: datetime.date,
         asignacion_contenedores: Dict[int, List[int]],
         origen: Optional[str] = None,
+        datos: Optional[Tuple[Any, ...]] = None,
     ) -> SimulacionRundownOut:
+        origen = _normalizar_origen(origen)
         fechas_semana = [fecha_lunes + datetime.timedelta(days=i) for i in range(5)]
-        fecha_viernes = fechas_semana[-1]
         iso_cal = fecha_lunes.isocalendar()
         anio_sem, num_sem = int(iso_cal[0]), int(iso_cal[1])
+        laborables = self._dias_laborables(fechas_semana)
 
         (
             materiales_dict,
@@ -425,20 +522,16 @@ class ContenedorService:
             materiales_importacion,
             origen_por_material,
             otros_ingresos,
-        ) = self._get_materiales_y_consumos_semana(fechas_semana, origen=origen)
+        ) = datos or self._get_materiales_y_consumos_semana(fechas_semana, origen=origen)
 
-        todos_contenedores = self.repo.get_contenedores_disponibles(
-            arribados_only=False,
-            origen=origen,
-            anio=anio_sem,
-            semana=num_sem,
-        )
-        cont_by_id = {c.id_contenedor: c for c in todos_contenedores}
+        cont_by_id = {
+            c.id_contenedor: c
+            for c in self._contenedores_semana(origen, anio_sem, num_sem)
+        }
 
         ingresos_por_dia_mat: Dict[int, Dict[str, Decimal]] = {dia: {} for dia in range(1, 6)}
         asignacion_out: Dict[int, List[ContenedorOut]] = {dia: [] for dia in range(1, 6)}
         total_asignados = 0
-
         for dia, id_conts in asignacion_contenedores.items():
             if dia not in ingresos_por_dia_mat:
                 continue
@@ -448,28 +541,21 @@ class ContenedorService:
                     continue
                 asignacion_out[dia].append(c_obj)
                 total_asignados += 1
+                if not _puede_traccionarse(c_obj, fechas_semana[dia - 1]):
+                    continue
                 for det in c_obj.detalles:
-                    mat_id = det.id_material or det.pn_factura
-                    if not mat_id:
-                        continue
-                    actual_ingreso = ingresos_por_dia_mat[dia].get(mat_id, Decimal("0"))
-                    ingresos_por_dia_mat[dia][mat_id] = actual_ingreso + det.cantidad
-
-        filas_rundown: List[MaterialRundownFilaOut] = []
-        alerta_count = 0
-        critica_count = 0
-        segura_count = 0
-        quiebre_count = 0
+                    if det.id_material:
+                        actual = ingresos_por_dia_mat[dia].get(det.id_material, Decimal("0"))
+                        ingresos_por_dia_mat[dia][det.id_material] = actual + det.cantidad
 
         materiales_relevantes: Set[str] = set(materiales_importacion)
         for d in ingresos_por_dia_mat.values():
-            for m_id in d.keys():
+            for m_id in d:
                 if not origen or origen_por_material.get(m_id) == origen:
                     materiales_relevantes.add(m_id)
 
-        if not materiales_relevantes and not origen:
-            for (m_id, _) in consumos_map.keys():
-                materiales_relevantes.add(m_id)
+        filas_rundown: List[MaterialRundownFilaOut] = []
+        conteo = {"QUIEBRE": 0, "ALERTA": 0, "CRITICA": 0, "SEGURA": 0, "SIN_CONSUMO": 0}
 
         for mat_id in materiales_relevantes:
             mat_info = materiales_dict.get(mat_id, {
@@ -478,75 +564,64 @@ class ContenedorService:
                 "unidad": "UN",
                 "stock_actual": Decimal("0"),
             })
-
             consumos_semana = [consumos_map.get((mat_id, f), Decimal("0")) for f in fechas_semana]
             tot_consumo = sum(consumos_semana)
+            dias_con_consumo = sum(1 for c in consumos_semana if c > 0)
             if tot_consumo > 0:
-                promedio_consumo = tot_consumo / Decimal("5")
+                promedio_consumo = tot_consumo / Decimal(dias_con_consumo)
+                consumos = consumos_semana
             else:
                 promedio_consumo = promedios_fallback.get(mat_id, Decimal("0"))
+                consumos = [promedio_consumo if f in laborables else Decimal("0") for f in fechas_semana]
 
-            dias_out: List[MaterialRundownDiaOut] = []
             stock_cursor = mat_info["stock_actual"]
-            rescatada = False
-            quiebre_inevitable = False
-
+            iniciales: List[Decimal] = []
+            cierres: List[Decimal] = []
+            ingresos: List[Decimal] = []
+            ingresos_rundown: List[Decimal] = []
             for dia_idx, f_dia in enumerate(fechas_semana, start=1):
-                stock_ini = stock_cursor
+                iniciales.append(stock_cursor)
                 ingreso = ingresos_por_dia_mat[dia_idx].get(mat_id, Decimal("0"))
-                consumo_exacto = consumos_map.get((mat_id, f_dia), Decimal("0"))
-                consumo = consumo_exacto if tot_consumo > 0 else promedio_consumo
                 ingreso_rundown = otros_ingresos.get((mat_id, f_dia), Decimal("0"))
-                stock_cierre = stock_ini + ingreso + ingreso_rundown - consumo
-                stock_cursor = stock_cierre
+                stock_cursor = stock_cursor + ingreso + ingreso_rundown - consumos[dia_idx - 1]
+                ingresos.append(ingreso)
+                ingresos_rundown.append(ingreso_rundown)
+                cierres.append(stock_cursor)
 
-                if promedio_consumo > 0:
-                    doh_val = float(stock_cierre / promedio_consumo)
-                else:
-                    doh_val = 999.0
-
-                if doh_val <= 0:
-                    criticidad = "QUIEBRE"
-                    quiebre_inevitable = True
-                elif doh_val <= 2.0:
-                    criticidad = "ALERTA"
-                elif doh_val <= 4.0:
-                    criticidad = "CRITICA"
-                else:
-                    criticidad = "SEGURA"
-
+            sin_consumo = promedio_consumo <= 0
+            coberturas = (
+                [None] * len(cierres)
+                if sin_consumo
+                else calcular_cobertura([float(c) for c in cierres], [float(c) for c in consumos])
+            )
+            dias_out: List[MaterialRundownDiaOut] = []
+            rescatada = False
+            for i, f_dia in enumerate(fechas_semana):
+                doh_val = _DOH_SIN_CONSUMO if coberturas[i] is None else float(coberturas[i])
+                criticidad = "SIN_CONSUMO" if sin_consumo else _criticidad(doh_val)
                 if (
-                    ingreso > 0
+                    ingresos[i] > 0
                     and promedio_consumo > 0
-                    and float((stock_ini - consumo) / promedio_consumo) <= 2.0
-                    and doh_val > 2.0
+                    and float((iniciales[i] - consumos[i]) / promedio_consumo) <= _DOH_ALERTA
+                    and doh_val > _DOH_ALERTA
                 ):
                     rescatada = True
-
                 dias_out.append(
                     MaterialRundownDiaOut(
                         fecha=f_dia,
-                        dia_semana=dia_idx,
-                        stock_inicial=round(stock_ini, 2),
-                        ingreso_contenedores=round(ingreso, 2),
-                        ingreso_rundown=round(ingreso_rundown, 2),
-                        consumo=round(consumo, 2),
-                        stock_cierre=round(stock_cierre, 2),
+                        dia_semana=i + 1,
+                        stock_inicial=round(iniciales[i], 2),
+                        ingreso_contenedores=round(ingresos[i], 2),
+                        ingreso_rundown=round(ingresos_rundown[i], 2),
+                        consumo=round(consumos[i], 2),
+                        stock_cierre=round(cierres[i], 2),
                         doh=round(doh_val, 2),
                         criticidad=criticidad,
                     )
                 )
 
-            peor_criticidad = min(d.doh for d in dias_out)
-            if peor_criticidad <= 0:
-                quiebre_count += 1
-            elif peor_criticidad <= 2.0:
-                alerta_count += 1
-            elif peor_criticidad <= 4.0:
-                critica_count += 1
-            else:
-                segura_count += 1
-
+            peor = min(d.doh for d in dias_out)
+            conteo["SIN_CONSUMO" if sin_consumo else _criticidad(peor)] += 1
             filas_rundown.append(
                 MaterialRundownFilaOut(
                     id_material=mat_id,
@@ -554,29 +629,204 @@ class ContenedorService:
                     unidad=mat_info["unidad"],
                     origen=origen_por_material.get(mat_id) or origen,
                     stock_actual=round(mat_info["stock_actual"], 2),
+                    stock_desde_rundown=bool(mat_info.get("desde_rundown")),
                     consumo_diario_promedio=round(promedio_consumo, 2),
                     dias=dias_out,
                     rescatada=rescatada,
-                    quiebre_inevitable=quiebre_inevitable,
+                    quiebre_inevitable=not sin_consumo and peor <= 0,
+                    sin_consumo=sin_consumo,
                 )
             )
 
-        filas_rundown.sort(key=lambda f: (min(d.doh for d in f.dias), f.id_material))
-
-        resumen = ResumenCriticidadOut(
-            alerta_count=alerta_count,
-            critica_count=critica_count,
-            segura_count=segura_count,
-            quiebre_count=quiebre_count,
-        )
+        filas_rundown.sort(key=lambda f: (f.sin_consumo, min(d.doh for d in f.dias), f.id_material))
 
         return SimulacionRundownOut(
             fecha_inicio_semana=fecha_lunes,
-            fecha_fin_semana=fecha_viernes,
+            fecha_fin_semana=fechas_semana[-1],
             total_contenedores_asignados=total_asignados,
             asignacion_por_dia=asignacion_out,
             filas=filas_rundown,
-            resumen=resumen,
+            resumen=ResumenCriticidadOut(
+                alerta_count=conteo["ALERTA"],
+                critica_count=conteo["CRITICA"],
+                segura_count=conteo["SEGURA"],
+                quiebre_count=conteo["QUIEBRE"],
+                sin_consumo_count=conteo["SIN_CONSUMO"],
+            ),
+            dias_no_laborables=[f for f in fechas_semana if f not in laborables],
+            umbral_alerta=_DOH_ALERTA,
+            umbral_critico=_DOH_CRITICA,
+        )
+
+    def _facturas_previsualizables(self, origen: Optional[str]) -> Dict[int, List[LineaFactura]]:
+        por_factura: Dict[int, List[LineaFactura]] = {}
+        for linea in self.repo.get_lineas_previsualizables(origen):
+            por_factura.setdefault(linea.id_factura, []).append(linea)
+        return por_factura
+
+    @staticmethod
+    def _resumen_factura(
+        id_factura: int, lineas: List[LineaFactura], fecha: Optional[datetime.date]
+    ) -> FacturaPrevisualizableOut:
+        etas = [l.fecha_arribo for l in lineas if l.fecha_arribo]
+        origenes = sorted({l.origen for l in lineas if l.origen})
+        return FacturaPrevisualizableOut(
+            id_factura=id_factura,
+            numero_factura=lineas[0].numero_factura,
+            origen="/".join(origenes) or None,
+            contenedores=len({l.id_contenedor for l in lineas}),
+            piezas=len({l.id_material or l.pn_factura for l in lineas}),
+            unidades=round(float(sum(l.cantidad for l in lineas)), 2),
+            eta=max(etas) if etas else None,
+            fecha_previsualizada=fecha,
+        )
+
+    def _previsualizaciones_sin_contenedores(
+        self, guardadas: Dict[int, datetime.date], con_lineas: Set[int], origen: Optional[str]
+    ) -> List[FacturaPrevisualizableOut]:
+        huerfanas = [fid for fid in guardadas if fid not in con_lineas]
+        if not huerfanas:
+            return []
+        return [
+            FacturaPrevisualizableOut(
+                id_factura=fid,
+                numero_factura=numero,
+                origen=origen_fac,
+                contenedores=0,
+                piezas=0,
+                unidades=0,
+                fecha_previsualizada=guardadas[fid],
+            )
+            for fid, (numero, origen_fac) in self.repo.get_facturas_por_id(huerfanas).items()
+            if not origen or origen_fac == origen
+        ]
+
+    def listar_facturas_previsualizables(self, origen: Optional[str] = None) -> List[FacturaPrevisualizableOut]:
+        origen = _normalizar_origen(origen)
+        guardadas = self.repo.get_previsualizaciones()
+        por_factura = self._facturas_previsualizables(origen)
+        facturas = [self._resumen_factura(fid, lineas, guardadas.get(fid)) for fid, lineas in por_factura.items()]
+        facturas.extend(self._previsualizaciones_sin_contenedores(guardadas, set(por_factura), origen))
+        facturas.sort(key=lambda f: (f.eta or datetime.date.max, f.numero_factura))
+        return facturas
+
+    def guardar_previsualizacion(
+        self, id_factura: int, fecha: datetime.date, id_usuario: Optional[int] = None
+    ) -> FacturaPrevisualizableOut:
+        lineas = self._facturas_previsualizables(None).get(id_factura)
+        if not lineas:
+            raise ValueError("La factura no tiene contenedores disponibles para previsualizar (ya están en un plan o no tienen piezas).")
+        self.repo.guardar_previsualizacion(id_factura, fecha, id_usuario)
+        resumen = self._resumen_factura(id_factura, lineas, fecha)
+        self._auditar(
+            str(id_factura), "modificacion", id_usuario,
+            f"Previsualización de la factura {resumen.numero_factura} el {fecha.strftime('%d/%m/%Y')}",
+        )
+        return resumen
+
+    def quitar_previsualizacion(self, id_factura: int, id_usuario: Optional[int] = None) -> bool:
+        quitada = self.repo.quitar_previsualizacion(id_factura)
+        if quitada:
+            self._auditar(str(id_factura), "modificacion", id_usuario, f"Previsualización de la factura {id_factura} quitada")
+        return quitada
+
+    def proyeccion_mensual(
+        self, anio: int, mes: int, origen: Optional[str] = None, incluir_previsualizacion: bool = True
+    ) -> ProyeccionMensualOut:
+        origen = _normalizar_origen(origen)
+        primero = datetime.date(anio, mes, 1)
+        siguiente = (primero.replace(day=28) + datetime.timedelta(days=4)).replace(day=1)
+        fechas = [primero + datetime.timedelta(days=i) for i in range((siguiente - primero).days)]
+        laborables = self._dias_laborables(fechas)
+
+        materiales_dict, consumos_map, promedios_fallback, materiales_importacion, origen_por_material, otros_ingresos = (
+            self._get_materiales_y_consumos_semana(fechas, origen=origen)
+        )
+        planificados = self.repo.get_ingresos_planificados(fechas[0], fechas[-1], origen)
+        conteo_por_dia = self.repo.get_conteo_contenedores_planificados(fechas[0], fechas[-1], origen)
+
+        guardadas = self.repo.get_previsualizaciones(fechas[0], fechas[-1])
+        previsualizaciones: List[FacturaPrevisualizableOut] = []
+        ingreso_previo: Dict[Tuple[str, datetime.date], Decimal] = {}
+        if guardadas:
+            por_factura = self._facturas_previsualizables(origen)
+            for fid, lineas in por_factura.items():
+                fecha_prev = guardadas.get(fid)
+                if fecha_prev is None:
+                    continue
+                previsualizaciones.append(self._resumen_factura(fid, lineas, fecha_prev))
+                for linea in lineas:
+                    if linea.id_material:
+                        clave = (linea.id_material, fecha_prev)
+                        ingreso_previo[clave] = ingreso_previo.get(clave, Decimal("0")) + linea.cantidad
+            previsualizaciones.extend(self._previsualizaciones_sin_contenedores(guardadas, set(por_factura), origen))
+        previsualizaciones.sort(key=lambda p: (p.fecha_previsualizada or fechas[0], p.numero_factura))
+
+        filas: List[ProyeccionMensualFilaOut] = []
+        for mat_id in sorted(materiales_importacion):
+            info = materiales_dict.get(mat_id)
+            if info is None:
+                continue
+            consumos = [consumos_map.get((mat_id, f), Decimal("0")) for f in fechas]
+            con_consumo = [c for c in consumos if c > 0]
+            if con_consumo:
+                promedio = sum(con_consumo) / Decimal(len(con_consumo))
+            else:
+                promedio = promedios_fallback.get(mat_id, Decimal("0"))
+                consumos = [promedio if f in laborables else Decimal("0") for f in fechas]
+            sin_consumo = promedio <= 0
+
+            stock = info["stock_actual"]
+            cierres: List[Decimal] = []
+            contenedores: List[Decimal] = []
+            otros: List[Decimal] = []
+            previos: List[Decimal] = []
+            for i, f in enumerate(fechas):
+                ingreso = planificados.get((mat_id, f), Decimal("0"))
+                otro = otros_ingresos.get((mat_id, f), Decimal("0"))
+                previo = ingreso_previo.get((mat_id, f), Decimal("0")) if incluir_previsualizacion else Decimal("0")
+                stock = stock + ingreso + otro + previo - consumos[i]
+                cierres.append(stock)
+                contenedores.append(ingreso)
+                otros.append(otro)
+                previos.append(previo)
+            coberturas: List[Optional[float]] = (
+                [None] * len(fechas)
+                if sin_consumo
+                else calcular_cobertura([float(c) for c in cierres], [float(c) for c in consumos])
+            )
+            filas.append(
+                ProyeccionMensualFilaOut(
+                    id_material=mat_id,
+                    nombre_material=info["nombre"],
+                    origen=origen_por_material.get(mat_id) or origen,
+                    stock_desde_rundown=bool(info.get("desde_rundown")),
+                    sin_consumo=sin_consumo,
+                    consumo_diario_promedio=round(float(promedio), 2),
+                    stock_cierre=[round(float(c), 2) for c in cierres],
+                    consumo=[round(float(c), 2) for c in consumos],
+                    contenedores=[round(float(c), 2) for c in contenedores],
+                    otros_ingresos=[round(float(c), 2) for c in otros],
+                    previsualizacion=[round(float(c), 2) for c in previos],
+                    doh=[None if c is None else round(float(c), 2) for c in coberturas],
+                )
+            )
+
+        def peor(fila: ProyeccionMensualFilaOut) -> float:
+            valores = [d for d in fila.doh if d is not None]
+            return min(valores) if valores else _DOH_SIN_CONSUMO
+
+        filas.sort(key=lambda f: (f.sin_consumo, peor(f), f.id_material))
+        return ProyeccionMensualOut(
+            anio=anio,
+            mes=mes,
+            fechas=fechas,
+            dias_no_laborables=[f for f in fechas if f not in laborables],
+            contenedores_por_dia=[conteo_por_dia.get(f, 0) for f in fechas],
+            previsualizaciones=previsualizaciones,
+            filas=filas,
+            umbral_alerta=_DOH_ALERTA,
+            umbral_critico=_DOH_CRITICA,
         )
 
     def sugerir_plan_semanal(
@@ -585,127 +835,172 @@ class ContenedorService:
         origen: Optional[str] = None,
         arribados_only: bool = True,
     ) -> SimulacionRundownOut:
+        origen = _normalizar_origen(origen)
         fechas_semana = [fecha_lunes + datetime.timedelta(days=i) for i in range(5)]
         iso_cal = fecha_lunes.isocalendar()
         anio_sem, num_sem = int(iso_cal[0]), int(iso_cal[1])
+        laborables = self._dias_laborables(fechas_semana)
 
-        (
-            materiales_dict,
-            consumos_map,
-            promedios_fallback,
-            materiales_importacion,
-            _,
-            otros_ingresos,
-        ) = self._get_materiales_y_consumos_semana(fechas_semana, origen=origen)
+        datos = self._get_materiales_y_consumos_semana(fechas_semana, origen=origen)
+        materiales_dict, consumos_map, promedios_fallback, materiales_importacion, _, otros_ingresos = datos
 
-        candidatos = self.repo.get_contenedores_disponibles(
-            arribados_only=arribados_only,
-            origen=origen,
-            anio=anio_sem,
-            semana=num_sem,
+        candidatos = self._contenedores_semana(
+            origen, anio_sem, num_sem, fechas_semana[-1] if arribados_only else None
         )
-
         disponibles_pool: Dict[int, ContenedorOut] = {
-            c.id_contenedor: c for c in candidatos if len(c.detalles) > 0
+            c.id_contenedor: c for c in candidatos if c.detalles and not c.sin_eta
         }
 
         asignacion: Dict[int, List[int]] = {dia: [] for dia in range(1, 6)}
         all_mats = set(materiales_dict.keys()) | materiales_importacion
         stock_dinamico: Dict[str, Decimal] = {
-            m_id: materiales_dict.get(m_id, {}).get("stock_actual", Decimal("0"))
-            for m_id in all_mats
+            m_id: materiales_dict.get(m_id, {}).get("stock_actual", Decimal("0")) for m_id in all_mats
         }
 
         promedios_consumo: Dict[str, Decimal] = {}
         usa_fallback: Dict[str, bool] = {}
         for m_id in all_mats:
-            tot = sum(consumos_map.get((m_id, f), Decimal("0")) for f in fechas_semana)
-            if tot > 0:
-                promedios_consumo[m_id] = tot / Decimal("5")
+            consumos = [consumos_map.get((m_id, f), Decimal("0")) for f in fechas_semana]
+            con_consumo = [c for c in consumos if c > 0]
+            if con_consumo:
+                promedios_consumo[m_id] = sum(con_consumo) / Decimal(len(con_consumo))
                 usa_fallback[m_id] = False
             else:
                 promedios_consumo[m_id] = promedios_fallback.get(m_id, Decimal("0"))
                 usa_fallback[m_id] = True
 
+        def consumo_dia(m_id: str, f_dia: datetime.date) -> Decimal:
+            if usa_fallback.get(m_id):
+                return promedios_consumo[m_id] if f_dia in laborables else Decimal("0")
+            return consumos_map.get((m_id, f_dia), Decimal("0"))
+
         control = self._crear_control_cupos(anio_sem, num_sem, fecha_lunes)
 
-        for dia_idx, f_dia in enumerate(fechas_semana, start=1):
-            while disponibles_pool:
-
-                materiales_en_riesgo: Dict[str, str] = {}
-                for m_id, prom in promedios_consumo.items():
-                    cons_dia = (
-                        prom
-                        if usa_fallback.get(m_id)
-                        else consumos_map.get((m_id, f_dia), Decimal("0"))
-                    )
-                    cierre_proyectado = (
-                        stock_dinamico.get(m_id, Decimal("0"))
-                        + otros_ingresos.get((m_id, f_dia), Decimal("0"))
-                        - cons_dia
-                    )
-                    if prom > 0:
-                        doh_estimado = float(cierre_proyectado / prom)
-                    else:
-                        doh_estimado = 999.0
-
-                    if doh_estimado <= 0:
-                        materiales_en_riesgo[m_id] = "QUIEBRE"
-                    elif doh_estimado <= 2.0:
-                        materiales_en_riesgo[m_id] = "ALERTA"
-                    elif doh_estimado <= 4.0:
-                        materiales_en_riesgo[m_id] = "CRITICA"
-
-                if not materiales_en_riesgo:
-                    break
-
-                mejor_cid: Optional[int] = None
-                mejor_puntaje = Decimal("0")
-
-                for cid, c_obj in disponibles_pool.items():
-                    if control.motivo_rechazo(c_obj.origen, f_dia):
-                        continue
-                    puntaje = Decimal("0")
-                    for det in c_obj.detalles:
-                        mat_key = det.id_material or det.pn_factura
-                        if not mat_key:
-                            continue
-                        riesgo = materiales_en_riesgo.get(mat_key)
-                        if riesgo == "QUIEBRE":
-                            puntaje += det.cantidad * Decimal("25")
-                        elif riesgo == "ALERTA":
-                            puntaje += det.cantidad * Decimal("10")
-                        elif riesgo == "CRITICA":
-                            puntaje += det.cantidad * Decimal("3")
-
-                    if puntaje > mejor_puntaje:
-                        mejor_puntaje = puntaje
-                        mejor_cid = cid
-
-                if mejor_cid is not None and mejor_puntaje > 0:
-                    asignacion[dia_idx].append(mejor_cid)
-                    c_elegido = disponibles_pool.pop(mejor_cid)
-                    control.registrar(c_elegido.origen, f_dia)
-                    for det in c_elegido.detalles:
-                        mat_key = det.id_material or det.pn_factura
-                        if mat_key:
-                            stock_dinamico[mat_key] = stock_dinamico.get(mat_key, Decimal("0")) + det.cantidad
-                else:
-                    break
-
+        def niveles_en_riesgo(f_dia: datetime.date) -> Dict[str, str]:
+            en_riesgo: Dict[str, str] = {}
             for m_id, prom in promedios_consumo.items():
-                cons_dia = (
-                    prom
-                    if usa_fallback.get(m_id)
-                    else consumos_map.get((m_id, f_dia), Decimal("0"))
-                )
+                cons = consumo_dia(m_id, f_dia)
+                cierre = stock_dinamico.get(m_id, Decimal("0")) + otros_ingresos.get((m_id, f_dia), Decimal("0")) - cons
+                referencia = cons if cons > 0 else prom
+                doh = float(cierre / referencia) if referencia > 0 else _DOH_SIN_CONSUMO
+                nivel = _criticidad(doh)
+                if nivel != "SEGURA":
+                    en_riesgo[m_id] = nivel
+            return en_riesgo
+
+        def puntaje(c_obj: ContenedorOut, en_riesgo: Dict[str, str], solo_extremos: bool) -> Decimal:
+            return sum(
+                (det.cantidad * _PESO_RIESGO[en_riesgo[det.id_material]]
+                 for det in c_obj.detalles
+                 if det.id_material in en_riesgo and (not solo_extremos or en_riesgo[det.id_material] in _NIVELES_EXTREMOS)),
+                Decimal("0"),
+            )
+
+        for dia_idx, f_dia in enumerate(fechas_semana, start=1):
+            while disponibles_pool and f_dia in laborables:
+                en_riesgo = niveles_en_riesgo(f_dia)
+                mejor_cid: Optional[int] = None
+                mejor_clave: Optional[Tuple[int, Decimal, datetime.date]] = None
+                for cid, c_obj in disponibles_pool.items():
+                    if not _puede_traccionarse(c_obj, f_dia) or control.motivo_rechazo(c_obj.origen, f_dia):
+                        continue
+                    origen_c = _normalizar_origen(c_obj.origen)
+                    minimo = control.minimos_diarios.get(origen_c) if origen_c else None
+                    if minimo is None:
+                        prioridad, valor = 1, puntaje(c_obj, en_riesgo, solo_extremos=False)
+                    else:
+                        usados = control.usados_en_dia(origen_c, f_dia)
+                        if usados < minimo:
+                            prioridad, valor = 0, puntaje(c_obj, en_riesgo, solo_extremos=False)
+                        elif usados == minimo:
+                            prioridad, valor = 1, puntaje(c_obj, en_riesgo, solo_extremos=True)
+                        else:
+                            continue
+                    if prioridad == 1 and valor <= 0:
+                        continue
+                    clave = (prioridad, -valor, c_obj.fecha_arribo_pais or datetime.date.min)
+                    if mejor_clave is None or clave < mejor_clave:
+                        mejor_cid, mejor_clave = cid, clave
+
+                if mejor_cid is None:
+                    break
+                asignacion[dia_idx].append(mejor_cid)
+                elegido = disponibles_pool.pop(mejor_cid)
+                control.registrar(elegido.origen, f_dia)
+                for det in elegido.detalles:
+                    if det.id_material:
+                        stock_dinamico[det.id_material] = stock_dinamico.get(det.id_material, Decimal("0")) + det.cantidad
+
+            for m_id in promedios_consumo:
                 stock_dinamico[m_id] = (
                     stock_dinamico.get(m_id, Decimal("0"))
                     + otros_ingresos.get((m_id, f_dia), Decimal("0"))
-                    - cons_dia
+                    - consumo_dia(m_id, f_dia)
                 )
 
-        return self.simular_plan_semanal(fecha_lunes, asignacion, origen)
+        return self.simular_plan_semanal(fecha_lunes, asignacion, origen, datos=datos)
+
+    def _validar_plan(
+        self,
+        detalles: List[Tuple[int, str, datetime.date]],
+        origen_plan: Optional[str] = None,
+    ) -> Dict[int, Disponibilidad]:
+        disponibilidad = self.repo.get_disponibilidad_contenedores([d[0] for d in detalles])
+        fechas = [d[2] for d in detalles]
+        laborables = self._dias_laborables(fechas) if fechas else set()
+        problemas: List[str] = []
+        for cid, numero, fecha in detalles:
+            datos = disponibilidad.get(cid)
+            if datos is None:
+                problemas.append(f"{numero}: ya no existe")
+            elif origen_plan and datos.origen != origen_plan:
+                problemas.append(f"{numero}: es de {datos.origen or 'origen desconocido'}, no de {origen_plan}")
+            elif datos.cancelado:
+                problemas.append(f"{numero}: está cancelado en el V-T Shipment")
+            elif datos.sin_eta:
+                problemas.append(f"{numero}: no tiene ETA")
+            elif datos.disponible_desde is not None and fecha < datos.disponible_desde:
+                problemas.append(f"{numero}: llega el {datos.disponible_desde.strftime('%d/%m/%Y')}")
+            elif fecha not in laborables:
+                problemas.append(f"{numero}: el {fecha.strftime('%d/%m/%Y')} no es día laborable")
+        if problemas:
+            raise ValueError("No se puede traccionar: " + "; ".join(problemas[:10]) + ".")
+        return disponibilidad
+
+    @staticmethod
+    def _validar_cupos(
+        detalles: List[Tuple[datetime.date, int, Optional[str]]],
+        reglas: List[ReglaTraccionOrigen],
+        uso_externo: List[UsoMensualOrigen],
+    ) -> None:
+        control = _ControlCupos(reglas, uso_externo)
+        for fecha, _, origen in sorted(detalles, key=lambda d: (d[0], d[1])):
+            motivo = control.motivo_rechazo(origen, fecha)
+            if motivo:
+                raise ValueError(f"{motivo} (día {fecha.strftime('%d/%m/%Y')}).")
+            control.registrar(origen, fecha)
+
+    def modificar_plan_confirmado(
+        self,
+        plan: PlanTraccionSemanalCreate,
+        id_usuario: int,
+    ) -> PlanTraccionSemanalOut:
+        self._validar_plan(
+            [(d.id_contenedor, d.numero_contenedor or str(d.id_contenedor), d.fecha_asignada) for d in plan.detalles],
+            plan.origen.strip().upper(),
+        )
+        guardado = self.repo.save_plan_semanal(
+            plan,
+            id_usuario,
+            modificar_confirmado=(self._rango_meses_semana(plan.fecha_inicio_semana), self._validar_cupos),
+        )
+        self._invalidar_cache()
+        self._auditar(
+            str(guardado.id_plan), "modificacion", id_usuario,
+            f"Plan de tracción {guardado.id_plan} confirmado modificado (semana {plan.semana}/{plan.anio}, "
+            f"{len(plan.detalles)} contenedores)",
+        )
+        return guardado
 
     def guardar_plan_semanal(
         self,
@@ -713,20 +1008,20 @@ class ContenedorService:
         id_usuario: int,
     ) -> PlanTraccionSemanalOut:
         origen_plan = plan.origen.strip().upper()
+        disponibilidad = self._validar_plan(
+            [(d.id_contenedor, d.numero_contenedor or str(d.id_contenedor), d.fecha_asignada) for d in plan.detalles],
+            origen_plan,
+        )
         control = self._crear_control_cupos(plan.anio, plan.semana, plan.fecha_inicio_semana)
-        origenes = self.repo.get_origenes_contenedores([d.id_contenedor for d in plan.detalles])
-        ajenos = sorted({d.numero_contenedor or str(d.id_contenedor) for d in plan.detalles if origenes.get(d.id_contenedor) != origen_plan})
-        if ajenos:
-            raise ValueError(
-                f"El plan {origen_plan} solo puede tener contenedores de {origen_plan}. No corresponden: {', '.join(ajenos[:10])}."
-            )
         for det in sorted(plan.detalles, key=lambda d: (d.fecha_asignada, d.orden_dia)):
-            origen = origenes.get(det.id_contenedor)
+            origen = disponibilidad[det.id_contenedor].origen
             motivo = control.motivo_rechazo(origen, det.fecha_asignada)
             if motivo:
                 raise ValueError(f"{motivo} (día {det.fecha_asignada.strftime('%d/%m/%Y')}).")
             control.registrar(origen, det.fecha_asignada)
-        return self.repo.save_plan_semanal(plan, id_usuario)
+        guardado = self.repo.save_plan_semanal(plan, id_usuario)
+        self._invalidar_cache()
+        return guardado
 
     def _rango_meses_semana(self, fecha_lunes: datetime.date) -> Tuple[datetime.date, datetime.date]:
         fecha_viernes = fecha_lunes + datetime.timedelta(days=4)
@@ -748,17 +1043,29 @@ class ContenedorService:
             iso = fecha_lunes.isocalendar()
             desde, hasta = self._rango_meses_semana(fecha_lunes)
             uso = self.repo.get_uso_mensual_externo(int(iso[0]), int(iso[1]), desde, hasta)
-        return ReglasTraccionOut(reglas=reglas, uso_mensual_externo=uso)
+        return ReglasTraccionOut(reglas=reglas, ventanas=self.repo.get_ventanas(), uso_mensual_externo=uso)
 
-    def guardar_reglas_traccion(self, reglas: List[ReglaTraccionOrigen]) -> ReglasTraccionOut:
+    def guardar_reglas_traccion(
+        self,
+        reglas: List[ReglaTraccionOrigen],
+        ventanas: Optional[List[VentanaOrigen]] = None,
+        id_usuario: Optional[int] = None,
+    ) -> ReglasTraccionOut:
         vistos: Set[Tuple[str, str]] = set()
         for r in reglas:
             clave = (r.origen.strip().upper(), r.periodo)
             if clave in vistos:
                 raise ValueError(f"La regla {_PERIODO_TEXTO[r.periodo]} para {clave[0]} está repetida.")
             vistos.add(clave)
-        self.repo.replace_reglas_traccion(reglas)
-        return ReglasTraccionOut(reglas=self.repo.get_reglas_traccion())
+        if ventanas is not None:
+            origenes_ventana = [v.origen.strip().upper() for v in ventanas]
+            repetidos = sorted({o for o in origenes_ventana if origenes_ventana.count(o) > 1})
+            if repetidos:
+                raise ValueError(f"La ventana de activos está repetida para: {', '.join(repetidos)}.")
+        self.repo.replace_reglas_traccion(reglas, ventanas)
+        self._invalidar_cache()
+        self._auditar("reglas_traccion", "modificacion", id_usuario, f"Reglas de tracción: {len(reglas)} topes, ventanas {'sin cambios' if ventanas is None else len(ventanas)}")
+        return ReglasTraccionOut(reglas=self.repo.get_reglas_traccion(), ventanas=self.repo.get_ventanas())
 
     def confirmar_plan_semanal(
         self,
@@ -768,22 +1075,20 @@ class ContenedorService:
         cabecera = self.repo.get_cabecera_plan(id_plan)
         if cabecera is None:
             return False
-
-        def validar_cupos(
-            detalles: List[Tuple[datetime.date, int, Optional[str]]],
-            reglas: List[ReglaTraccionOrigen],
-            uso_externo: List[UsoMensualOrigen],
-        ) -> None:
-            control = _ControlCupos(reglas, uso_externo)
-            for fecha, _, origen in sorted(detalles, key=lambda d: (d[0], d[1])):
-                motivo = control.motivo_rechazo(origen, fecha)
-                if motivo:
-                    raise ValueError(f"{motivo} (día {fecha.strftime('%d/%m/%Y')}).")
-                control.registrar(origen, fecha)
-
-        return self.repo.confirm_plan_semanal(
-            id_plan, id_usuario, self._rango_meses_semana(cabecera[2]), validar_cupos
+        self._validar_plan(self.repo.get_detalles_plan(id_plan))
+        confirmado = self.repo.confirm_plan_semanal(
+            id_plan, id_usuario, self._rango_meses_semana(cabecera[2]), self._validar_cupos
         )
+        self._invalidar_cache()
+        if confirmado:
+            self._auditar(str(id_plan), "plan_semanal", id_usuario, f"Plan de tracción {id_plan} confirmado (semana {cabecera[1]}/{cabecera[0]})")
+        return confirmado
+
+    def _auditar(self, id_entidad: str, tipo_evento: str, id_usuario: Optional[int], detalle: str) -> None:
+        try:
+            self._auditoria.registrar_evento("contenedor", id_entidad, tipo_evento, id_usuario, detalle)
+        except Exception as err:
+            logger.warning("No se pudo registrar la auditoría de contenedores (%s): %s", tipo_evento, err)
 
     def obtener_plan_semanal(
         self,
@@ -839,7 +1144,7 @@ class ContenedorService:
         ws1["A2"].font = font_sub
 
         headers_ws1 = [
-            "Día", "Fecha Asignada", "Turno", "Contenedor", "Factura / BL",
+            "Día", "Fecha Asignada", "Contenedor", "Factura / BL",
             "Origen", "Buque / Vessel", "ETA BSAS", "Estado Tracking",
             "Total Piezas", "Cant. PNs", "Observaciones"
         ]
@@ -863,7 +1168,6 @@ class ContenedorService:
             row_data = [
                 (dia_str, align_left, "@"),
                 (str(cont["fecha_asignada"]), align_center, "YYYY-MM-DD"),
-                (cont["orden_dia"], align_center, "0"),
                 (cont["numero_contenedor"], align_center, "@"),
                 (cont["numero_factura"] or "-", align_center, "@"),
                 (cont["origen"] or "-", align_center, "@"),
@@ -889,21 +1193,21 @@ class ContenedorService:
         ws1.cell(row=row_idx, column=1, value="TOTAL GENERAL").font = font_bold
         ws1.cell(row=row_idx, column=1).alignment = align_left
         ws1.cell(row=row_idx, column=1).border = border_thin
-        for c in range(2, 10):
+        for c in range(2, 9):
             ws1.cell(row=row_idx, column=c).border = border_thin
 
-        cell_tot = ws1.cell(row=row_idx, column=10, value=float(tot_piezas_semana))
+        cell_tot = ws1.cell(row=row_idx, column=9, value=float(tot_piezas_semana))
         cell_tot.font = font_bold
         cell_tot.alignment = align_right
         cell_tot.border = border_thin
         cell_tot.number_format = "#,##0"
 
-        cell_cnt = ws1.cell(row=row_idx, column=11, value=len(datos["contenedores"]))
+        cell_cnt = ws1.cell(row=row_idx, column=10, value=len(datos["contenedores"]))
         cell_cnt.font = font_bold
         cell_cnt.alignment = align_center
         cell_cnt.border = border_thin
         cell_cnt.number_format = "0"
-        ws1.cell(row=row_idx, column=12).border = border_thin
+        ws1.cell(row=row_idx, column=11).border = border_thin
 
         for col in ws1.columns:
             max_len = max(len(str(cell.value or "")) for cell in col)

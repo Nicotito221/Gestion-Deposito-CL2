@@ -110,33 +110,39 @@ ALTER TABLE public.remitos_cl2_detalle ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.processed_events ENABLE ROW LEVEL SECURITY;
 
 -- Politica 1: Operarios autenticados pueden ver catalogo y stock
+DROP POLICY IF EXISTS "Operarios pueden consultar catalogo y stock" ON public.materiales_cl2;
 CREATE POLICY "Operarios pueden consultar catalogo y stock"
 ON public.materiales_cl2 FOR SELECT
 TO authenticated
 USING (true);
 
+DROP POLICY IF EXISTS "Operarios pueden ver stock CL2" ON public.stock_cl2;
 CREATE POLICY "Operarios pueden ver stock CL2"
 ON public.stock_cl2 FOR SELECT
 TO authenticated
 USING (true);
 
 -- Politica 2: Operarios autenticados pueden consultar y preparar pedidos
+DROP POLICY IF EXISTS "Operarios pueden ver pedidos CL2" ON public.pedidos_cl2;
 CREATE POLICY "Operarios pueden ver pedidos CL2"
 ON public.pedidos_cl2 FOR SELECT
 TO authenticated
 USING (true);
 
+DROP POLICY IF EXISTS "Operarios pueden actualizar estado de preparacion" ON public.pedidos_cl2;
 CREATE POLICY "Operarios pueden actualizar estado de preparacion"
 ON public.pedidos_cl2 FOR UPDATE
 TO authenticated
 USING (true)
 WITH CHECK (true);
 
+DROP POLICY IF EXISTS "Operarios pueden ver detalle pedidos" ON public.pedidos_cl2_detalle;
 CREATE POLICY "Operarios pueden ver detalle pedidos"
 ON public.pedidos_cl2_detalle FOR SELECT
 TO authenticated
 USING (true);
 
+DROP POLICY IF EXISTS "Operarios pueden actualizar cantidades preparadas" ON public.pedidos_cl2_detalle;
 CREATE POLICY "Operarios pueden actualizar cantidades preparadas"
 ON public.pedidos_cl2_detalle FOR UPDATE
 TO authenticated
@@ -144,32 +150,38 @@ USING (true)
 WITH CHECK (true);
 
 -- Politica 3: Operarios autenticados pueden generar, ver y actualizar remitos
+DROP POLICY IF EXISTS "Operarios pueden ver remitos" ON public.remitos_cl2;
 CREATE POLICY "Operarios pueden ver remitos"
 ON public.remitos_cl2 FOR SELECT
 TO authenticated
 USING (true);
 
+DROP POLICY IF EXISTS "Operarios pueden insertar remitos" ON public.remitos_cl2;
 CREATE POLICY "Operarios pueden insertar remitos"
 ON public.remitos_cl2 FOR INSERT
 TO authenticated
 WITH CHECK (true);
 
+DROP POLICY IF EXISTS "Operarios pueden actualizar remitos" ON public.remitos_cl2;
 CREATE POLICY "Operarios pueden actualizar remitos"
 ON public.remitos_cl2 FOR UPDATE
 TO authenticated
 USING (true)
 WITH CHECK (true);
 
+DROP POLICY IF EXISTS "Operarios pueden ver detalle remitos" ON public.remitos_cl2_detalle;
 CREATE POLICY "Operarios pueden ver detalle remitos"
 ON public.remitos_cl2_detalle FOR SELECT
 TO authenticated
 USING (true);
 
+DROP POLICY IF EXISTS "Operarios pueden insertar detalle remitos" ON public.remitos_cl2_detalle;
 CREATE POLICY "Operarios pueden insertar detalle remitos"
 ON public.remitos_cl2_detalle FOR INSERT
 TO authenticated
 WITH CHECK (true);
 
+DROP POLICY IF EXISTS "Operarios pueden actualizar detalle remitos" ON public.remitos_cl2_detalle;
 CREATE POLICY "Operarios pueden actualizar detalle remitos"
 ON public.remitos_cl2_detalle FOR UPDATE
 TO authenticated
@@ -185,10 +197,11 @@ GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
 GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO service_role;
 GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO service_role;
 
-GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO authenticated;
-GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO authenticated;
+REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM authenticated;
+GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO authenticated;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO authenticated;
 
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO service_role;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO service_role;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO authenticated;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE ON TABLES TO authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO authenticated;

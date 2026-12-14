@@ -2,6 +2,8 @@ from datetime import datetime, date, timezone, timedelta
 from typing import Optional
 
 ARGENTINA_TZ = timezone(timedelta(hours=-3))
+SQL_AHORA_AR = "CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATETIME2)"
+SQL_HOY_AR = "CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '-03:00') AS DATE)"
 
 
 def get_argentina_now() -> datetime:

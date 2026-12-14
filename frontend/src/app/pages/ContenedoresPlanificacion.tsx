@@ -1,351 +1,349 @@
-import React, { useState, useEffect, useMemo, useCallback } from "react";
-import {
-  Ship,
-  Upload,
-  Sparkles,
-  Save,
-  CheckCircle2,
-  AlertTriangle,
-  AlertOctagon,
-  ShieldCheck,
-  Calendar,
-  Plus,
-  Trash2,
-  Search,
-  Package,
-  FileSpreadsheet,
-  RefreshCw,
-  ChevronDown,
-  ChevronRight,
-  Layers,
-  Filter,
-  GripVertical,
-  Settings2,
-} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Calendar, CheckCircle2, FileSpreadsheet, Loader2, Pencil, RefreshCw, Save, Settings2, Ship, Sparkles, Upload, X } from "lucide-react";
+import { toast } from "sonner";
 import { ReglasTraccionPanel } from "../components/ReglasTraccionPanel";
+import { SelectorSemana } from "../components/SelectorSemana";
+import { ImportacionesPanel } from "../components/contenedores/ImportacionesPanel";
+import { RundownContenedores } from "../components/contenedores/RundownContenedores";
+import { ORIGENES_BASE, ORIGENES_EXCLUIDOS, SelectorOrigen } from "../components/contenedores/SelectorOrigen";
+import { AsignacionSemana, TableroSemanal } from "../components/contenedores/TableroSemanal";
+import {
+  DIAS_NOMBRES,
+  DIAS_SEMANA,
+  formatoFechaCorta,
+  hoyIso,
+  lunesActualOSiguiente,
+  semanaIso,
+  sumarDias,
+} from "../components/contenedores/fechas";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "../components/ui/alert-dialog";
+import { Badge } from "../components/ui/badge";
+import { Button } from "../components/ui/button";
+import { Card, CardContent } from "../components/ui/card";
+import { Label } from "../components/ui/label";
+import { Switch } from "../components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui/tabs";
+import { mensajeError } from "../services/api";
 import {
   ContenedorItem,
-  ContenedorPnConversionItem,
-  MaterialRundownFilaOut,
   PlanTraccionDetalleItem,
+  PlanTraccionSemanalInput,
   PlanTraccionSemanalOut,
   ReglaTraccionOrigen,
   SimulacionRundownOut,
   UsoMensualOrigen,
+  VentanaOrigen,
   confirmarPlanSemanal,
+  exportarPlanExcel,
   getContenedoresDisponibles,
-  getConversionesPn,
   getPlanesSemana,
   getReglasTraccion,
-  guardarConversionPn,
   guardarPlanSemanal,
-  importarConversion,
-  importarPackingList,
-  importarShipment,
-  inspectExcelSheets,
+  modificarPlanConfirmado,
   simularPlanSemanal,
   sugerirPlanSemanal,
-  exportarPlanExcel,
 } from "../services/contenedorService";
 
-const DIAS_NOMBRES: Record<number, string> = {
-  1: "Lunes",
-  2: "Martes",
-  3: "Miércoles",
-  4: "Jueves",
-  5: "Viernes",
+const ETIQUETA_PERIODO: Record<ReglaTraccionOrigen["periodo"], string> = {
+  DIARIO: "por día",
+  SEMANAL: "por semana",
+  MENSUAL: "por mes",
 };
 
-const ORIGENES_BASE = ["TH", "JP", "ID", "IN", "CN", "VN", "US"];
-const ORIGENES_EXCLUIDOS = new Set(["AR", "ZA", "BR"]);
-
-function getMondayOfCurrentOrNextWeek(): string {
-  const now = new Date();
-  const day = now.getDay();
-  const diff = day === 0 ? 1 : day === 1 ? 0 : 8 - day;
-  const monday = new Date(now);
-  monday.setDate(now.getDate() + diff);
-  const yyyy = monday.getFullYear();
-  const mm = String(monday.getMonth() + 1).padStart(2, "0");
-  const dd = String(monday.getDate()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd}`;
+function asignacionVacia(): AsignacionSemana {
+  return { 1: [], 2: [], 3: [], 4: [], 5: [] };
 }
 
-function normalizeToMonday(dateStr: string): string {
-  const parts = dateStr.split("-").map(Number);
-  if (parts.length !== 3) return dateStr;
-  const dt = new Date(parts[0], parts[1] - 1, parts[2]);
-  const day = dt.getDay();
-  const diff = day === 0 ? -6 : 1 - day;
-  dt.setDate(dt.getDate() + diff);
-  const yyyy = dt.getFullYear();
-  const mm = String(dt.getMonth() + 1).padStart(2, "0");
-  const dd = String(dt.getDate()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd}`;
+function asignacionDe(detalles: PlanTraccionDetalleItem[]): AsignacionSemana {
+  const nueva = asignacionVacia();
+  [...detalles]
+    .sort((a, b) => a.dia_semana - b.dia_semana || a.orden_dia - b.orden_dia)
+    .forEach((d) => nueva[d.dia_semana]?.push(d.id_contenedor));
+  return nueva;
 }
 
-function getIsoWeekAndYear(dateStr: string): { anio: number; semana: number } {
-  const parts = dateStr.split("-").map(Number);
-  const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
-  const dayNum = dt.getUTCDay() || 7;
-  dt.setUTCDate(dt.getUTCDate() + 4 - dayNum);
-  const yearStart = new Date(Date.UTC(dt.getUTCFullYear(), 0, 1));
-  const weekNo = Math.ceil(((dt.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
-  return { anio: dt.getUTCFullYear(), semana: weekNo };
+function mismaAsignacion(a: AsignacionSemana, b: AsignacionSemana): boolean {
+  return DIAS_SEMANA.every((d) => (a[d] ?? []).join(",") === (b[d] ?? []).join(","));
 }
 
-function addDaysToDateStr(dateStr: string, days: number): string {
-  const parts = dateStr.split("-").map(Number);
-  const dt = new Date(parts[0], parts[1] - 1, parts[2]);
-  dt.setDate(dt.getDate() + days);
-  const yyyy = dt.getFullYear();
-  const mm = String(dt.getMonth() + 1).padStart(2, "0");
-  const dd = String(dt.getDate()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd}`;
-}
-
-function formatDateDdMmYyyy(dateStr: string | null | undefined): string {
-  if (!dateStr) return "";
-  const clean = dateStr.split("T")[0].trim();
-  const parts = clean.split("-");
-  if (parts.length === 3 && parts[0].length === 4) {
-    return `${parts[2]}-${parts[1]}-${parts[0]}`;
-  }
-  return clean;
+interface Conteo {
+  porDia: Record<number, number>;
+  semana: number;
+  porMes: Record<string, number>;
 }
 
 export function ContenedoresPlanificacion() {
-  const [activeTab, setActiveTab] = useState<"planificacion" | "ingesta">("planificacion");
-  const [fechaLunes, setFechaLunes] = useState<string>(() => getMondayOfCurrentOrNextWeek());
+  const [pestana, setPestana] = useState<string>("plan");
+  const [fechaLunes, setFechaLunes] = useState<string>(() => lunesActualOSiguiente());
   const [origenFiltro, setOrigenFiltro] = useState<string>("");
-  const [incluirTransitoPreview, setIncluirTransitoPreview] = useState<boolean>(false);
-  const [vistaRundown, setVistaRundown] = useState<"desglosada" | "compacta">("desglosada");
+  const [incluirTransito, setIncluirTransito] = useState<boolean>(false);
 
   const [contenedores, setContenedores] = useState<ContenedorItem[]>([]);
-  const [asignacion, setAsignacion] = useState<Record<number, number[]>>({
-    1: [],
-    2: [],
-    3: [],
-    4: [],
-    5: [],
-  });
+  const [asignacion, setAsignacion] = useState<AsignacionSemana>(asignacionVacia);
   const [planGuardado, setPlanGuardado] = useState<PlanTraccionSemanalOut | null>(null);
   const [planesSemana, setPlanesSemana] = useState<PlanTraccionSemanalOut[]>([]);
   const [simulacion, setSimulacion] = useState<SimulacionRundownOut | null>(null);
-  const [reglasTraccion, setReglasTraccion] = useState<ReglaTraccionOrigen[]>([]);
+  const [errorSimulacion, setErrorSimulacion] = useState<string | null>(null);
+  const [reglas, setReglas] = useState<ReglaTraccionOrigen[]>([]);
+  const [ventanas, setVentanas] = useState<VentanaOrigen[]>([]);
+  const [ventanaDefault, setVentanaDefault] = useState<number>(365);
   const [usoMensualExterno, setUsoMensualExterno] = useState<UsoMensualOrigen[]>([]);
+  const [origenesVistos, setOrigenesVistos] = useState<string[]>([]);
   const [mostrarReglas, setMostrarReglas] = useState<boolean>(false);
+  const [cambioPendiente, setCambioPendiente] = useState<(() => void) | null>(null);
 
-  const [loading, setLoading] = useState<boolean>(false);
-  const [actionLoading, setActionLoading] = useState<boolean>(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [cargandoPlan, setCargandoPlan] = useState<boolean>(false);
+  const [cargandoPool, setCargandoPool] = useState<boolean>(false);
+  const [simulando, setSimulando] = useState<boolean>(false);
+  const [accion, setAccion] = useState<boolean>(false);
+  const [editandoConfirmado, setEditandoConfirmado] = useState<boolean>(false);
+  const turnoSimulacion = useRef<number>(0);
+  const turnoPlan = useRef<number>(0);
+  const turnoPool = useRef<number>(0);
 
-  const [searchMaterial, setSearchMaterial] = useState<string>("");
-  const [filtroCriticidad, setFiltroCriticidad] = useState<string>("TODOS");
-  const [searchContenedor, setSearchContenedor] = useState<string>("");
-  const [expandedContainerId, setExpandedContainerId] = useState<number | null>(null);
-  const [draggedContainer, setDraggedContainer] = useState<{
-    idContenedor: number;
-    fromDia: number | null;
-  } | null>(null);
-  const [dragOverTarget, setDragOverTarget] = useState<number | "pool" | null>(null);
+  const hoy = useMemo(() => hoyIso(), []);
+  const { anio, semana } = useMemo(() => semanaIso(fechaLunes), [fechaLunes]);
+  const modoTodos = !origenFiltro;
+  const esConfirmado = planGuardado?.estado === "Confirmado";
+  const bloqueado = modoTodos || (esConfirmado && !editandoConfirmado);
+  const cargando = cargandoPlan || cargandoPool;
 
-  const [convFile, setConvFile] = useState<File | null>(null);
-  const [convOrigenSelect, setConvOrigenSelect] = useState<string>("");
-  const [packingFile, setPackingFile] = useState<File | null>(null);
-  const [packingOrigenSelect, setPackingOrigenSelect] = useState<string>("");
-  const [shipmentFile, setShipmentFile] = useState<File | null>(null);
-  const [shipmentSheets, setShipmentSheets] = useState<string[]>([]);
-  const [shipmentOrigenSelect, setShipmentOrigenSelect] = useState<string>("");
-
-  const [conversionesList, setConversionesList] = useState<ContenedorPnConversionItem[]>([]);
-  const [manualPn, setManualPn] = useState<string>("");
-  const [manualMat, setManualMat] = useState<string>("");
-  const [manualSd, setManualSd] = useState<string>("");
-  const [manualOrigen, setManualOrigen] = useState<string>("");
-  const [searchConversion, setSearchConversion] = useState<string>("");
-
-  const { anio, semana } = useMemo(() => getIsoWeekAndYear(fechaLunes), [fechaLunes]);
-
-  const origenesDisponibles = useMemo(() => {
-    const set = new Set<string>(ORIGENES_BASE);
-    for (const c of contenedores) {
-      if (c.origen && !ORIGENES_EXCLUIDOS.has(c.origen)) set.add(c.origen);
-    }
-    for (const conv of conversionesList) {
-      if (conv.origen && !ORIGENES_EXCLUIDOS.has(conv.origen)) set.add(conv.origen);
-    }
-    for (const sh of shipmentSheets) {
-      if (sh && !ORIGENES_EXCLUIDOS.has(sh)) set.add(sh);
-    }
-    return Array.from(set);
-  }, [contenedores, conversionesList, shipmentSheets]);
-
-  const hojasShipmentImportables = useMemo(
-    () => shipmentSheets.filter((s) => !ORIGENES_EXCLUIDOS.has(s.trim().toUpperCase())),
-    [shipmentSheets]
+  const asignacionGuardada = useMemo(
+    () => (modoTodos ? asignacion : asignacionDe(planGuardado?.detalles ?? [])),
+    [modoTodos, asignacion, planGuardado]
   );
+  const sucio = !bloqueado && !mismaAsignacion(asignacion, asignacionGuardada);
 
-  const opcionesOrigenShipment = useMemo(() => {
-    if (shipmentSheets.length > 0) {
-      return shipmentSheets.filter((s) => !ORIGENES_EXCLUIDOS.has(s));
+  const origenes = useMemo(() => {
+    const set = new Set<string>([...ORIGENES_BASE, ...origenesVistos]);
+    reglas.forEach((r) => set.add(r.origen));
+    ventanas.forEach((v) => set.add(v.origen));
+    return Array.from(set).filter((o) => !ORIGENES_EXCLUIDOS.has(o)).sort();
+  }, [origenesVistos, reglas, ventanas]);
+
+  const diasNoLaborables = useMemo(() => new Set(simulacion?.dias_no_laborables ?? []), [simulacion]);
+
+  const temporizadorSimulacion = useRef<number | null>(null);
+  const cancelarSimulacionPendiente = () => {
+    if (temporizadorSimulacion.current !== null) {
+      window.clearTimeout(temporizadorSimulacion.current);
+      temporizadorSimulacion.current = null;
     }
-    return origenesDisponibles;
-  }, [shipmentSheets, origenesDisponibles]);
+  };
 
-  const cargarDatosBase = useCallback(async () => {
-    setLoading(true);
-    setErrorMsg(null);
-    try {
-      const [contList, planes, reglasRes] = await Promise.all([
-        getContenedoresDisponibles(!incluirTransitoPreview, origenFiltro || undefined, anio, semana),
-        getPlanesSemana(anio, semana),
-        getReglasTraccion(fechaLunes),
-      ]);
-      setContenedores(contList);
-      setReglasTraccion(reglasRes.reglas);
-      setUsoMensualExterno(reglasRes.uso_mensual_externo);
-      setPlanesSemana(planes);
-
-      const origenSel = origenFiltro.toUpperCase();
-      const planExistente = origenSel ? planes.find((p) => p.origen === origenSel) ?? null : null;
-      setPlanGuardado(planExistente);
-
-      const detallesVista = origenSel ? planExistente?.detalles ?? [] : planes.flatMap((p) => p.detalles);
-      const nuevaAsignacion: Record<number, number[]> = { 1: [], 2: [], 3: [], 4: [], 5: [] };
-      for (const det of detallesVista) {
-        if (nuevaAsignacion[det.dia_semana]) {
-          nuevaAsignacion[det.dia_semana].push(det.id_contenedor);
-        }
-      }
-      setAsignacion(nuevaAsignacion);
-
-      const simResult = await simularPlanSemanal({
-        fecha_lunes: fechaLunes,
-        asignacion: nuevaAsignacion,
-        origen: origenFiltro || undefined,
-      });
-      setSimulacion(simResult);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Error al cargar datos de planificación");
-    } finally {
-      setLoading(false);
-    }
-  }, [anio, semana, fechaLunes, incluirTransitoPreview, origenFiltro]);
-
-  useEffect(() => {
-    cargarDatosBase();
-  }, [cargarDatosBase]);
-
-  const cargarConversiones = useCallback(async () => {
-    try {
-      const list = await getConversionesPn();
-      setConversionesList(list);
-    } catch {
-      // Silencioso en carga secundaria
-    }
-  }, []);
-
-  useEffect(() => {
-    if (activeTab === "ingesta") {
-      cargarConversiones();
-    }
-  }, [activeTab, cargarConversiones]);
-
-  const ejecutarSimulacion = useCallback(
-    async (asignacionActual: Record<number, number[]>) => {
-      setActionLoading(true);
-      setErrorMsg(null);
+  const simular = useCallback(
+    async (asig: AsignacionSemana) => {
+      cancelarSimulacionPendiente();
+      const turno = ++turnoSimulacion.current;
+      setSimulando(true);
       try {
-        const res = await simularPlanSemanal({
-          fecha_lunes: fechaLunes,
-          asignacion: asignacionActual,
-          origen: origenFiltro || undefined,
-        });
-        setSimulacion(res);
+        const res = await simularPlanSemanal({ fecha_lunes: fechaLunes, asignacion: asig, origen: origenFiltro || undefined });
+        if (turno === turnoSimulacion.current) {
+          setSimulacion(res);
+          setErrorSimulacion(null);
+        }
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : "Error al simular el plan");
+        if (turno === turnoSimulacion.current) {
+          const mensaje = mensajeError(err, "Error al simular el plan");
+          setErrorSimulacion(mensaje);
+          toast.error(mensaje);
+        }
       } finally {
-        setActionLoading(false);
+        if (turno === turnoSimulacion.current) setSimulando(false);
       }
     },
     [fechaLunes, origenFiltro]
   );
 
-  const totalAsignadosSemana = useMemo(() => {
-    return Object.values(asignacion).reduce((acc, list) => acc + list.length, 0);
-  }, [asignacion]);
+  const simularDiferido = useCallback(
+    (asig: AsignacionSemana) => {
+      cancelarSimulacionPendiente();
+      setSimulando(true);
+      temporizadorSimulacion.current = window.setTimeout(() => {
+        temporizadorSimulacion.current = null;
+        simular(asig);
+      }, 300);
+    },
+    [simular]
+  );
 
-  const idsAsignadosSet = useMemo(() => {
-    const s = new Set<number>();
-    Object.values(asignacion).forEach((arr) => arr.forEach((id) => s.add(id)));
-    return s;
-  }, [asignacion]);
+  useEffect(
+    () => cancelarSimulacionPendiente,
+    []
+  );
+
+  const cargarPool = useCallback(async () => {
+    const turno = ++turnoPool.current;
+    setCargandoPool(true);
+    try {
+      const lista = await getContenedoresDisponibles(!incluirTransito, origenFiltro || undefined, anio, semana);
+      if (turno !== turnoPool.current) return;
+      setContenedores(lista);
+      setOrigenesVistos((previos) => {
+        const nuevos = lista.map((c) => c.origen).filter((o): o is string => Boolean(o) && !previos.includes(o as string));
+        return nuevos.length > 0 ? [...previos, ...new Set(nuevos)] : previos;
+      });
+    } catch (err) {
+      if (turno === turnoPool.current) {
+        setContenedores([]);
+        toast.error(mensajeError(err, "Error al cargar los contenedores"));
+      }
+    } finally {
+      if (turno === turnoPool.current) setCargandoPool(false);
+    }
+  }, [incluirTransito, origenFiltro, anio, semana]);
+
+  const cargarPlan = useCallback(async () => {
+    const turno = ++turnoPlan.current;
+    setCargandoPlan(true);
+    setEditandoConfirmado(false);
+    setSimulacion(null);
+    setErrorSimulacion(null);
+    try {
+      const [planes, reglasRes] = await Promise.all([getPlanesSemana(anio, semana), getReglasTraccion(fechaLunes)]);
+      if (turno !== turnoPlan.current) return;
+      setPlanesSemana(planes);
+      setReglas(reglasRes.reglas);
+      setVentanas(reglasRes.ventanas);
+      setVentanaDefault(reglasRes.ventana_dias_default);
+      setUsoMensualExterno(reglasRes.uso_mensual_externo);
+      const origenSel = origenFiltro.toUpperCase();
+      const plan = origenSel ? planes.find((p) => p.origen === origenSel) ?? null : null;
+      setPlanGuardado(plan);
+      const yaConfirmados = (origenSel ? (plan ? [plan] : []) : planes).flatMap((p) => p.contenedores_ya_confirmados ?? []);
+      if (yaConfirmados.length > 0) {
+        toast.warning(
+          `${yaConfirmados.length} contenedor(es) de este borrador ya están confirmados en otra semana y se sacaron del tablero: ${yaConfirmados
+            .slice(0, 8)
+            .join(", ")}${yaConfirmados.length > 8 ? "…" : ""}. Confirmá el plan para actualizarlo.`,
+          { duration: 10000 }
+        );
+      }
+      const nueva = asignacionDe(origenSel ? plan?.detalles ?? [] : planes.flatMap((p) => p.detalles));
+      setAsignacion(nueva);
+      await simular(nueva);
+    } catch (err) {
+      if (turno === turnoPlan.current) {
+        setPlanesSemana([]);
+        setPlanGuardado(null);
+        setAsignacion(asignacionVacia());
+        setErrorSimulacion(mensajeError(err, "Error al cargar la planificación"));
+        toast.error(mensajeError(err, "Error al cargar la planificación"));
+      }
+    } finally {
+      if (turno === turnoPlan.current) setCargandoPlan(false);
+    }
+  }, [anio, semana, fechaLunes, origenFiltro, simular]);
+
+  useEffect(() => {
+    cargarPlan();
+  }, [cargarPlan]);
+
+  useEffect(() => {
+    cargarPool();
+  }, [cargarPool]);
+
+  const pedirCambio = (cambio: () => void) => {
+    if (accion) {
+      toast.info("Esperá a que termine la acción en curso antes de cambiar de semana u origen.");
+      return;
+    }
+    if (sucio) setCambioPendiente(() => cambio);
+    else cambio();
+  };
 
   const contenedoresPorId = useMemo(() => {
-    const map = new Map<number, ContenedorItem>();
-    for (const c of contenedores) {
-      map.set(c.id_contenedor, c);
-    }
+    const mapa = new Map<number, ContenedorItem>();
+    contenedores.forEach((c) => mapa.set(c.id_contenedor, c));
     if (simulacion) {
-      Object.values(simulacion.asignacion_por_dia).forEach((arr) => {
-        arr.forEach((c) => map.set(c.id_contenedor, c));
-      });
+      Object.values(simulacion.asignacion_por_dia).forEach((lista) =>
+        lista.forEach((c) => {
+          if (!mapa.has(c.id_contenedor)) mapa.set(c.id_contenedor, c);
+        })
+      );
     }
-    return map;
+    return mapa;
   }, [contenedores, simulacion]);
 
   const origenPorId = useMemo(() => {
-    const map = new Map<number, string>();
-    for (const plan of planesSemana) {
-      for (const det of plan.detalles) {
-        if (det.origen) map.set(det.id_contenedor, det.origen.toUpperCase());
-      }
-    }
+    const mapa = new Map<number, string>();
+    planesSemana.forEach((p) => p.detalles.forEach((d) => d.origen && mapa.set(d.id_contenedor, d.origen.toUpperCase())));
     contenedoresPorId.forEach((c, id) => {
-      if (c.origen) map.set(id, c.origen.toUpperCase());
+      if (c.origen) mapa.set(id, c.origen.toUpperCase());
     });
-    return map;
+    return mapa;
   }, [planesSemana, contenedoresPorId]);
 
   const topesPorOrigen = useMemo(() => {
-    const map = new Map<string, Partial<Record<ReglaTraccionOrigen["periodo"], number>>>();
-    for (const r of reglasTraccion) {
-      const actual = map.get(r.origen) || {};
-      actual[r.periodo] = r.cantidad_max;
-      map.set(r.origen, actual);
-    }
-    return map;
-  }, [reglasTraccion]);
+    const mapa = new Map<string, Partial<Record<ReglaTraccionOrigen["periodo"], number>>>();
+    reglas.forEach((r) => mapa.set(r.origen, { ...(mapa.get(r.origen) ?? {}), [r.periodo]: r.cantidad_max }));
+    return mapa;
+  }, [reglas]);
 
-  const validarCupo = useCallback(
-    (idContenedor: number, dia: number, base: Record<number, number[]>): string | null => {
-      const origen = origenPorId.get(idContenedor);
-      if (!origen) return null;
-      const topes = topesPorOrigen.get(origen);
-      if (!topes) return null;
+  const mesPorDia = useMemo(
+    () => Object.fromEntries(DIAS_SEMANA.map((d) => [d, sumarDias(fechaLunes, d - 1).slice(0, 7)])) as Record<number, string>,
+    [fechaLunes]
+  );
 
-      const mesDe = (d: number) => addDaysToDateStr(fechaLunes, d - 1).slice(0, 7);
-      const mesObjetivo = mesDe(dia);
-      let enDia = 0;
-      let enSemana = 0;
-      let enMes = 0;
-      for (let d = 1; d <= 5; d++) {
-        for (const id of base[d] || []) {
-          if (id === idContenedor) continue;
-          if (origenPorId.get(id) !== origen) continue;
-          enSemana += 1;
-          if (d === dia) enDia += 1;
-          if (mesDe(d) === mesObjetivo) enMes += 1;
-        }
+  const conteoPorOrigen = useMemo(() => {
+    const mapa = new Map<string, Conteo>();
+    DIAS_SEMANA.forEach((d) => {
+      (asignacion[d] ?? []).forEach((id) => {
+        const origen = origenPorId.get(id);
+        if (!origen) return;
+        const conteo = mapa.get(origen) ?? { porDia: {}, semana: 0, porMes: {} };
+        conteo.porDia[d] = (conteo.porDia[d] ?? 0) + 1;
+        conteo.semana += 1;
+        conteo.porMes[mesPorDia[d]] = (conteo.porMes[mesPorDia[d]] ?? 0) + 1;
+        mapa.set(origen, conteo);
+      });
+    });
+    return mapa;
+  }, [asignacion, origenPorId, mesPorDia]);
+
+  const diaDe = useMemo(() => {
+    const mapa = new Map<number, number>();
+    DIAS_SEMANA.forEach((d) => (asignacion[d] ?? []).forEach((id) => mapa.set(id, d)));
+    return mapa;
+  }, [asignacion]);
+
+  const motivoRechazo = useCallback(
+    (idContenedor: number, dia: number): string | null => {
+      const fechaDia = sumarDias(fechaLunes, dia - 1);
+      const nombreDia = `${DIAS_NOMBRES[dia].toLowerCase()} ${formatoFechaCorta(fechaDia)}`;
+      if (diasNoLaborables.has(fechaDia)) return `El ${nombreDia} no es día laborable.`;
+      const cont = contenedoresPorId.get(idContenedor);
+      if (cont?.sin_eta) return `${cont.numero_contenedor} no tiene ETA en el V-T Shipment.`;
+      if (cont?.disponible_desde && cont.disponible_desde > fechaDia) {
+        return `${cont.numero_contenedor} llega el ${formatoFechaCorta(cont.disponible_desde)}: no se puede traccionar el ${nombreDia}.`;
       }
-      const [anioMes, numMes] = mesObjetivo.split("-").map(Number);
-      enMes +=
-        usoMensualExterno.find((u) => u.origen === origen && u.anio === anioMes && u.mes === numMes)?.cantidad ?? 0;
+      const origen = origenPorId.get(idContenedor);
+      const topes = origen ? topesPorOrigen.get(origen) : undefined;
+      if (!origen || !topes) return null;
+
+      const conteo = conteoPorOrigen.get(origen) ?? { porDia: {}, semana: 0, porMes: {} };
+      const diaActual = diaDe.get(idContenedor);
+      const propio = diaActual !== undefined ? 1 : 0;
+      const enDia = (conteo.porDia[dia] ?? 0) - (diaActual === dia ? 1 : 0);
+      const enSemana = conteo.semana - propio;
+      const mes = mesPorDia[dia];
+      const [anioMes, numMes] = mes.split("-").map(Number);
+      const enMes =
+        (conteo.porMes[mes] ?? 0) -
+        (diaActual !== undefined && mesPorDia[diaActual] === mes ? 1 : 0) +
+        (usoMensualExterno.find((u) => u.origen === origen && u.anio === anioMes && u.mes === numMes)?.cantidad ?? 0);
 
       if (topes.DIARIO !== undefined && enDia >= topes.DIARIO) {
-        return `${origen}: el ${DIAS_NOMBRES[dia]} ya tiene el tope diario de ${topes.DIARIO} contenedores.`;
+        return `${origen}: el ${nombreDia} ya tiene el tope diario de ${topes.DIARIO} contenedores.`;
       }
       if (topes.SEMANAL !== undefined && enSemana >= topes.SEMANAL) {
         return `${origen}: ya se alcanzó el tope semanal de ${topes.SEMANAL} contenedores.`;
@@ -355,1653 +353,393 @@ export function ContenedoresPlanificacion() {
       }
       return null;
     },
-    [origenPorId, topesPorOrigen, usoMensualExterno, fechaLunes]
+    [fechaLunes, diasNoLaborables, contenedoresPorId, origenPorId, topesPorOrigen, conteoPorOrigen, diaDe, mesPorDia, usoMensualExterno]
   );
 
-  const resumenReglas = useMemo(() => {
-    if (reglasTraccion.length === 0) return "sin topes por origen";
-    const etiqueta: Record<ReglaTraccionOrigen["periodo"], string> = {
-      DIARIO: "por día",
-      SEMANAL: "por semana",
-      MENSUAL: "por mes",
-    };
-    return reglasTraccion.map((r) => `${r.origen} ${r.cantidad_max} ${etiqueta[r.periodo]}`).join(" · ");
-  }, [reglasTraccion]);
+  const mover = useCallback(
+    (idContenedor: number, desde: number | null, hacia: number | null) => {
+      if (bloqueado) return;
+      if (hacia !== null) {
+        const motivo = motivoRechazo(idContenedor, hacia);
+        if (motivo) {
+          toast.error(motivo);
+          return;
+        }
+      }
+      const nueva: AsignacionSemana = { ...asignacion };
+      if (desde !== null) nueva[desde] = (nueva[desde] ?? []).filter((id) => id !== idContenedor);
+      if (hacia !== null) {
+        if (Object.values(nueva).some((lista) => lista.includes(idContenedor))) return;
+        nueva[hacia] = [...(nueva[hacia] ?? []), idContenedor];
+      }
+      setAsignacion(nueva);
+      simularDiferido(nueva);
+    },
+    [bloqueado, motivoRechazo, asignacion, simularDiferido]
+  );
 
-  const modoTodos = !origenFiltro;
-  const isConfirmado = modoTodos || planGuardado?.estado === "Confirmado";
+  const totalAsignados = useMemo(() => Object.values(asignacion).reduce((acc, l) => acc + l.length, 0), [asignacion]);
 
-  const handleAgregarContenedorDia = async (dia: number, idContenedor: number) => {
-    if (isConfirmado) return;
-    const actualDia = asignacion[dia] || [];
-    if (idsAsignadosSet.has(idContenedor)) {
-      return;
-    }
-    const motivo = validarCupo(idContenedor, dia, asignacion);
-    if (motivo) {
-      setErrorMsg(motivo);
-      return;
-    }
+  const resumenReglas = useMemo(
+    () =>
+      reglas.length === 0
+        ? "sin topes por origen"
+        : reglas.map((r) => `${r.origen} ${r.cantidad_max} ${ETIQUETA_PERIODO[r.periodo]}`).join(" · "),
+    [reglas]
+  );
 
-    const nueva = {
-      ...asignacion,
-      [dia]: [...actualDia, idContenedor],
-    };
-    setAsignacion(nueva);
-    await ejecutarSimulacion(nueva);
-  };
-
-  const handleQuitarContenedorDia = async (dia: number, idContenedor: number) => {
-    if (isConfirmado) return;
-    const nueva = {
-      ...asignacion,
-      [dia]: (asignacion[dia] || []).filter((id) => id !== idContenedor),
-    };
-    setAsignacion(nueva);
-    await ejecutarSimulacion(nueva);
-  };
-
-  const handleDragStartContenedor = (
-    e: React.DragEvent,
-    idContenedor: number,
-    fromDia: number | null
-  ) => {
-    if (isConfirmado) {
-      e.preventDefault();
-      return;
-    }
-    setDraggedContainer({ idContenedor, fromDia });
-    e.dataTransfer.effectAllowed = "move";
-    e.dataTransfer.setData("text/plain", String(idContenedor));
-  };
-
-  const handleDragEndContenedor = () => {
-    setDraggedContainer(null);
-    setDragOverTarget(null);
-  };
-
-  const handleDropOnDia = async (e: React.DragEvent, targetDia: number) => {
-    e.preventDefault();
-    setDragOverTarget(null);
-    if (isConfirmado || !draggedContainer) return;
-
-    const { idContenedor, fromDia } = draggedContainer;
-    setDraggedContainer(null);
-
-    if (fromDia === targetDia) return;
-
-    const actualTarget = asignacion[targetDia] || [];
-    if (actualTarget.includes(idContenedor)) return;
-
-    const motivo = validarCupo(idContenedor, targetDia, asignacion);
-    if (motivo) {
-      setErrorMsg(motivo);
-      return;
-    }
-
-    const nueva: Record<number, number[]> = { ...asignacion };
-    if (fromDia !== null) {
-      nueva[fromDia] = (nueva[fromDia] || []).filter((id) => id !== idContenedor);
-    }
-    nueva[targetDia] = [...(nueva[targetDia] || []), idContenedor];
-
-    setAsignacion(nueva);
-    await ejecutarSimulacion(nueva);
-  };
-
-  const handleDropOnPool = async (e: React.DragEvent) => {
-    e.preventDefault();
-    setDragOverTarget(null);
-    if (isConfirmado || !draggedContainer) return;
-
-    const { idContenedor, fromDia } = draggedContainer;
-    setDraggedContainer(null);
-
-    if (fromDia === null) return;
-    await handleQuitarContenedorDia(fromDia, idContenedor);
-  };
-
-  const handleSugerenciaAutomatica = async () => {
-    if (isConfirmado) return;
-    setActionLoading(true);
-    setErrorMsg(null);
-    setSuccessMsg(null);
+  const ejecutar = async (tarea: () => Promise<void>) => {
+    setAccion(true);
     try {
-      const sim = await sugerirPlanSemanal({
-        fecha_lunes: fechaLunes,
-        origen: origenFiltro || undefined,
-        arribados_only: !incluirTransitoPreview,
-      });
-      setSimulacion(sim);
-
-      const nuevaAsignacion: Record<number, number[]> = { 1: [], 2: [], 3: [], 4: [], 5: [] };
-      for (let d = 1; d <= 5; d++) {
-        const contsDia = sim.asignacion_por_dia[String(d)] || [];
-        nuevaAsignacion[d] = contsDia.map((c) => c.id_contenedor);
-      }
-      setAsignacion(nuevaAsignacion);
-      if (sim.total_contenedores_asignados === 0 && !incluirTransitoPreview) {
-        setErrorMsg(
-          "No hay contenedores arribados con packing list para sugerir. Activá el Modo Preview para incluir los que están en tránsito."
-        );
-      } else {
-        setSuccessMsg(
-          `Sugerencia calculada: ${sim.total_contenedores_asignados} contenedores asignados priorizando piezas en Alerta/Crítica.`
-        );
-      }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Error al generar sugerencia");
+      await tarea();
     } finally {
-      setActionLoading(false);
+      setAccion(false);
     }
   };
 
-  const persistirBorrador = async (): Promise<PlanTraccionSemanalOut> => {
-    const detalles: PlanTraccionDetalleItem[] = [];
-    for (let d = 1; d <= 5; d++) {
-      const ids = asignacion[d] || [];
-      const fechaDia = addDaysToDateStr(fechaLunes, d - 1);
-      ids.forEach((idCont, idx) => {
-        detalles.push({
-          id_contenedor: idCont,
-          fecha_asignada: fechaDia,
-          dia_semana: d,
-          orden_dia: idx + 1,
+  const sugerir = () =>
+    ejecutar(async () => {
+      const turno = turnoPlan.current;
+      try {
+        const sim = await sugerirPlanSemanal({
+          fecha_lunes: fechaLunes,
+          origen: origenFiltro || undefined,
+          arribados_only: !incluirTransito,
         });
-      });
-    }
+        if (turno !== turnoPlan.current) return;
+        cancelarSimulacionPendiente();
+        turnoSimulacion.current += 1;
+        setSimulando(false);
+        setSimulacion(sim);
+        setErrorSimulacion(null);
+        const nueva = asignacionVacia();
+        DIAS_SEMANA.forEach((d) => {
+          nueva[d] = (sim.asignacion_por_dia[String(d)] ?? []).map((c) => c.id_contenedor);
+        });
+        setAsignacion(nueva);
+        if (sim.total_contenedores_asignados === 0) {
+          toast.warning("No hay contenedores que cubran piezas en riesgo esta semana.");
+        } else {
+          toast.success(
+            `Sugerencia: ${sim.total_contenedores_asignados} contenedores, priorizando piezas en riesgo y los que llegaron primero.`
+          );
+        }
+      } catch (err) {
+        toast.error(mensajeError(err, "Error al generar la sugerencia"));
+      }
+    });
 
-    const guardado = await guardarPlanSemanal({
+  const persistir = async (
+    enviar: (plan: PlanTraccionSemanalInput) => Promise<PlanTraccionSemanalOut> = guardarPlanSemanal
+  ): Promise<PlanTraccionSemanalOut> => {
+    const detalles: PlanTraccionDetalleItem[] = DIAS_SEMANA.flatMap((d) =>
+      (asignacion[d] ?? []).map((id, idx) => ({
+        id_contenedor: id,
+        numero_contenedor: contenedoresPorId.get(id)?.numero_contenedor ?? null,
+        fecha_asignada: sumarDias(fechaLunes, d - 1),
+        dia_semana: d,
+        orden_dia: idx + 1,
+      }))
+    );
+    const guardado = await enviar({
       anio,
       semana,
       origen: origenFiltro.toUpperCase(),
       fecha_inicio_semana: fechaLunes,
-      fecha_fin_semana: addDaysToDateStr(fechaLunes, 4),
+      fecha_fin_semana: sumarDias(fechaLunes, 4),
       detalles,
     });
     setPlanGuardado(guardado);
+    setPlanesSemana((planes) => [...planes.filter((p) => p.id_plan !== guardado.id_plan), guardado]);
     return guardado;
   };
 
-  const handleGuardarBorrador = async () => {
-    if (isConfirmado) return;
-    setActionLoading(true);
-    setErrorMsg(null);
-    setSuccessMsg(null);
-    try {
-      await persistirBorrador();
-      setSuccessMsg(`Plan semanal ${semana}/${anio} guardado en estado Borrador.`);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Error al guardar el borrador");
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const handleConfirmarPlan = async () => {
-    if (!planGuardado || planGuardado.estado === "Confirmado") return;
-    setActionLoading(true);
-    setErrorMsg(null);
-    setSuccessMsg(null);
-    try {
-      const guardado = await persistirBorrador();
-      const res = await confirmarPlanSemanal(guardado.id_plan);
-      setSuccessMsg(res.mensaje);
-      await cargarDatosBase();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Error al confirmar el plan");
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const handleShipmentFileChange = async (file: File | null) => {
-    setShipmentFile(file);
-    setShipmentSheets([]);
-    setShipmentOrigenSelect("");
-    if (!file) return;
-    if (file.name.toLowerCase().endsWith(".xlsx")) {
+  const guardarCambiosConfirmado = () =>
+    ejecutar(async () => {
       try {
-        const sheets = await inspectExcelSheets(file);
-        setShipmentSheets(sheets);
+        await persistir(modificarPlanConfirmado);
+        setEditandoConfirmado(false);
+        toast.success(`Plan confirmado ${origenFiltro} semana ${semana}/${anio} modificado.`);
+        cargarPool();
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : "No se pudieron leer las hojas del Excel");
+        toast.error(mensajeError(err, "Error al modificar el plan confirmado"));
       }
-    }
-  };
-
-  const handleUploadConversion = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!convFile) return;
-    setActionLoading(true);
-    setErrorMsg(null);
-    setSuccessMsg(null);
-    try {
-      const res = await importarConversion(convFile, convOrigenSelect || undefined);
-      setSuccessMsg(res.mensaje);
-      setConvFile(null);
-      await cargarConversiones();
-      await cargarDatosBase();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Error al importar conversión");
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const handleExportarExcel = async () => {
-    if (modoTodos ? planesSemana.length === 0 : !planGuardado) return;
-    setActionLoading(true);
-    setErrorMsg(null);
-    setSuccessMsg(null);
-    try {
-      await exportarPlanExcel(anio, semana, origenFiltro || undefined);
-      setSuccessMsg(
-        `Plan ${origenFiltro || "de todos los orígenes"} semana ${semana}/${anio} exportado a Excel.`
-      );
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Error al exportar a Excel");
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const handleUploadPacking = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!packingFile) return;
-    setActionLoading(true);
-    setErrorMsg(null);
-    setSuccessMsg(null);
-    try {
-      const res = await importarPackingList(packingFile, packingOrigenSelect || undefined);
-      setSuccessMsg(res.mensaje);
-      setPackingFile(null);
-      await cargarDatosBase();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Error al importar Packing List");
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const handleUploadShipment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!shipmentFile) return;
-    if (hojasShipmentImportables.length === 0 && !shipmentOrigenSelect) {
-      setErrorMsg("Por favor selecciona el origen antes de importar el archivo V-T Shipment.");
-      return;
-    }
-    setActionLoading(true);
-    setErrorMsg(null);
-    setSuccessMsg(null);
-    try {
-      const res =
-        hojasShipmentImportables.length > 0
-          ? await importarShipment(shipmentFile, undefined, undefined, hojasShipmentImportables)
-          : await importarShipment(shipmentFile, undefined, shipmentOrigenSelect);
-      setSuccessMsg(res.mensaje);
-      setShipmentFile(null);
-      setShipmentSheets([]);
-      setShipmentOrigenSelect("");
-      await cargarDatosBase();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Error al importar V-T Shipment");
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const handleGuardarRelacionManual = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!manualPn.trim()) return;
-    setActionLoading(true);
-    setErrorMsg(null);
-    setSuccessMsg(null);
-    try {
-      await guardarConversionPn({
-        pn_factura: manualPn.trim(),
-        id_material: manualMat.trim() || null,
-        sd: manualSd.trim() || null,
-        origen: manualOrigen.trim() || null,
-        activo: true,
-      });
-      setSuccessMsg(`Relación para ${manualPn.trim()} guardada correctamente.`);
-      setManualPn("");
-      setManualMat("");
-      setManualSd("");
-      setManualOrigen("");
-      await cargarConversiones();
-      await cargarDatosBase();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Error al guardar relación manual");
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const filasFiltradas = useMemo(() => {
-    if (!simulacion) return [];
-    const term = searchMaterial.trim().toLowerCase();
-    return simulacion.filas.filter((f: MaterialRundownFilaOut) => {
-      if (
-        term &&
-        !f.id_material.toLowerCase().includes(term) &&
-        !f.nombre_material.toLowerCase().includes(term)
-      ) {
-        return false;
-      }
-      if (filtroCriticidad === "QUIEBRE") {
-        return f.quiebre_inevitable || f.dias.some((d) => d.criticidad === "QUIEBRE");
-      }
-      if (filtroCriticidad === "ALERTA") {
-        return f.dias.some((d) => d.criticidad === "ALERTA" || d.criticidad === "QUIEBRE");
-      }
-      if (filtroCriticidad === "CRITICA") {
-        return f.dias.some((d) => d.criticidad === "CRITICA");
-      }
-      if (filtroCriticidad === "RESCATADAS") {
-        return f.rescatada;
-      }
-      return true;
     });
-  }, [simulacion, searchMaterial, filtroCriticidad]);
 
-  const contenedoresDisponiblesFiltrados = useMemo(() => {
-    const term = searchContenedor.trim().toLowerCase();
-    return contenedores.filter((c) => {
-      if (!term) return true;
-      const matchCont = c.numero_contenedor.toLowerCase().includes(term);
-      const matchFac = (c.numero_factura || "").toLowerCase().includes(term);
-      const matchMat = c.detalles.some(
-        (d) =>
-          d.pn_factura.toLowerCase().includes(term) ||
-          (d.id_material || "").toLowerCase().includes(term)
-      );
-      return matchCont || matchFac || matchMat;
+  const cancelarEdicionConfirmado = () => {
+    const original = asignacionDe(planGuardado?.detalles ?? []);
+    setEditandoConfirmado(false);
+    setAsignacion(original);
+    simular(original);
+  };
+
+  const confirmar = () =>
+    ejecutar(async () => {
+      try {
+        const guardado = await persistir();
+        const res = await confirmarPlanSemanal(guardado.id_plan);
+        toast.success(res.mensaje);
+        await Promise.all([cargarPlan(), cargarPool()]);
+      } catch (err) {
+        toast.error(mensajeError(err, "Error al confirmar el plan"));
+      }
     });
-  }, [contenedores, searchContenedor]);
 
-  const conversionesFiltradas = useMemo(() => {
-    const term = searchConversion.trim().toLowerCase();
-    if (!term) return conversionesList.slice(0, 100);
-    return conversionesList
-      .filter(
-        (c) =>
-          c.pn_factura.toLowerCase().includes(term) ||
-          (c.id_material || "").toLowerCase().includes(term) ||
-          (c.origen || "").toLowerCase().includes(term) ||
-          (c.sd || "").toLowerCase().includes(term)
-      )
-      .slice(0, 100);
-  }, [conversionesList, searchConversion]);
+  const exportar = () =>
+    ejecutar(async () => {
+      try {
+        await exportarPlanExcel(anio, semana, origenFiltro || undefined);
+        toast.success(`Plan ${origenFiltro || "de todos los orígenes"} semana ${semana}/${anio} exportado.`);
+      } catch (err) {
+        toast.error(mensajeError(err, "Error al exportar a Excel"));
+      }
+    });
+
+  const alImportar = useCallback(() => {
+    cargarPool();
+    simular(asignacion);
+  }, [cargarPool, simular, asignacion]);
+
+  const puedeExportar = modoTodos ? planesSemana.length > 0 : planGuardado !== null;
+  const ocupado = cargando || accion;
 
   return (
-    <div className="p-4 lg:p-6 max-w-[1680px] mx-auto space-y-6">
-      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 bg-white p-5 rounded-xl border border-slate-200 shadow-sm">
-        <div className="flex items-center gap-3.5">
-          <div className="w-11 h-11 rounded-xl bg-slate-900 text-white flex items-center justify-center flex-shrink-0">
+    <div className="p-4 sm:p-6 max-w-[1680px] mx-auto space-y-6">
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+        <div className="flex items-center gap-2.5">
+          <div className="p-2 bg-blue-100 text-blue-700 rounded-lg">
             <Ship className="w-6 h-6" />
           </div>
           <div>
-            <div className="flex items-center gap-2.5">
-              <h1 className="text-xl font-bold text-slate-900">Contenedores en Planificación</h1>
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-2xl font-bold tracking-tight text-slate-900">Planificación de Contenedores</h1>
               {modoTodos ? (
-                <span className="px-2.5 py-0.5 text-xs font-medium rounded-full bg-slate-100 text-slate-600">
+                <Badge variant="outline" className="text-[11px] font-medium">
                   {planesSemana.length > 0
                     ? planesSemana.map((p) => `${p.origen ?? "S/O"}: ${p.estado}`).join(" · ")
                     : "Sin planes guardados"}
-                </span>
+                </Badge>
               ) : planGuardado ? (
-                <span
-                  className={`px-2.5 py-0.5 text-xs font-semibold rounded-full ${
+                <Badge
+                  className={
                     planGuardado.estado === "Confirmado"
-                      ? "bg-emerald-100 text-emerald-800 border border-emerald-300"
-                      : "bg-amber-100 text-amber-800 border border-amber-300"
-                  }`}
+                      ? "bg-emerald-100 text-emerald-800 border-emerald-300 text-[11px]"
+                      : "bg-amber-100 text-amber-800 border-amber-300 text-[11px]"
+                  }
                 >
                   {planGuardado.estado}
-                </span>
+                  {esConfirmado && editandoConfirmado ? " · modificando" : ""}
+                </Badge>
               ) : (
-                <span className="px-2.5 py-0.5 text-xs font-medium rounded-full bg-slate-100 text-slate-600">
-                  Simulación activa
-                </span>
+                <Badge variant="outline" className="text-[11px] font-medium">
+                  Sin guardar
+                </Badge>
+              )}
+              {sucio && (
+                <Badge className="bg-orange-100 text-orange-800 border-orange-300 text-[11px]">Cambios sin guardar</Badge>
               )}
             </div>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Secuenciamiento semanal de tracción a planta ({resumenReglas}) y proyección viva de DOH
+            <p className="text-xs sm:text-sm text-slate-500">
+              Tracción semanal de contenedores a planta ({resumenReglas}) y su efecto en la cobertura de cada pieza
             </p>
           </div>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="flex bg-slate-100 p-1 rounded-lg border border-slate-200">
-            <button
-              type="button"
-              onClick={() => setActiveTab("planificacion")}
-              className={`px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors ${
-                activeTab === "planificacion"
-                  ? "bg-white text-slate-900 shadow-sm"
-                  : "text-slate-600 hover:text-slate-900"
-              }`}
-            >
-              Matriz &amp; Rundown
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab("ingesta")}
-              className={`px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors flex items-center gap-1.5 ${
-                activeTab === "ingesta"
-                  ? "bg-white text-slate-900 shadow-sm"
-                  : "text-slate-600 hover:text-slate-900"
-              }`}
-            >
-              <Upload className="w-3.5 h-3.5" />
-              Importar Archivos &amp; Relaciones
-            </button>
-          </div>
-
-          <button
-            type="button"
-            disabled={(modoTodos ? planesSemana.length === 0 : !planGuardado) || actionLoading || loading}
-            onClick={handleExportarExcel}
-            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shadow-sm"
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            className="text-xs h-9 gap-1.5 border-slate-300"
+            onClick={() =>
+              pedirCambio(() => {
+                cargarPlan();
+                cargarPool();
+              })
+            }
+            disabled={cargando}
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${cargando ? "animate-spin" : ""}`} />
+            Actualizar
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            className="text-xs h-9 gap-1.5 border-emerald-200 text-emerald-700 hover:bg-emerald-50"
+            onClick={exportar}
+            disabled={!puedeExportar || ocupado}
             title={
-              planGuardado
-                ? `Descargar Plan de Tracción a Excel (Semana ${semana}/${anio})`
-                : "Se requiere un plan semanal guardado para exportar"
+              sucio
+                ? "Se exporta el plan guardado: guardá los cambios antes de exportar"
+                : puedeExportar
+                  ? `Exportar plan semana ${semana}/${anio}`
+                  : "Guardá un plan para exportarlo"
             }
           >
-            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
+            <FileSpreadsheet className="w-3.5 h-3.5" />
             Exportar Excel
-          </button>
+          </Button>
         </div>
       </div>
 
-      {errorMsg && (
-        <div className="bg-rose-50 border border-rose-200 text-rose-800 px-4 py-3 rounded-xl text-xs font-medium flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <AlertOctagon className="w-4 h-4 text-rose-600 flex-shrink-0" />
-            <span>{errorMsg}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setErrorMsg(null)}
-            className="text-rose-500 hover:text-rose-800 font-bold ml-4"
-          >
-            ✕
-          </button>
-        </div>
-      )}
+      <Tabs value={pestana} onValueChange={setPestana} className="space-y-4">
+        <TabsList className="bg-slate-100 p-1 border border-slate-200">
+          <TabsTrigger value="plan" className="text-xs gap-1.5">
+            <Calendar className="w-3.5 h-3.5" />
+            Plan semanal
+          </TabsTrigger>
+          <TabsTrigger value="importar" className="text-xs gap-1.5">
+            <Upload className="w-3.5 h-3.5" />
+            Importar archivos
+          </TabsTrigger>
+        </TabsList>
 
-      {successMsg && (
-        <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 px-4 py-3 rounded-xl text-xs font-medium flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
-            <span>{successMsg}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setSuccessMsg(null)}
-            className="text-emerald-500 hover:text-emerald-800 font-bold ml-4"
-          >
-            ✕
-          </button>
-        </div>
-      )}
+        <TabsContent value="importar" forceMount className="data-[state=inactive]:hidden">
+          <ImportacionesPanel origenes={origenes} onImportado={alImportar} />
+        </TabsContent>
 
-      {mostrarReglas && (
-        <ReglasTraccionPanel
-          reglas={reglasTraccion}
-          origenes={origenesDisponibles}
-          onGuardado={(nuevas) => {
-            setReglasTraccion(nuevas);
-            setMostrarReglas(false);
-            setSuccessMsg("Reglas de tracción por origen guardadas.");
-          }}
-          onCerrar={() => setMostrarReglas(false)}
-        />
-      )}
-
-      {activeTab === "ingesta" ? (
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-            <form
-              onSubmit={handleUploadConversion}
-              className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-between space-y-4"
-            >
-              <div className="space-y-3.5">
-                <div className="flex items-center gap-2.5">
-                  <div className="p-2 rounded-lg bg-indigo-50 text-indigo-600">
-                    <FileSpreadsheet className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <h3 className="text-sm font-bold text-slate-900">1. Wise Part Number</h3>
-                    <p className="text-[11px] text-slate-500">Tabla de conversión PN Factura → 12 dígitos BOM y SD</p>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Origen
-                  </label>
-                  <select
-                    value={convOrigenSelect}
-                    onChange={(e) => setConvOrigenSelect(e.target.value)}
-                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-slate-900"
-                  >
-                    <option value="">Seleccionar origen...</option>
-                    {origenesDisponibles.map((orig) => (
-                      <option key={orig} value={orig}>
-                        {orig}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Archivo CSV / Excel</label>
-                  <input
-                    type="file"
-                    accept=".csv,.xlsx"
-                    onChange={(e) => setConvFile(e.target.files?.[0] || null)}
-                    className="w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-slate-100 file:text-slate-800 hover:file:bg-slate-200"
-                  />
-                </div>
-              </div>
-
-              <button
-                type="submit"
-                disabled={!convFile || actionLoading}
-                className="w-full py-2 px-4 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 disabled:opacity-50 transition-colors"
-              >
-                Importar Tabla de Conversión
-              </button>
-            </form>
-
-            <form
-              onSubmit={handleUploadPacking}
-              className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-between space-y-4"
-            >
-              <div className="space-y-3.5">
-                <div className="flex items-center gap-2.5">
-                  <div className="p-2 rounded-lg bg-amber-50 text-amber-600">
-                    <Package className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <h3 className="text-sm font-bold text-slate-900">2. Contenedores Factura / Inbound Plan</h3>
-                    <p className="text-[11px] text-slate-500">IMPORT INBOUND PLAN DATA o Matriz de Contenedores × PN</p>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Origen (opcional si viene en el archivo)
-                  </label>
-                  <select
-                    value={packingOrigenSelect}
-                    onChange={(e) => setPackingOrigenSelect(e.target.value)}
-                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-slate-900"
-                  >
-                    <option value="">Detectar automáticamente o seleccionar...</option>
-                    {origenesDisponibles.map((orig) => (
-                      <option key={orig} value={orig}>
-                        {orig}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Archivo CSV / Excel</label>
-                  <input
-                    type="file"
-                    accept=".csv,.xlsx"
-                    onChange={(e) => setPackingFile(e.target.files?.[0] || null)}
-                    className="w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-slate-100 file:text-slate-800 hover:file:bg-slate-200"
-                  />
-                </div>
-              </div>
-
-              <button
-                type="submit"
-                disabled={!packingFile || actionLoading}
-                className="w-full py-2 px-4 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 disabled:opacity-50 transition-colors"
-              >
-                Importar Contenido de Contenedores
-              </button>
-            </form>
-
-            <form
-              onSubmit={handleUploadShipment}
-              className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-between space-y-4"
-            >
-              <div className="space-y-3.5">
-                <div className="flex items-center gap-2.5">
-                  <div className="p-2 rounded-lg bg-emerald-50 text-emerald-600">
-                    <Ship className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <h3 className="text-sm font-bold text-slate-900">3. V-T Shipment</h3>
-                    <p className="text-[11px] text-slate-500">Disponibilidad (ARRIVED), ETA BSAS y Facturas</p>
-                  </div>
-                </div>
-
-                {hojasShipmentImportables.length > 0 ? (
-                  <div className="text-[11px] text-slate-600 bg-emerald-50/60 border border-emerald-100 rounded-lg px-3 py-2">
-                    Se importarán todas las hojas, cada una como su origen:{" "}
-                    <span className="font-semibold text-slate-900">{hojasShipmentImportables.join(", ")}</span>
-                  </div>
-                ) : shipmentFile && !/\.xlsx?$/i.test(shipmentFile.name) ? (
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Origen
-                  </label>
-                  <select
-                    value={shipmentOrigenSelect}
-                    onChange={(e) => setShipmentOrigenSelect(e.target.value)}
-                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-slate-900"
-                  >
-                    <option value="">Seleccionar origen...</option>
-                    {opcionesOrigenShipment.map((orig) => (
-                      <option key={orig} value={orig}>
-                        {orig}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                ) : null}
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Archivo CSV / Excel</label>
-                  <input
-                    type="file"
-                    accept=".csv,.xlsx"
-                    onChange={(e) => handleShipmentFileChange(e.target.files?.[0] || null)}
-                    className="w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-slate-100 file:text-slate-800 hover:file:bg-slate-200"
-                  />
-                </div>
-              </div>
-
-              <button
-                type="submit"
-                disabled={!shipmentFile || (hojasShipmentImportables.length === 0 && !shipmentOrigenSelect) || actionLoading}
-                className="w-full py-2 px-4 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 disabled:opacity-50 transition-colors"
-              >
-                Importar Estado Shipment
-              </button>
-            </form>
-          </div>
-
-          <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-4">
-            <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-bold text-slate-900">
-                  Asignación Manual de Relaciones y Origen (PN Factura ↔ Material BOM)
-                </h3>
-                <p className="text-xs text-slate-500">
-                  Agrega o actualiza manualmente el código BOM de 12 dígitos, SD y el origen de cualquier Part Number
-                </p>
-              </div>
-              <div className="relative w-full md:w-64">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  placeholder="Buscar PN, BOM u origen..."
-                  value={searchConversion}
-                  onChange={(e) => setSearchConversion(e.target.value)}
-                  className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900"
+        <TabsContent value="plan" forceMount className="space-y-4 data-[state=inactive]:hidden">
+          <Card className="shadow-xs border-slate-200">
+            <CardContent className="p-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <SelectorSemana lunes={fechaLunes} onCambio={(lunes) => pedirCambio(() => setFechaLunes(lunes))} />
+                <SelectorOrigen
+                  valor={origenFiltro}
+                  origenes={origenes}
+                  vacio="Todos los orígenes (solo lectura)"
+                  prefijo="Origen "
+                  className="w-60"
+                  onCambio={(origen) => pedirCambio(() => setOrigenFiltro(origen))}
                 />
-              </div>
-            </div>
-
-            <form
-              onSubmit={handleGuardarRelacionManual}
-              className="grid grid-cols-1 sm:grid-cols-5 gap-3 bg-slate-50 p-3.5 rounded-lg border border-slate-200"
-            >
-              <input
-                type="text"
-                required
-                placeholder="PN en Factura *"
-                value={manualPn}
-                onChange={(e) => setManualPn(e.target.value)}
-                className="px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
-              />
-              <input
-                type="text"
-                placeholder="Material BOM (12 dígitos)"
-                value={manualMat}
-                onChange={(e) => setManualMat(e.target.value)}
-                className="px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
-              />
-              <input
-                type="text"
-                placeholder="SD Asociado"
-                value={manualSd}
-                onChange={(e) => setManualSd(e.target.value)}
-                className="px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
-              />
-              <select
-                value={manualOrigen}
-                onChange={(e) => setManualOrigen(e.target.value)}
-                className="px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg"
-              >
-                <option value="">Seleccionar origen...</option>
-                {origenesDisponibles.map((orig) => (
-                  <option key={orig} value={orig}>
-                    {orig}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="submit"
-                disabled={actionLoading || !manualPn.trim()}
-                className="px-4 py-1.5 bg-slate-900 text-white text-xs font-semibold rounded-lg hover:bg-slate-800 disabled:opacity-50"
-              >
-                Guardar Relación
-              </button>
-            </form>
-
-            <div className="overflow-x-auto max-h-72 border border-slate-200 rounded-lg">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead className="bg-slate-100 text-slate-600 sticky top-0">
-                  <tr>
-                    <th className="py-2 px-3 font-semibold">PN Factura</th>
-                    <th className="py-2 px-3 font-semibold">Material BOM (12 dígitos)</th>
-                    <th className="py-2 px-3 font-semibold">SD</th>
-                    <th className="py-2 px-3 font-semibold">Origen</th>
-                    <th className="py-2 px-3 font-semibold text-right">Acción</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {conversionesFiltradas.length === 0 ? (
-                    <tr>
-                      <td colSpan={5} className="py-6 text-center text-slate-400">
-                        Sin conversiones cargadas
-                      </td>
-                    </tr>
-                  ) : (
-                    conversionesFiltradas.map((c) => (
-                      <tr key={c.id_conversion} className="hover:bg-slate-50">
-                        <td className="py-2 px-3 font-mono font-medium text-slate-900">{c.pn_factura}</td>
-                        <td className="py-2 px-3 font-mono text-slate-700">{c.id_material || "—"}</td>
-                        <td className="py-2 px-3 text-slate-600">{c.sd || "—"}</td>
-                        <td className="py-2 px-3">
-                          {c.origen ? (
-                            <span className="px-2 py-0.5 bg-slate-200 text-slate-800 rounded text-[10px] font-bold">
-                              {c.origen}
-                            </span>
-                          ) : (
-                            <span className="text-slate-400 italic">Sin asignar</span>
-                          )}
-                        </td>
-                        <td className="py-2 px-3 text-right">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setManualPn(c.pn_factura);
-                              setManualMat(c.id_material || "");
-                              setManualSd(c.sd || "");
-                              setManualOrigen(c.origen || "");
-                            }}
-                            className="text-indigo-600 hover:underline font-medium"
-                          >
-                            Editar
-                          </button>
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      ) : (
-        <>
-          <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-4">
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex items-center gap-2">
-                <Calendar className="w-4 h-4 text-slate-500" />
-                <label className="text-xs font-semibold text-slate-700">Semana (Lunes):</label>
-                <div className="flex items-center bg-slate-50 border border-slate-200 rounded-lg p-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setFechaLunes(addDaysToDateStr(fechaLunes, -7))}
-                    className="px-2 py-1 text-xs font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 rounded-md transition-colors"
-                    title="Semana anterior"
-                  >
-                    ◀
-                  </button>
-                  <label className="relative px-2.5 py-1 text-xs font-mono font-bold text-slate-800 cursor-pointer hover:bg-white rounded-md transition-colors flex items-center gap-1.5">
-                    <span>
-                      {formatDateDdMmYyyy(fechaLunes)} al {formatDateDdMmYyyy(addDaysToDateStr(fechaLunes, 4))}
-                    </span>
-                    <input
-                      type="date"
-                      value={fechaLunes}
-                      onChange={(e) => {
-                        if (e.target.value) {
-                          setFechaLunes(normalizeToMonday(e.target.value));
-                        }
-                      }}
-                      className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setFechaLunes(addDaysToDateStr(fechaLunes, 7))}
-                    className="px-2 py-1 text-xs font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 rounded-md transition-colors"
-                    title="Semana siguiente"
-                  >
-                    ▶
-                  </button>
+                <div className="flex items-center gap-2">
+                  <Switch id="incluir-transito" checked={incluirTransito} onCheckedChange={setIncluirTransito} />
+                  <Label htmlFor="incluir-transito" className="text-xs text-slate-700 cursor-pointer">
+                    Ver también los que llegan después del viernes
+                  </Label>
                 </div>
-                <span className="text-xs font-bold text-slate-600 bg-slate-100 px-2.5 py-1 rounded-md">
-                  Sem. {semana} / {anio}
-                </span>
               </div>
 
-              <div className="flex items-center gap-2">
-                <Filter className="w-4 h-4 text-slate-500" />
-                <label className="text-xs font-semibold text-slate-700">Origen:</label>
-                <select
-                  value={origenFiltro}
-                  onChange={(e) => setOrigenFiltro(e.target.value)}
-                  className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white font-medium"
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge variant="outline" className="text-xs h-8 px-3">
+                  {totalAsignados} asignados
+                </Badge>
+                <Button variant="outline" size="sm" className="h-8 text-xs" onClick={() => setMostrarReglas((v) => !v)}>
+                  <Settings2 className="w-3.5 h-3.5" />
+                  Reglas por origen
+                </Button>
+                <Button
+                  size="sm"
+                  className="h-8 text-xs bg-indigo-600 hover:bg-indigo-700"
+                  onClick={sugerir}
+                  disabled={bloqueado || ocupado || simulando}
                 >
-                  <option value="">Seleccionar origen (Todos)...</option>
-                  {origenesDisponibles.map((orig) => (
-                    <option key={orig} value={orig}>
-                      {orig}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer select-none bg-slate-50 px-3 py-1.5 rounded-lg border border-slate-200">
-                <input
-                  type="checkbox"
-                  checked={incluirTransitoPreview}
-                  onChange={(e) => setIncluirTransitoPreview(e.target.checked)}
-                  className="rounded border-slate-300"
-                />
-                <span>Modo Preview (incluir no arribados)</span>
-              </label>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="px-3 py-1.5 rounded-lg bg-slate-100 text-slate-800 text-xs font-bold">
-                {origenFiltro ? `Asignados ${origenFiltro}: ${totalAsignadosSemana}` : `Asignados (todos): ${totalAsignadosSemana}`}
-              </div>
-
-              {modoTodos && (
-                <div className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-medium">
-                  Vista de todos los orígenes (solo lectura). Elegí un origen para armar, guardar o confirmar su plan.
-                </div>
-              )}
-
-              <button
-                type="button"
-                onClick={() => setMostrarReglas((v) => !v)}
-                className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 transition-colors"
-              >
-                <Settings2 className="w-3.5 h-3.5" />
-                Reglas por origen
-              </button>
-
-              <button
-                type="button"
-                disabled={isConfirmado || actionLoading || loading}
-                onClick={handleSugerenciaAutomatica}
-                className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700 disabled:opacity-50 transition-colors"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                Sugerir Asignación (Auto)
-              </button>
-
-              <button
-                type="button"
-                disabled={isConfirmado || actionLoading || loading}
-                onClick={handleGuardarBorrador}
-                className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 disabled:opacity-50 transition-colors"
-              >
-                <Save className="w-3.5 h-3.5" />
-                Guardar Borrador
-              </button>
-
-              {planGuardado && planGuardado.estado === "Borrador" && (
-                <button
-                  type="button"
-                  disabled={actionLoading || loading}
-                  onClick={handleConfirmarPlan}
-                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 disabled:opacity-50 transition-colors"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  Confirmar Plan
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={cargarDatosBase}
-                disabled={loading}
-                className="p-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-100"
-                title="Recargar datos"
-              >
-                <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
-              </button>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            <div
-              onDragOver={(e) => {
-                if (!isConfirmado && draggedContainer && draggedContainer.fromDia !== null) {
-                  e.preventDefault();
-                  setDragOverTarget("pool");
-                }
-              }}
-              onDragLeave={() => {
-                if (dragOverTarget === "pool") setDragOverTarget(null);
-              }}
-              onDrop={handleDropOnPool}
-              className={`lg:col-span-4 bg-white rounded-xl border shadow-sm flex flex-col max-h-[380px] transition-colors ${
-                dragOverTarget === "pool"
-                  ? "border-rose-400 bg-rose-50/30 ring-2 ring-rose-200"
-                  : "border-slate-200"
-              }`}
-            >
-              <div className="p-3.5 border-b border-slate-200 flex items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700">
-                    Contenedores Elegibles ({contenedoresDisponiblesFiltrados.length})
-                  </h2>
-                  <p className="text-[11px] text-slate-500">
-                    Arrastra hacia los días de la semana para asignar
-                  </p>
-                </div>
-                <div className="relative w-40">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    placeholder="Filtrar..."
-                    value={searchContenedor}
-                    onChange={(e) => setSearchContenedor(e.target.value)}
-                    className="w-full pl-8 pr-2.5 py-1 text-xs border border-slate-200 rounded-md focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div className="flex-1 overflow-y-auto p-3 space-y-2">
-                {contenedoresDisponiblesFiltrados.length === 0 ? (
-                  <div className="py-12 text-center text-xs text-slate-400">
-                    No hay contenedores disponibles con los filtros actuales.
-                  </div>
-                ) : (
-                  contenedoresDisponiblesFiltrados.map((cont) => {
-                    const yaAsignado = idsAsignadosSet.has(cont.id_contenedor);
-                    const isExpanded = expandedContainerId === cont.id_contenedor;
-                    const canDrag = !yaAsignado && !isConfirmado;
-                    return (
-                      <div
-                        key={cont.id_contenedor}
-                        draggable={canDrag}
-                        onDragStart={(e) =>
-                          handleDragStartContenedor(e, cont.id_contenedor, null)
-                        }
-                        onDragEnd={handleDragEndContenedor}
-                        className={`rounded-lg border p-2.5 text-xs transition-all ${
-                          yaAsignado
-                            ? "bg-slate-50 border-slate-200 opacity-50"
-                            : canDrag
-                            ? "bg-white border-slate-200 hover:border-indigo-300 hover:shadow-sm cursor-grab active:cursor-grabbing"
-                            : "bg-white border-slate-200"
-                        }`}
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Sugerir
+                </Button>
+                {esConfirmado && !modoTodos ? (
+                  editandoConfirmado ? (
+                    <>
+                      <Button variant="outline" size="sm" className="h-8 text-xs" onClick={cancelarEdicionConfirmado} disabled={ocupado}>
+                        <X className="w-3.5 h-3.5" />
+                        Cancelar
+                      </Button>
+                      <Button
+                        size="sm"
+                        className="h-8 text-xs bg-emerald-600 hover:bg-emerald-700"
+                        onClick={guardarCambiosConfirmado}
+                        disabled={ocupado || !sucio}
+                        title={sucio ? "Guardar los cambios y mantener el plan confirmado" : "No hay cambios para guardar"}
                       >
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            {canDrag && (
-                              <GripVertical className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
-                            )}
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setExpandedContainerId(isExpanded ? null : cont.id_contenedor)
-                              }
-                              className="text-slate-400 hover:text-slate-700"
-                            >
-                              {isExpanded ? (
-                                <ChevronDown className="w-3.5 h-3.5" />
-                              ) : (
-                                <ChevronRight className="w-3.5 h-3.5" />
-                              )}
-                            </button>
-                            <span className="font-mono font-bold text-slate-900 truncate">
-                              {cont.numero_contenedor}
-                            </span>
-                            {cont.origen && (
-                              <span className="px-1.5 py-0.2 bg-slate-200 text-slate-800 rounded text-[10px] font-bold">
-                                {cont.origen}
-                              </span>
-                            )}
-                            <span
-                              className={`px-1.5 py-0.2 rounded text-[10px] font-semibold ${
-                                cont.arribada
-                                  ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                                  : "bg-amber-50 text-amber-700 border border-amber-200"
-                              }`}
-                            >
-                              {cont.arribada ? "ARRIVED" : "EN TRÁNSITO"}
-                            </span>
-                          </div>
-                          <span className="text-[11px] font-semibold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded">
-                            {cont.detalles.length} piezas
-                          </span>
-                        </div>
-
-                        <div className="flex items-center justify-between mt-1.5 pl-5 text-[11px] text-slate-500">
-                          <span>Factura: {cont.numero_factura || "Pendiente V-T"}</span>
-                          {cont.fecha_arribo_pais && (
-                            <span className="font-mono">ETA: {formatDateDdMmYyyy(cont.fecha_arribo_pais)}</span>
-                          )}
-                        </div>
-
-                        {isExpanded && (
-                          <div className="mt-2 pt-2 border-t border-slate-100 pl-5 space-y-1 max-h-40 overflow-y-auto">
-                            {cont.detalles.length === 0 ? (
-                              <p className="text-[11px] text-slate-400 italic">Sin packing list asociado</p>
-                            ) : (
-                              cont.detalles.map((d) => (
-                                <div
-                                  key={d.id_detalle}
-                                  className="flex items-center justify-between text-[11px]"
-                                >
-                                  <span className="font-mono text-slate-700">
-                                    {d.id_material || d.pn_factura}
-                                  </span>
-                                  <span className="font-semibold text-slate-900">
-                                    {Number(d.cantidad).toLocaleString("es-AR", { maximumFractionDigits: 2 })} u.
-                                  </span>
-                                </div>
-                              ))
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })
+                        {accion ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                        Guardar cambios
+                      </Button>
+                    </>
+                  ) : (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-8 text-xs border-amber-300 text-amber-800 hover:bg-amber-50"
+                      onClick={() => setEditandoConfirmado(true)}
+                      disabled={ocupado}
+                      title="Cambiar los contenedores de un plan ya confirmado. Se vuelven a validar ETA, días laborables y topes."
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                      Modificar plan
+                    </Button>
+                  )
+                ) : (
+                  <Button
+                    size="sm"
+                    className="h-8 text-xs bg-emerald-600 hover:bg-emerald-700"
+                    onClick={confirmar}
+                    disabled={bloqueado || ocupado || totalAsignados === 0}
+                    title={totalAsignados === 0 ? "Asigná al menos un contenedor para confirmar" : "Guardar y confirmar el plan. Después se puede modificar."}
+                  >
+                    {accion ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                    Confirmar plan
+                  </Button>
                 )}
               </div>
-            </div>
+            </CardContent>
+          </Card>
 
-            <div className="lg:col-span-8 grid grid-cols-1 sm:grid-cols-5 gap-3">
-              {[1, 2, 3, 4, 5].map((dia) => {
-                const fechaDia = addDaysToDateStr(fechaLunes, dia - 1);
-                const idsDia = asignacion[dia] || [];
-                const opcionesDisponibles = contenedores.filter(
-                  (c) => !idsAsignadosSet.has(c.id_contenedor) && validarCupo(c.id_contenedor, dia, asignacion) === null
-                );
-                const isDragOverThisDay = dragOverTarget === dia;
-
-                return (
-                  <div
-                    key={dia}
-                    onDragOver={(e) => {
-                      if (!isConfirmado && draggedContainer) {
-                        e.preventDefault();
-                        setDragOverTarget(dia);
-                      }
-                    }}
-                    onDragLeave={() => {
-                      if (dragOverTarget === dia) setDragOverTarget(null);
-                    }}
-                    onDrop={(e) => handleDropOnDia(e, dia)}
-                    className={`rounded-xl border shadow-sm flex flex-col justify-between p-3 transition-all ${
-                      isDragOverThisDay
-                        ? "border-indigo-500 bg-indigo-50/40 ring-2 ring-indigo-200"
-                        : "bg-white border-slate-200"
-                    }`}
-                  >
-                    <div>
-                      <div className="flex items-center justify-between border-b border-slate-100 pb-2 mb-2.5">
-                        <div>
-                          <p className="text-xs font-bold text-slate-900">{DIAS_NOMBRES[dia]}</p>
-                          <p className="text-[11px] font-mono text-slate-500">{formatDateDdMmYyyy(fechaDia)}</p>
-                        </div>
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700">
-                          {idsDia.length} cont.
-                        </span>
-                      </div>
-
-                      <div className="space-y-2 min-h-[165px]">
-                        {idsDia.length === 0 ? (
-                          <div
-                            className={`h-32 border border-dashed rounded-lg flex items-center justify-center text-[11px] text-center px-2 transition-colors ${
-                              isDragOverThisDay
-                                ? "border-indigo-400 bg-indigo-50/60 text-indigo-700 font-semibold"
-                                : "border-slate-200 text-slate-400"
-                            }`}
-                          >
-                            {isDragOverThisDay
-                              ? "Soltar contenedor aquí"
-                              : "Arrastra un contenedor aquí"}
-                          </div>
-                        ) : (
-                          idsDia.map((idCont, idx) => {
-                            const cObj = contenedoresPorId.get(idCont);
-                            return (
-                              <div
-                                key={idCont}
-                                draggable={!isConfirmado}
-                                onDragStart={(e) =>
-                                  handleDragStartContenedor(e, idCont, dia)
-                                }
-                                onDragEnd={handleDragEndContenedor}
-                                className={`p-2.5 rounded-lg bg-slate-900 text-white text-xs space-y-1 shadow-sm ${
-                                  !isConfirmado
-                                    ? "cursor-grab active:cursor-grabbing hover:bg-slate-800"
-                                    : ""
-                                }`}
-                              >
-                                <div className="flex items-center justify-between">
-                                  <div className="flex items-center gap-1">
-                                    {!isConfirmado && (
-                                      <GripVertical className="w-3 h-3 text-slate-400" />
-                                    )}
-                                    <span className="text-[10px] font-bold text-slate-400">
-                                      Cupo #{idx + 1}
-                                    </span>
-                                  </div>
-                                  {!isConfirmado && (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleQuitarContenedorDia(dia, idCont)}
-                                      className="text-slate-400 hover:text-rose-400 transition-colors"
-                                      title="Quitar contenedor"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                    </button>
-                                  )}
-                                </div>
-                                <div className="flex items-center justify-between gap-1">
-                                  <p className="font-mono font-bold truncate">
-                                    {cObj ? cObj.numero_contenedor : `ID #${idCont}`}
-                                  </p>
-                                  {cObj?.origen && (
-                                    <span className="px-1.5 py-0.2 bg-slate-700 text-slate-200 rounded text-[9px] font-bold">
-                                      {cObj.origen}
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="flex items-center justify-between text-[10px] text-slate-300">
-                                  <span className="truncate">
-                                    {cObj?.numero_factura || "Packing List"}
-                                  </span>
-                                  <span>{cObj ? `${cObj.detalles.length} pzs` : ""}</span>
-                                </div>
-                              </div>
-                            );
-                          })
-                        )}
-                      </div>
-                    </div>
-
-                    {!isConfirmado && opcionesDisponibles.length > 0 && (
-                      <div className="mt-3 pt-2 border-t border-slate-100">
-                        <div className="relative">
-                          <Plus className="w-3.5 h-3.5 text-slate-500 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          <select
-                            value=""
-                            onChange={(e) => {
-                              const val = Number(e.target.value);
-                              if (val) handleAgregarContenedorDia(dia, val);
-                            }}
-                            className="w-full pl-6 pr-2 py-1.5 text-[11px] font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-700 hover:bg-slate-100 focus:outline-none cursor-pointer"
-                          >
-                            <option value="">Asignar contenedor...</option>
-                            {opcionesDisponibles.map((op) => (
-                              <option key={op.id_contenedor} value={op.id_contenedor}>
-                                {op.numero_contenedor} ({op.detalles.length} pzs)
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {simulacion && (
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-              <div className="bg-white p-3.5 rounded-xl border border-rose-200 flex items-center justify-between">
-                <div>
-                  <p className="text-[11px] font-semibold text-rose-700 uppercase">
-                    Quiebre Inevitable (DOH ≤ 0)
-                  </p>
-                  <p className="text-2xl font-extrabold text-rose-900 mt-0.5">
-                    {simulacion.resumen.quiebre_count}
-                  </p>
-                </div>
-                <div className="w-10 h-10 rounded-lg bg-rose-100 text-rose-700 flex items-center justify-center">
-                  <AlertOctagon className="w-5 h-5" />
-                </div>
-              </div>
-
-              <div className="bg-white p-3.5 rounded-xl border border-red-200 flex items-center justify-between">
-                <div>
-                  <p className="text-[11px] font-semibold text-red-600 uppercase">
-                    En Alerta (DOH ≤ 2 d)
-                  </p>
-                  <p className="text-2xl font-extrabold text-red-700 mt-0.5">
-                    {simulacion.resumen.alerta_count}
-                  </p>
-                </div>
-                <div className="w-10 h-10 rounded-lg bg-red-50 text-red-600 flex items-center justify-center">
-                  <AlertTriangle className="w-5 h-5" />
-                </div>
-              </div>
-
-              <div className="bg-white p-3.5 rounded-xl border border-amber-200 flex items-center justify-between">
-                <div>
-                  <p className="text-[11px] font-semibold text-amber-700 uppercase">
-                    Críticas (2 &lt; DOH ≤ 4 d)
-                  </p>
-                  <p className="text-2xl font-extrabold text-amber-800 mt-0.5">
-                    {simulacion.resumen.critica_count}
-                  </p>
-                </div>
-                <div className="w-10 h-10 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center">
-                  <Layers className="w-5 h-5" />
-                </div>
-              </div>
-
-              <div className="bg-white p-3.5 rounded-xl border border-emerald-200 flex items-center justify-between">
-                <div>
-                  <p className="text-[11px] font-semibold text-emerald-700 uppercase">
-                    Cobertura Segura (DOH &gt; 4 d)
-                  </p>
-                  <p className="text-2xl font-extrabold text-emerald-800 mt-0.5">
-                    {simulacion.resumen.segura_count}
-                  </p>
-                </div>
-                <div className="w-10 h-10 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
-                  <ShieldCheck className="w-5 h-5" />
-                </div>
-              </div>
+          {modoTodos && (
+            <div className="px-4 py-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs">
+              Estás viendo todos los orígenes. Elegí un origen para armar, guardar o confirmar su plan.
             </div>
           )}
 
-          <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-            <div className="p-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-              <div>
-                <h2 className="text-sm font-bold text-slate-900">
-                  Rundown Proyectado de Piezas en Contenedores
-                </h2>
-                <p className="text-xs text-slate-500">
-                  Ordenado por prioridad de riesgo (menor DOH primero) · Efectividad inmediata al día de arribo
-                </p>
-              </div>
+          {mostrarReglas && (
+            <ReglasTraccionPanel
+              reglas={reglas}
+              ventanas={ventanas}
+              ventanaDefault={ventanaDefault}
+              origenes={origenes}
+              onGuardado={(nuevasReglas, nuevasVentanas) => {
+                setReglas(nuevasReglas);
+                setVentanas(nuevasVentanas);
+                setMostrarReglas(false);
+                cargarPool();
+              }}
+              onCerrar={() => setMostrarReglas(false)}
+            />
+          )}
 
-              <div className="flex flex-wrap items-center gap-2.5">
-                <div className="flex bg-slate-100 p-0.5 rounded-lg border border-slate-200">
-                  <button
-                    type="button"
-                    onClick={() => setVistaRundown("desglosada")}
-                    className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${
-                      vistaRundown === "desglosada"
-                        ? "bg-white text-slate-900 shadow-sm"
-                        : "text-slate-600 hover:text-slate-900"
-                    }`}
-                  >
-                    Vista Desglosada (Rundown)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setVistaRundown("compacta")}
-                    className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${
-                      vistaRundown === "compacta"
-                        ? "bg-white text-slate-900 shadow-sm"
-                        : "text-slate-600 hover:text-slate-900"
-                    }`}
-                  >
-                    Vista Resumen
-                  </button>
-                </div>
+          <TableroSemanal
+            contenedores={contenedores}
+            contenedoresPorId={contenedoresPorId}
+            asignacion={asignacion}
+            fechaLunes={fechaLunes}
+            hoy={hoy}
+            bloqueado={bloqueado}
+            diasNoLaborables={diasNoLaborables}
+            motivoRechazo={motivoRechazo}
+            onMover={mover}
+          />
 
-                <div className="relative w-56">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    placeholder="Buscar código o descripción..."
-                    value={searchMaterial}
-                    onChange={(e) => setSearchMaterial(e.target.value)}
-                    className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none"
-                  />
-                </div>
+          <RundownContenedores fechaLunes={fechaLunes} origen={origenFiltro || undefined} simulacion={simulacion} cargando={simulando || cargandoPlan} error={errorSimulacion} />
+        </TabsContent>
+      </Tabs>
 
-                <select
-                  value={origenFiltro}
-                  onChange={(e) => setOrigenFiltro(e.target.value)}
-                  className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white font-medium"
-                >
-                  <option value="">Origen: Todos</option>
-                  {origenesDisponibles.map((orig) => (
-                    <option key={orig} value={orig}>
-                      Origen: {orig}
-                    </option>
-                  ))}
-                </select>
-
-                <select
-                  value={filtroCriticidad}
-                  onChange={(e) => setFiltroCriticidad(e.target.value)}
-                  className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white font-medium"
-                >
-                  <option value="TODOS">Todas las piezas ({simulacion?.filas.length || 0})</option>
-                  <option value="QUIEBRE">Con Quiebre (DOH ≤ 0)</option>
-                  <option value="ALERTA">En Alerta (DOH ≤ 2)</option>
-                  <option value="CRITICA">Críticas (2 &lt; DOH ≤ 4)</option>
-                  <option value="RESCATADAS">Piezas Rescatadas por Contenedor</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="overflow-x-auto max-h-[680px]">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead className="bg-slate-900 text-white sticky top-0 z-20">
-                  <tr>
-                    <th className="py-3 px-4 font-semibold border-r border-slate-700 min-w-[250px] sticky left-0 bg-slate-900 z-30">
-                      Pieza / Material BOM
-                    </th>
-                    <th className="py-3 px-3 font-semibold text-right border-r border-slate-700 min-w-[110px]">
-                      <div>Stock Inicial</div>
-                      <div className="text-[10px] font-normal text-slate-400">Cons. Diario</div>
-                    </th>
-                    {vistaRundown === "desglosada" && (
-                      <th className="py-3 px-3 font-semibold border-r border-slate-700 min-w-[115px] text-slate-300">
-                        Concepto
-                      </th>
-                    )}
-                    {[1, 2, 3, 4, 5].map((dia) => {
-                      const fDia = addDaysToDateStr(fechaLunes, dia - 1);
-                      const cantConts = (asignacion[dia] || []).length;
-                      return (
-                        <th
-                          key={dia}
-                          className="py-3 px-4 text-center border-r border-slate-700 min-w-[165px]"
-                        >
-                          <div className="flex flex-col items-center justify-center font-bold text-sm">
-                            <span>{DIAS_NOMBRES[dia]}</span>
-                            <span className="text-slate-300 font-mono font-normal text-[11px] mt-0.5">
-                              {formatDateDdMmYyyy(fDia)}
-                            </span>
-                          </div>
-                          {cantConts > 0 && (
-                            <div className="mt-1">
-                              <span className="px-2 py-0.5 rounded-full bg-indigo-500/30 text-indigo-200 text-[10px] font-semibold">
-                                {cantConts} cont. asignado{cantConts > 1 ? "s" : ""}
-                              </span>
-                            </div>
-                          )}
-                        </th>
-                      );
-                    })}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200">
-                  {filasFiltradas.length === 0 ? (
-                    <tr>
-                      <td
-                        colSpan={vistaRundown === "desglosada" ? 8 : 7}
-                        className="py-14 text-center text-slate-400"
-                      >
-                        No hay piezas para mostrar con los filtros seleccionados.
-                      </td>
-                    </tr>
-                  ) : (
-                    filasFiltradas.map((fila) => {
-                      if (vistaRundown === "desglosada") {
-                        return (
-                          <React.Fragment key={fila.id_material}>
-                            <tr className="bg-white hover:bg-slate-50/70">
-                              <td
-                                rowSpan={5}
-                                className="py-3 px-4 border-r border-b border-slate-300 align-top sticky left-0 bg-white z-10"
-                              >
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="font-mono font-bold text-sm text-slate-900">
-                                    {fila.id_material}
-                                  </span>
-                                  {fila.origen && (
-                                    <span className="px-1.5 py-0.5 bg-slate-200 text-slate-800 rounded text-[10px] font-bold">
-                                      {fila.origen}
-                                    </span>
-                                  )}
-                                  {fila.rescatada && (
-                                    <span className="px-2 py-0.5 bg-indigo-100 text-indigo-800 rounded-md text-[10px] font-bold">
-                                      RESCATADA
-                                    </span>
-                                  )}
-                                  {fila.quiebre_inevitable && (
-                                    <span className="px-2 py-0.5 bg-rose-100 text-rose-800 rounded-md text-[10px] font-bold">
-                                      QUIEBRE
-                                    </span>
-                                  )}
-                                </div>
-                                <p className="text-xs text-slate-600 mt-1 leading-snug">
-                                  {fila.nombre_material}
-                                </p>
-                              </td>
-
-                              <td
-                                rowSpan={5}
-                                className="py-3 px-3 text-right border-r border-b border-slate-300 align-top bg-slate-50/50"
-                              >
-                                <div className="font-mono font-bold text-sm text-slate-900">
-                                  {Math.round(Number(fila.stock_actual)).toLocaleString("es-AR")}
-                                </div>
-                                <div className="text-[11px] font-mono text-slate-500 mt-1">
-                                  {Number(fila.consumo_diario_promedio).toLocaleString("es-AR", { maximumFractionDigits: 2 })} /día
-                                </div>
-                              </td>
-
-                              <td className="py-1.5 px-3 text-[11px] font-medium text-slate-500 border-r border-slate-200 bg-slate-50/40">
-                                - Consumo BOM
-                              </td>
-                              {fila.dias.map((d) => {
-                                const cons = Math.round(Number(d.consumo));
-                                return (
-                                  <td
-                                    key={`cons-${d.dia_semana}`}
-                                    className="py-1.5 px-4 text-right font-mono text-xs text-slate-600 border-r border-slate-100"
-                                  >
-                                    {cons > 0 ? `-${cons.toLocaleString("es-AR")}` : "0"}
-                                  </td>
-                                );
-                              })}
-                            </tr>
-
-                            <tr className="bg-white">
-                              <td className="py-1.5 px-3 text-[11px] font-semibold text-indigo-700 border-r border-slate-200 bg-indigo-50/30">
-                                + Contenedores
-                              </td>
-                              {fila.dias.map((d) => {
-                                const ing = Math.round(Number(d.ingreso_contenedores));
-                                return (
-                                  <td
-                                    key={`ing-${d.dia_semana}`}
-                                    className={`py-1.5 px-4 text-right font-mono text-xs border-r border-slate-100 ${
-                                      ing > 0
-                                        ? "bg-indigo-50/80 text-indigo-700 font-bold"
-                                        : "text-slate-300"
-                                    }`}
-                                  >
-                                    {ing > 0 ? `+${ing.toLocaleString("es-AR")}` : "—"}
-                                  </td>
-                                );
-                              })}
-                            </tr>
-
-                            <tr className="bg-white">
-                              <td className="py-1.5 px-3 text-[11px] font-medium text-slate-500 border-r border-slate-200 bg-slate-50/40">
-                                ± Arribos rundown
-                              </td>
-                              {fila.dias.map((d) => {
-                                const arr = Math.round(Number(d.ingreso_rundown));
-                                return (
-                                  <td
-                                    key={`arr-${d.dia_semana}`}
-                                    className={`py-1.5 px-4 text-right font-mono text-xs border-r border-slate-100 ${
-                                      arr !== 0 ? "text-slate-700 font-semibold" : "text-slate-300"
-                                    }`}
-                                  >
-                                    {arr > 0 ? `+${arr.toLocaleString("es-AR")}` : arr < 0 ? arr.toLocaleString("es-AR") : "—"}
-                                  </td>
-                                );
-                              })}
-                            </tr>
-
-                            <tr className="bg-white">
-                              <td className="py-1.5 px-3 text-[11px] font-medium text-slate-500 border-r border-slate-200 bg-slate-50/40">
-                                Stock Inicial
-                              </td>
-                              {fila.dias.map((d) => (
-                                <td
-                                  key={`ini-${d.dia_semana}`}
-                                  className="py-1.5 px-4 text-right font-mono text-xs text-slate-600 border-r border-slate-100"
-                                >
-                                  {Math.round(Number(d.stock_inicial)).toLocaleString("es-AR")}
-                                </td>
-                              ))}
-                            </tr>
-
-                            <tr className="border-b border-slate-300 bg-slate-50/70">
-                              <td className="py-2 px-3 text-[11px] font-bold text-slate-900 border-r border-slate-200">
-                                Cierre &amp; DOH
-                              </td>
-                              {fila.dias.map((d) => {
-                                const cellBg =
-                                  d.criticidad === "QUIEBRE"
-                                    ? "bg-rose-50/90"
-                                    : d.criticidad === "ALERTA"
-                                    ? "bg-red-50/80"
-                                    : d.criticidad === "CRITICA"
-                                    ? "bg-amber-50/80"
-                                    : "bg-emerald-50/50";
-
-                                const badgeStyle =
-                                  d.criticidad === "QUIEBRE"
-                                    ? "bg-rose-700 text-white"
-                                    : d.criticidad === "ALERTA"
-                                    ? "bg-red-600 text-white"
-                                    : d.criticidad === "CRITICA"
-                                    ? "bg-amber-500 text-white"
-                                    : "bg-emerald-600 text-white";
-
-                                return (
-                                  <td
-                                    key={`fin-${d.dia_semana}`}
-                                    className={`py-2 px-4 border-r border-slate-200 ${cellBg}`}
-                                  >
-                                    <div className="flex items-center justify-between gap-2">
-                                      <span
-                                        className={`px-2 py-0.5 rounded text-[11px] font-bold ${badgeStyle}`}
-                                      >
-                                        {d.doh >= 900 ? "∞ DOH" : `${d.doh.toLocaleString("es-AR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} d`}
-                                      </span>
-                                      <span className="font-mono font-extrabold text-xs text-slate-900">
-                                        {Math.round(Number(d.stock_cierre)).toLocaleString("es-AR")}
-                                      </span>
-                                    </div>
-                                  </td>
-                                );
-                              })}
-                            </tr>
-                          </React.Fragment>
-                        );
-                      }
-
-                      return (
-                        <tr key={fila.id_material} className="hover:bg-slate-50">
-                          <td className="py-3 px-4 border-r border-slate-200 sticky left-0 bg-white z-10">
-                            <div className="flex items-center gap-1.5">
-                              <span className="font-mono font-bold text-slate-900">
-                                {fila.id_material}
-                              </span>
-                              {fila.origen && (
-                                <span className="px-1.5 py-0.2 bg-slate-200 text-slate-800 rounded text-[9px] font-bold">
-                                  {fila.origen}
-                                </span>
-                              )}
-                              {fila.rescatada && (
-                                <span className="px-1.5 py-0.2 bg-indigo-100 text-indigo-800 rounded text-[9px] font-bold">
-                                  RESCATADA
-                                </span>
-                              )}
-                            </div>
-                            <p className="text-[11px] text-slate-500 truncate max-w-[230px]">
-                              {fila.nombre_material}
-                            </p>
-                          </td>
-
-                          <td className="py-3 px-3 text-right font-mono border-r border-slate-200">
-                            <div className="font-bold text-slate-900">
-                              {Math.round(Number(fila.stock_actual)).toLocaleString("es-AR")}
-                            </div>
-                            <div className="text-[10px] text-slate-500">
-                              {Number(fila.consumo_diario_promedio).toLocaleString("es-AR", { maximumFractionDigits: 2 })} /día
-                            </div>
-                          </td>
-
-                          {fila.dias.map((d) => {
-                            const ing = Math.round(Number(d.ingreso_contenedores));
-                            const badgeStyle =
-                              d.criticidad === "QUIEBRE"
-                                ? "bg-rose-700 text-white"
-                                : d.criticidad === "ALERTA"
-                                ? "bg-red-100 text-red-800 border border-red-300"
-                                : d.criticidad === "CRITICA"
-                                ? "bg-amber-100 text-amber-800 border border-amber-300"
-                                : "bg-emerald-50 text-emerald-800 border border-emerald-200";
-
-                            return (
-                              <td
-                                key={d.dia_semana}
-                                className="py-2.5 px-3.5 border-r border-slate-200 align-middle"
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  <span
-                                    className={`px-2 py-0.5 rounded text-[11px] font-bold ${badgeStyle}`}
-                                  >
-                                    {d.doh >= 900 ? "∞" : `${d.doh.toLocaleString("es-AR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} d`}
-                                  </span>
-                                  <span className="font-mono font-bold text-slate-900 text-xs">
-                                    {Math.round(Number(d.stock_cierre)).toLocaleString("es-AR")}
-                                  </span>
-                                </div>
-                                {ing > 0 && (
-                                  <div className="mt-1 text-right">
-                                    <span className="text-[10px] font-mono font-bold text-indigo-700 bg-indigo-50 px-1.5 py-0.2 rounded">
-                                      +{ing.toLocaleString("es-AR")} cont.
-                                    </span>
-                                  </div>
-                                )}
-                              </td>
-                            );
-                          })}
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </>
-      )}
+      <AlertDialog open={cambioPendiente !== null} onOpenChange={(abierto) => !abierto && setCambioPendiente(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Hay cambios sin guardar</AlertDialogTitle>
+            <AlertDialogDescription>
+              El plan de {origenFiltro || "la semana"} tiene asignaciones que no guardaste. Si seguís, se pierden.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Volver</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                cambioPendiente?.();
+                setCambioPendiente(null);
+              }}
+            >
+              Descartar y seguir
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

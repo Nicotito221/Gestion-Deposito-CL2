@@ -7,6 +7,53 @@ from app.core.config import get_db_connection
 from app.core.time import get_argentina_now, get_argentina_today
 from app.repositories.auditoria_repository import AuditoriaRepository
 from app.core.auditoria_detalle import construir_detalle
+from app.repositories.sql_utils import lotes_in
+
+
+_SQL_FROM_STOCK = """
+                FROM dbo.material m
+                LEFT JOIN dbo.stock_deposito sd ON m.id_material = sd.id_material
+                OUTER APPLY (
+                    SELECT TOP 1 
+                        CAST(rsa.stock_ajustado AS FLOAT) AS stock_ajustado,
+                        rsa.fecha_creacion
+                    FROM dbo.rundown_stock_ajuste rsa
+                    WHERE rsa.id_material = m.id_material AND rsa.tipo_stock = 'planta'
+                    ORDER BY rsa.fecha DESC, rsa.fecha_creacion DESC
+                ) latest_adj
+                OUTER APPLY (
+                    SELECT TOP 1 
+                        p.id_proveedor,
+                        p.nombre,
+                        ISNULL(p.deposito_en_planta, 0) AS deposito_en_planta
+                    FROM (
+                        SELECT id_proveedor_principal AS id_proveedor, 1 AS prioridad FROM dbo.material WHERE id_material = m.id_material AND id_proveedor_principal IS NOT NULL
+                        UNION ALL
+                        SELECT id_proveedor, 2 AS prioridad FROM dbo.rundown_parametro_material WHERE id_material = m.id_material AND activo = 1
+                        UNION ALL
+                        SELECT id_proveedor, 3 AS prioridad FROM dbo.proveedor_material WHERE id_material = m.id_material AND activo = 1
+                    ) src
+                    JOIN dbo.proveedor p ON src.id_proveedor = p.id_proveedor
+                    ORDER BY src.prioridad ASC
+                ) prov
+                OUTER APPLY (
+                    SELECT TOP 1 
+                        rpm.id_parametro,
+                        rpm.lote_mts,
+                        rpm.tipo_empaque,
+                        rpm.unidad_por_bulto,
+                        rpm.bultos_por_pallet,
+                        CAST(rpm.stock_inicial_planta AS FLOAT) AS stock_inicial_planta
+                    FROM dbo.rundown_parametro_material rpm
+                    WHERE rpm.id_material = m.id_material AND rpm.activo = 1
+                      AND (prov.id_proveedor IS NULL OR rpm.id_proveedor = prov.id_proveedor)
+                    ORDER BY CASE WHEN rpm.id_proveedor = prov.id_proveedor THEN 0 ELSE 1 END, rpm.id_parametro DESC
+                ) rpm
+"""
+_SQL_STOCK_TOTAL = """CASE
+    WHEN prov.deposito_en_planta = 1 THEN COALESCE(latest_adj.stock_ajustado, CAST(sd.stock_planta AS FLOAT), ISNULL(rpm.stock_inicial_planta, 0.0))
+    ELSE CAST(ISNULL(sd.stock_actual, 0.0) + COALESCE(latest_adj.stock_ajustado, CAST(sd.stock_planta AS FLOAT), ISNULL(rpm.stock_inicial_planta, 0.0)) AS FLOAT)
+END"""
 
 
 class StockRepository:
@@ -100,10 +147,7 @@ class StockRepository:
                         ELSE CAST(ISNULL(sd.stock_actual, 0.0) AS FLOAT)
                     END AS stock_cl2,
                     COALESCE(latest_adj.stock_ajustado, CAST(sd.stock_planta AS FLOAT), ISNULL(rpm.stock_inicial_planta, 0.0)) AS stock_planta,
-                    CASE 
-                        WHEN prov.deposito_en_planta = 1 THEN COALESCE(latest_adj.stock_ajustado, CAST(sd.stock_planta AS FLOAT), ISNULL(rpm.stock_inicial_planta, 0.0))
-                        ELSE CAST(ISNULL(sd.stock_actual, 0.0) + COALESCE(latest_adj.stock_ajustado, CAST(sd.stock_planta AS FLOAT), ISNULL(rpm.stock_inicial_planta, 0.0)) AS FLOAT)
-                    END AS stock_total,
+                    {_SQL_STOCK_TOTAL} AS stock_total,
                     prov.id_proveedor,
                     prov.nombre AS nombre_proveedor,
                     ISNULL(prov.deposito_en_planta, 0) AS deposito_en_planta,
@@ -113,44 +157,7 @@ class StockRepository:
                     COALESCE(rpm.tipo_empaque, m.tipo_empaque, 'pallet') AS tipo_empaque,
                     COALESCE(rpm.unidad_por_bulto, m.unidad_por_bulto) AS unidad_por_bulto,
                     COALESCE(rpm.bultos_por_pallet, m.bultos_por_pallet) AS bultos_por_pallet
-                FROM dbo.material m
-                LEFT JOIN dbo.stock_deposito sd ON m.id_material = sd.id_material
-                OUTER APPLY (
-                    SELECT TOP 1 
-                        CAST(rsa.stock_ajustado AS FLOAT) AS stock_ajustado,
-                        rsa.fecha_creacion
-                    FROM dbo.rundown_stock_ajuste rsa
-                    WHERE rsa.id_material = m.id_material AND rsa.tipo_stock = 'planta'
-                    ORDER BY rsa.fecha DESC, rsa.fecha_creacion DESC
-                ) latest_adj
-                OUTER APPLY (
-                    SELECT TOP 1 
-                        p.id_proveedor,
-                        p.nombre,
-                        ISNULL(p.deposito_en_planta, 0) AS deposito_en_planta
-                    FROM (
-                        SELECT id_proveedor_principal AS id_proveedor, 1 AS prioridad FROM dbo.material WHERE id_material = m.id_material AND id_proveedor_principal IS NOT NULL
-                        UNION ALL
-                        SELECT id_proveedor, 2 AS prioridad FROM dbo.rundown_parametro_material WHERE id_material = m.id_material AND activo = 1
-                        UNION ALL
-                        SELECT id_proveedor, 3 AS prioridad FROM dbo.proveedor_material WHERE id_material = m.id_material AND activo = 1
-                    ) src
-                    JOIN dbo.proveedor p ON src.id_proveedor = p.id_proveedor
-                    ORDER BY src.prioridad ASC
-                ) prov
-                OUTER APPLY (
-                    SELECT TOP 1 
-                        rpm.id_parametro,
-                        rpm.lote_mts,
-                        rpm.tipo_empaque,
-                        rpm.unidad_por_bulto,
-                        rpm.bultos_por_pallet,
-                        CAST(rpm.stock_inicial_planta AS FLOAT) AS stock_inicial_planta
-                    FROM dbo.rundown_parametro_material rpm
-                    WHERE rpm.id_material = m.id_material AND rpm.activo = 1
-                      AND (prov.id_proveedor IS NULL OR rpm.id_proveedor = prov.id_proveedor)
-                    ORDER BY CASE WHEN rpm.id_proveedor = prov.id_proveedor THEN 0 ELSE 1 END, rpm.id_parametro DESC
-                ) rpm
+                {_SQL_FROM_STOCK}
                 WHERE {where_str}
                 ORDER BY m.id_material ASC
                 OFFSET ? ROWS FETCH NEXT ? ROWS ONLY
@@ -181,6 +188,28 @@ class StockRepository:
                 for r in rows
             ]
             return items, total
+        finally:
+            cursor.close()
+            conn.close()
+
+    def get_stock_total_por_material(self, materiales: List[str]) -> Dict[str, float]:
+        if not materiales:
+            return {}
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            resultado: Dict[str, float] = {}
+            for marcas, lote in lotes_in(materiales):
+                cursor.execute(
+                    f"""
+                    SELECT m.id_material, {_SQL_STOCK_TOTAL}
+                    {_SQL_FROM_STOCK}
+                    WHERE m.id_material IN ({marcas})
+                    """,
+                    lote,
+                )
+                resultado.update({str(r[0]).strip(): float(r[1] or 0.0) for r in cursor.fetchall()})
+            return resultado
         finally:
             cursor.close()
             conn.close()
