@@ -604,7 +604,9 @@ export function NewOrder() {
                   {previewEvaluatedItems.length === 0 ? (
                     <TableRow>
                       <TableCell colSpan={8} className="text-center py-4 text-slate-400">
-                        {loadingPreview ? "Calculando sugerencias de pedidos..." : "No se hallaron materiales configurados para el cálculo."}
+                        {loadingPreview
+                          ? "Calculando sugerencias de pedidos..."
+                          : "No hay materiales para calcular. La sugerencia solo incluye materiales cargados en el Rundown y marcados con «Gestión en depósito CL2» en Configuración de materiales."}
                       </TableCell>
                     </TableRow>
                   ) : (

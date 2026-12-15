@@ -386,10 +386,12 @@ export function SupplyOrderBom() {
     setIsProcessingDemand(true);
     try {
       const result = await consolidateSupply({ f1Files, f2Files });
-      setDemandItems(result.items);
-      setDailyColumns(result.columnas_diarias || []);
-      setTentativeColumns(result.columnas_tentativas || []);
-      setDateMap(result.columnas_fechas_map || {});
+      const resumen = await getSupplySummary();
+      setDemandItems(resumen.items);
+      setPeriodo(resumen.periodo);
+      setDailyColumns(resumen.columnas_diarias || []);
+      setTentativeColumns(resumen.columnas_tentativas || []);
+      setDateMap(resumen.columnas_fechas_map || {});
       setF1Files([]);
       setF2Files([]);
       toast.success(result.mensaje);

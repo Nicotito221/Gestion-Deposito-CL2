@@ -1212,7 +1212,7 @@ export function Remitos() {
                                   const val = parseFloat(e.target.value) || 0;
                                   setRecepcionItems((prev) =>
                                     prev.map((item) =>
-                                      item.id_material === it.id_material ? { ...item, recibida: val } : item
+                                      item.id_material === it.id_material ? { ...item, recibida: val, conforme: val === item.facturada } : item
                                     )
                                   );
                                 }}

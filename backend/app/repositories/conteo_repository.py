@@ -54,11 +54,12 @@ class ConteoRepository:
                     prov.id_proveedor,
                     prov.nombre AS nombre_proveedor,
                     ISNULL(prov.deposito_en_planta, 0) AS deposito_en_planta,
-                    CAST(ISNULL(exact_adj.stock_ajustado, ISNULL(prior_adj.stock_ajustado, ISNULL(rpm.stock_inicial_planta, 0.0))) AS FLOAT) AS stock_teorico,
+                    CAST(COALESCE(exact_adj.stock_ajustado, prior_adj.stock_ajustado, CAST(sd_planta.stock_planta AS FLOAT), rpm.stock_inicial_planta, 0.0) AS FLOAT) AS stock_teorico,
                     COALESCE(rpm_cfg.tipo_empaque, m.tipo_empaque, 'pallet') AS tipo_empaque,
                     CAST(COALESCE(rpm_cfg.lote_mts, m.lote_minimo, 1.0) AS FLOAT) AS lote_pallet,
                     CAST(rpm_cfg.bultos_por_pallet AS FLOAT) AS bultos_por_pallet
                 FROM dbo.material m
+                LEFT JOIN dbo.stock_deposito sd_planta ON sd_planta.id_material = m.id_material
                 OUTER APPLY (
                     SELECT TOP 1 
                         CAST(rsa.stock_ajustado AS FLOAT) AS stock_ajustado
@@ -145,11 +146,12 @@ class ConteoRepository:
                     prov.id_proveedor,
                     prov.nombre AS nombre_proveedor,
                     ISNULL(prov.deposito_en_planta, 0) AS deposito_en_planta,
-                    CAST(ISNULL(exact_adj.stock_ajustado, ISNULL(prior_adj.stock_ajustado, ISNULL(rpm.stock_inicial_planta, 0.0))) AS FLOAT) AS stock_teorico,
+                    CAST(COALESCE(exact_adj.stock_ajustado, prior_adj.stock_ajustado, CAST(sd_planta.stock_planta AS FLOAT), rpm.stock_inicial_planta, 0.0) AS FLOAT) AS stock_teorico,
                     COALESCE(rpm_cfg.tipo_empaque, m.tipo_empaque, 'pallet') AS tipo_empaque,
                     CAST(COALESCE(rpm_cfg.lote_mts, m.lote_minimo, 1.0) AS FLOAT) AS lote_pallet,
                     CAST(rpm_cfg.bultos_por_pallet AS FLOAT) AS bultos_por_pallet
                 FROM dbo.material m
+                LEFT JOIN dbo.stock_deposito sd_planta ON sd_planta.id_material = m.id_material
                 OUTER APPLY (
                     SELECT TOP 1 
                         CAST(rsa.stock_ajustado AS FLOAT) AS stock_ajustado
@@ -283,8 +285,9 @@ class ConteoRepository:
                         prov.id_proveedor,
                         prov.nombre AS nombre_proveedor,
                         ISNULL(prov.deposito_en_planta, 0) AS deposito_en_planta,
-                        CAST(ISNULL(exact_adj.stock_ajustado, ISNULL(prior_adj.stock_ajustado, ISNULL(rpm.stock_inicial_planta, 0.0))) AS FLOAT) AS stock_teorico
+                        CAST(COALESCE(exact_adj.stock_ajustado, prior_adj.stock_ajustado, CAST(sd_planta.stock_planta AS FLOAT), rpm.stock_inicial_planta, 0.0) AS FLOAT) AS stock_teorico
                     FROM dbo.material m
+                    LEFT JOIN dbo.stock_deposito sd_planta ON sd_planta.id_material = m.id_material
                     OUTER APPLY (
                         SELECT TOP 1 
                             CAST(rsa.stock_ajustado AS FLOAT) AS stock_ajustado

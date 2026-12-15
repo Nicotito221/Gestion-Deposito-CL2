@@ -740,7 +740,7 @@ export function Stock() {
                       <TableHead className="w-28 text-xs font-semibold text-slate-700">Tipo</TableHead>
                       <TableHead className="text-xs font-semibold text-slate-700">Material</TableHead>
                       <TableHead className="w-28 text-xs font-semibold text-slate-700 text-right">Cantidad</TableHead>
-                      <TableHead className="w-36 text-xs font-semibold text-slate-700 text-center">Saldo (Ant $\rightarrow$ Post)</TableHead>
+                      <TableHead className="w-36 text-xs font-semibold text-slate-700 text-center">Saldo (Ant → Post)</TableHead>
                       <TableHead className="w-36 text-xs font-semibold text-slate-700">Usuario</TableHead>
                       <TableHead className="text-xs font-semibold text-slate-700">Motivo / Detalle</TableHead>
                     </TableRow>

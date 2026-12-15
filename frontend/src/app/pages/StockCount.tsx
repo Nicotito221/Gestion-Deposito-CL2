@@ -837,7 +837,7 @@ export function StockCount() {
         <div className="flex items-center justify-between sm:justify-end gap-2 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100">
           <div className="flex items-center gap-1.5 px-2.5 py-1 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600">
             <User className="w-3.5 h-3.5 text-slate-400" />
-            <span className="font-semibold text-slate-800">Nicolás</span>
+            <span className="font-semibold text-slate-800">{currentUser?.nombre ?? "—"}</span>
             <span className="text-slate-300">·</span>
             <Clock className="w-3.5 h-3.5 text-slate-400" />
             <span className="font-mono">{currentTimeStr}</span>
@@ -2238,6 +2238,13 @@ export function StockCount() {
                     {sugerenciaData.materiales_a_pedir} materiales con requerimiento neto
                   </span>
                 </div>
+
+                {sugerenciaData.items.length === 0 && (
+                  <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                    Ningún material contado está marcado con «Gestión en depósito CL2». La sugerencia solo calcula pedidos para esos
+                    materiales: activalo en Configuración de materiales.
+                  </p>
+                )}
 
                 {sugerenciaData.items.map((item) => {
                   const hasExisting = item.pedidos_existentes.length > 0;
