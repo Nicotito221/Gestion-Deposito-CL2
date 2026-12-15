@@ -57,19 +57,26 @@ def _exec_fetch(sql: str, params: Tuple[Any, ...] = ()) -> Any:
 
 
 @pytest.fixture
-def limpieza() -> Iterator[None]:
-    yield
+def limpieza() -> Iterator[int]:
+    _exec(
+        "IF NOT EXISTS (SELECT 1 FROM dbo.rundown_seccion WHERE codigo = 'T10') "
+        "INSERT INTO dbo.rundown_seccion (codigo, nombre, descripcion, orden, activo) VALUES ('T10', 'T10', 'Prueba T10', 99, 1)"
+    )
+    id_seccion = int(_exec_fetch("SELECT id_seccion FROM dbo.rundown_seccion WHERE codigo = 'T10'")[0])
+    yield id_seccion
     _exec("DELETE FROM dbo.rundown_plan_semanal_linea WHERE id_producto = ?", (PRODUCTO,))
     _exec("DELETE FROM dbo.produccion_planificada WHERE id_producto = ?", (PRODUCTO,))
     _exec("DELETE FROM dbo.rundown_calendario_laboral WHERE fecha >= '2032-03-01' AND fecha < '2032-04-01'")
     _exec("DELETE FROM dbo.importacion_archivo WHERE nombre_archivo = 'T10 base'")
     _exec(
         "DELETE FROM dbo.importacion_archivo WHERE nombre_archivo = "
-        "'Plan Semanal ' + (SELECT nombre FROM dbo.rundown_seccion WHERE id_seccion = 1) "
-        "AND NOT EXISTS (SELECT 1 FROM dbo.produccion_planificada pp WHERE pp.id_importacion = importacion_archivo.id_importacion)"
+        "'Plan Semanal ' + (SELECT nombre FROM dbo.rundown_seccion WHERE id_seccion = ?) "
+        "AND NOT EXISTS (SELECT 1 FROM dbo.produccion_planificada pp WHERE pp.id_importacion = importacion_archivo.id_importacion)",
+        (id_seccion,),
     )
     _exec("DELETE FROM dbo.plan_mes_diario WHERE anio = ? AND mes = ?", (ANIO, MES))
     _exec("DELETE FROM dbo.producto WHERE id_producto = ?", (PRODUCTO,))
+    _exec("DELETE FROM dbo.rundown_seccion WHERE codigo = 'T10'")
 
 
 def test_calendario_con_detalle_inserta_promedio_sin_plan_semanal(limpieza):
@@ -86,7 +93,7 @@ def test_calendario_con_detalle_inserta_promedio_sin_plan_semanal(limpieza):
             "VALUES (?, ?, ?, ?, (SELECT TOP 1 id_usuario FROM dbo.usuario ORDER BY id_usuario), SYSUTCDATETIME())",
             (PRODUCTO, date(ANIO, MES, dia), cant, id_imp),
         )
-    repo.save_plan_semanal_linea(1, [PlanSemanalItemConfirm(sd="SD1", id_producto=PRODUCTO, fecha=date(ANIO, MES, 5), cantidad=500)])
+    repo.save_plan_semanal_linea(limpieza, [PlanSemanalItemConfirm(sd="SD1", id_producto=PRODUCTO, fecha=date(ANIO, MES, 5), cantidad=500)])
     repo.save_calendario_dias_con_suministro(ANIO, MES, [(date(ANIO, MES, 3), True, None, 0.5)])
     insertado = _fetch(
         "SELECT cantidad_planificada FROM dbo.produccion_planificada WHERE id_producto = ? AND fecha = ?",
@@ -99,7 +106,7 @@ def test_dos_sd_conservan_lineas_y_una_fila_de_plan(limpieza):
     repo = RundownRepository()
     f = date(ANIO, MES, 2)
     repo.save_plan_semanal_linea(
-        1,
+        limpieza,
         [
             PlanSemanalItemConfirm(sd="SD1", id_producto=PRODUCTO, fecha=f, cantidad=10),
             PlanSemanalItemConfirm(sd="SD2", id_producto=PRODUCTO, fecha=f, cantidad=5),
@@ -124,7 +131,7 @@ def test_dos_sd_conservan_lineas_y_una_fila_de_plan(limpieza):
 def test_calendario_no_cambia_suma_del_mes_tentativo(limpieza):
     repo = RundownRepository()
     _exec("IF NOT EXISTS (SELECT 1 FROM dbo.producto WHERE id_producto = ?) INSERT INTO dbo.producto (id_producto, nombre, descripcion, sector, activo) VALUES (?, ?, ?, 'T10', 1)", (PRODUCTO, PRODUCTO, PRODUCTO, PRODUCTO))
-    repo.save_plan_semanal_linea(1, [PlanSemanalItemConfirm(sd="SD1", id_producto=PRODUCTO, fecha=date(ANIO, MES, 2), cantidad=10)])
+    repo.save_plan_semanal_linea(limpieza, [PlanSemanalItemConfirm(sd="SD1", id_producto=PRODUCTO, fecha=date(ANIO, MES, 2), cantidad=10)])
     antes = _fetch("SELECT SUM(cantidad_planificada) FROM dbo.produccion_planificada WHERE fecha >= '2032-03-01' AND fecha < '2032-04-01'")[0]
     repo.save_calendario_dias_con_suministro(
         ANIO, MES, [(date(ANIO, MES, 3), True, None, 1.0), (date(ANIO, MES, 6), False, None, 1.0)]
@@ -136,8 +143,8 @@ def test_calendario_no_cambia_suma_del_mes_tentativo(limpieza):
 def test_plan_semanal_confirmado_dos_veces_no_duplica(limpieza):
     repo = RundownRepository()
     items = [PlanSemanalItemConfirm(sd="SD1", id_producto=PRODUCTO, fecha=date(ANIO, MES, 2), cantidad=10)]
-    repo.save_plan_semanal_linea(1, items)
+    repo.save_plan_semanal_linea(limpieza, items)
     primero = _fetch("SELECT COUNT(*) FROM dbo.rundown_plan_semanal_linea WHERE id_producto = ?", (PRODUCTO,))[0]
-    repo.save_plan_semanal_linea(1, items)
+    repo.save_plan_semanal_linea(limpieza, items)
     segundo = _fetch("SELECT COUNT(*) FROM dbo.rundown_plan_semanal_linea WHERE id_producto = ?", (PRODUCTO,))[0]
     assert primero == segundo == 1
