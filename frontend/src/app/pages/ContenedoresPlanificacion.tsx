@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Calendar, CheckCircle2, FileSpreadsheet, Loader2, Pencil, RefreshCw, Save, Settings2, Ship, Sparkles, Upload, X } from "lucide-react";
+import { Calendar, CheckCircle2, FileSpreadsheet, ListChecks, Loader2, Pencil, RefreshCw, Save, Settings2, Ship, Sparkles, Upload, X } from "lucide-react";
 import { toast } from "sonner";
 import { ReglasTraccionPanel } from "../components/ReglasTraccionPanel";
 import { SelectorSemana } from "../components/SelectorSemana";
+import { GestionContenedoresDialog } from "../components/contenedores/GestionContenedoresDialog";
 import { ImportacionesPanel } from "../components/contenedores/ImportacionesPanel";
 import { RundownContenedores } from "../components/contenedores/RundownContenedores";
 import { ORIGENES_BASE, ORIGENES_EXCLUIDOS, SelectorOrigen } from "../components/contenedores/SelectorOrigen";
@@ -85,6 +86,7 @@ export function ContenedoresPlanificacion() {
   const [pestana, setPestana] = useState<string>("plan");
   const [fechaLunes, setFechaLunes] = useState<string>(() => lunesActualOSiguiente());
   const [origenFiltro, setOrigenFiltro] = useState<string>("");
+  const [gestionAbierta, setGestionAbierta] = useState<boolean>(false);
   const [incluirTransito, setIncluirTransito] = useState<boolean>(false);
 
   const [contenedores, setContenedores] = useState<ContenedorItem[]>([]);
@@ -500,6 +502,23 @@ export function ContenedoresPlanificacion() {
     simular(asignacion);
   }, [cargarPool, simular, asignacion]);
 
+  const alCambiarActivacion = useCallback(
+    (desactivados: number[]) => {
+      if (!sucio) {
+        cargarPlan();
+        cargarPool();
+        return;
+      }
+      const quitar = new Set(desactivados);
+      const nueva: AsignacionSemana = {};
+      for (const [dia, ids] of Object.entries(asignacion)) nueva[Number(dia)] = ids.filter((id) => !quitar.has(id));
+      setAsignacion(nueva);
+      cargarPool();
+      simular(nueva);
+    },
+    [sucio, asignacion, cargarPlan, cargarPool, simular]
+  );
+
   const puedeExportar = modoTodos ? planesSemana.length > 0 : planGuardado !== null;
   const ocupado = cargando || accion;
 
@@ -580,6 +599,13 @@ export function ContenedoresPlanificacion() {
         </div>
       </div>
 
+      <GestionContenedoresDialog
+        origen={origenFiltro.toUpperCase()}
+        abierto={gestionAbierta}
+        onCambiarAbierto={setGestionAbierta}
+        onCambio={alCambiarActivacion}
+      />
+
       <Tabs value={pestana} onValueChange={setPestana} className="space-y-4">
         <TabsList className="bg-slate-100 p-1 border border-slate-200">
           <TabsTrigger value="plan" className="text-xs gap-1.5">
@@ -621,6 +647,10 @@ export function ContenedoresPlanificacion() {
                 <Badge variant="outline" className="text-xs h-8 px-3">
                   {totalAsignados} asignados
                 </Badge>
+                <Button variant="outline" size="sm" className="h-8 text-xs" onClick={() => setGestionAbierta(true)}>
+                  <ListChecks className="w-3.5 h-3.5" />
+                  Contenedores
+                </Button>
                 <Button variant="outline" size="sm" className="h-8 text-xs" onClick={() => setMostrarReglas((v) => !v)}>
                   <Settings2 className="w-3.5 h-3.5" />
                   Reglas por origen

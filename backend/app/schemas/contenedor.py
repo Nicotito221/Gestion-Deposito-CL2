@@ -285,3 +285,38 @@ class ReglasTraccionOut(BaseModel):
 class ReglasTraccionUpdate(BaseModel):
     reglas: List[ReglaTraccionOrigen]
     ventanas: Optional[List[VentanaOrigen]] = None
+
+
+MotivoDesactivacion = Literal["YA_TRACCIONADO", "RETENIDO", "OTRO"]
+
+
+class DesactivarContenedoresIn(BaseModel):
+    motivo: MotivoDesactivacion
+    detalle: Optional[str] = Field(None, max_length=255)
+
+    @model_validator(mode="after")
+    def _detalle_si_es_otro(self) -> "DesactivarContenedoresIn":
+        self.detalle = (self.detalle or "").strip() or None
+        if self.motivo == "OTRO" and not self.detalle:
+            raise ValueError("Con el motivo Otro hay que escribir el detalle.")
+        return self
+
+
+class CambioActivacionOut(BaseModel):
+    contenedores: List[str]
+    mensaje: str
+
+
+class ContenedorGestionOut(BaseModel):
+    id_contenedor: int
+    numero_contenedor: str
+    id_factura: int
+    numero_factura: Optional[str] = None
+    origen: Optional[str] = None
+    fecha_arribo: Optional[datetime.date] = None
+    desactivado: bool
+    en_plan_confirmado: bool
+    motivo: Optional[MotivoDesactivacion] = None
+    detalle: Optional[str] = None
+    usuario: Optional[str] = None
+    fecha: Optional[datetime.datetime] = None

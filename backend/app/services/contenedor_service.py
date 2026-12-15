@@ -19,7 +19,10 @@ from app.repositories.stock_repository import StockRepository
 from app.services.rundown_simulacion import calcular_cobertura
 from app.schemas.contenedor import (
     VENTANA_DIAS_DEFAULT,
+    CambioActivacionOut,
+    ContenedorGestionOut,
     ContenedorOut,
+    DesactivarContenedoresIn,
     FacturaPrevisualizableOut,
     ContenedorPnConversionCreate,
     ContenedorPnConversionOut,
@@ -222,7 +225,8 @@ class ContenedorService:
         resultado: Dict[str, Dict[datetime.date, Tuple[Decimal, Decimal]]] = {}
         for periodo in sorted({f"{f.year:04d}-{f.month:02d}" for f in fechas}):
             reporte = rundown.get_supplier_rundown(
-                identifier="TODOS", alcance="total", periodo=periodo, materiales=set(materiales)
+                identifier="TODOS", alcance="total", periodo=periodo, materiales=set(materiales),
+                incluir_contenedores=False,
             )
             anio_p, mes_p = int(periodo[:4]), int(periodo[5:7])
             vispera_mes = datetime.date(anio_p, mes_p, 1) - datetime.timedelta(days=1)
@@ -724,6 +728,45 @@ class ContenedorService:
         )
         return resumen
 
+    def listar_gestion(self, origen: Optional[str] = None) -> List[ContenedorGestionOut]:
+        return self.repo.get_contenedores_gestion(origen)
+
+    def desactivar_contenedores(
+        self, ids: List[int], datos: DesactivarContenedoresIn, id_usuario: Optional[int]
+    ) -> CambioActivacionOut:
+        cambiados = self.repo.desactivar_contenedores(ids, datos.motivo, datos.detalle, id_usuario)
+        if not cambiados:
+            return CambioActivacionOut(contenedores=[], mensaje="Ningún contenedor cambió: ya estaban desactivados.")
+        self._invalidar_cache()
+        detalle = f" — {datos.detalle}" if datos.detalle else ""
+        self._auditar(
+            ",".join(cambiados)[:50], "modificacion", id_usuario,
+            f"Desactivado ({datos.motivo}): {', '.join(cambiados)}{detalle}",
+        )
+        return CambioActivacionOut(contenedores=cambiados, mensaje=f"{len(cambiados)} contenedor(es) desactivado(s).")
+
+    def reactivar_contenedores(self, ids: List[int], id_usuario: Optional[int]) -> CambioActivacionOut:
+        cambiados = self.repo.reactivar_contenedores(ids)
+        if not cambiados:
+            return CambioActivacionOut(contenedores=[], mensaje="Ningún contenedor cambió: ya estaban activos.")
+        self._invalidar_cache()
+        self._auditar(",".join(cambiados)[:50], "modificacion", id_usuario, f"Reactivado: {', '.join(cambiados)}")
+        return CambioActivacionOut(contenedores=cambiados, mensaje=f"{len(cambiados)} contenedor(es) reactivado(s).")
+
+    def _ids_factura(self, id_factura: int) -> List[int]:
+        ids = self.repo.ids_contenedores_factura(id_factura)
+        if not ids:
+            raise LookupError("La factura no tiene contenedores.")
+        return ids
+
+    def desactivar_factura(
+        self, id_factura: int, datos: DesactivarContenedoresIn, id_usuario: Optional[int]
+    ) -> CambioActivacionOut:
+        return self.desactivar_contenedores(self._ids_factura(id_factura), datos, id_usuario)
+
+    def reactivar_factura(self, id_factura: int, id_usuario: Optional[int]) -> CambioActivacionOut:
+        return self.reactivar_contenedores(self._ids_factura(id_factura), id_usuario)
+
     def quitar_previsualizacion(self, id_factura: int, id_usuario: Optional[int] = None) -> bool:
         quitada = self.repo.quitar_previsualizacion(id_factura)
         if quitada:
@@ -955,6 +998,8 @@ class ContenedorService:
                 problemas.append(f"{numero}: ya no existe")
             elif origen_plan and datos.origen != origen_plan:
                 problemas.append(f"{numero}: es de {datos.origen or 'origen desconocido'}, no de {origen_plan}")
+            elif datos.desactivado:
+                problemas.append(f"{numero}: está desactivado")
             elif datos.cancelado:
                 problemas.append(f"{numero}: está cancelado en el V-T Shipment")
             elif datos.sin_eta:

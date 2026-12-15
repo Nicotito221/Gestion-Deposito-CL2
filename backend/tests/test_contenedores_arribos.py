@@ -280,6 +280,7 @@ def test_guardar_acepta_desde_el_dia_de_la_eta():
         (Disponibilidad("TH", None, False, True), "cancelado"),
         (Disponibilidad("TH", None, True, False), "no tiene ETA"),
         (Disponibilidad("JP", None, False, False), "es de JP"),
+        (Disponibilidad("TH", None, False, False, True), "está desactivado"),
     ],
 )
 def test_guardar_rechaza_cancelados_sin_eta_y_de_otro_origen(disponibilidad: Disponibilidad, mensaje: str):

@@ -137,7 +137,10 @@ def test_cada_dia_toma_el_cierre_total_del_rundown_y_guarda_el_resultado(monkeyp
     llamadas: List[str] = []
 
     class RundownFalso:
-        def get_supplier_rundown(self, identifier: str, alcance: str, periodo: str, materiales: set) -> object:
+        def get_supplier_rundown(
+            self, identifier: str, alcance: str, periodo: str, materiales: set, incluir_contenedores: bool = True
+        ) -> object:
+            assert not incluir_contenedores
             llamadas.append(periodo)
             dias = [_Celda(domingo, 100, 0), _Celda(LUNES, 90, 10), _Celda(martes, 140, 5)]
             return type("Reporte", (), {"materiales": [_Material("MAT-1", dias)]})()
@@ -158,7 +161,9 @@ def test_semana_que_arranca_el_primero_toma_la_apertura_del_mes(monkeypatch):
     domingo = lunes - datetime.timedelta(days=1)
 
     class RundownFalso:
-        def get_supplier_rundown(self, identifier: str, alcance: str, periodo: str, materiales: set) -> object:
+        def get_supplier_rundown(
+            self, identifier: str, alcance: str, periodo: str, materiales: set, incluir_contenedores: bool = True
+        ) -> object:
             if periodo == "2033-07":
                 return type("Reporte", (), {"materiales": []})()
             return type("Reporte", (), {"materiales": [_Material("MAT-1", [_Celda(lunes, 70, 30)], stock_inicial=100)]})()

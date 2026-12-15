@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from app.repositories.despacho_repository import DespachoRepository
 from app.repositories.rundown_repository import RundownRepository, clave_factura
@@ -24,6 +24,80 @@ class ContextoRundown:
     transito_facturas: Dict[Tuple[str, date, str], Set[str]] = field(default_factory=dict)
     envios_planta: Dict[Tuple[str, date], float] = field(default_factory=dict)
     envios_planta_meta: Dict[Tuple[str, date], Dict[str, Any]] = field(default_factory=dict)
+
+
+class ArriboContenedor(NamedTuple):
+    id_material: str
+    fecha: date
+    factura_numero: Optional[str]
+    numero_contenedor: str
+    cantidad: float
+
+
+def combinar_arribos_contenedores(
+    transitos: List[RundownTransitoOut],
+    arribos: List[ArriboContenedor],
+    proveedor_por_material: Dict[str, int],
+    desde: date,
+    hasta: date,
+) -> List[RundownTransitoOut]:
+    arribos = [a for a in arribos if a.id_material in proveedor_por_material]
+    planificado: Dict[Tuple[str, str], float] = {}
+    for a in arribos:
+        if a.factura_numero:
+            clave = (a.id_material, clave_factura(a.factura_numero))
+            planificado[clave] = planificado.get(clave, 0.0) + a.cantidad
+
+    resultado: List[RundownTransitoOut] = []
+    for t in sorted(transitos, key=lambda x: x.fecha_eta):
+        clave = (t.id_material, clave_factura(t.factura_numero))
+        pendiente = planificado.get(clave, 0.0) if t.destino != "planta" and t.factura_numero else 0.0
+        if pendiente <= 0:
+            resultado.append(t)
+            continue
+        descuento = min(pendiente, t.cantidad)
+        planificado[clave] = pendiente - descuento
+        if t.cantidad - descuento > 0:
+            resultado.append(t.model_copy(update={"cantidad": t.cantidad - descuento}))
+
+    agrupados: Dict[Tuple[str, date, str], List[ArriboContenedor]] = {}
+    for a in arribos:
+        if desde <= a.fecha <= hasta:
+            agrupados.setdefault((a.id_material, a.fecha, clave_factura(a.factura_numero)), []).append(a)
+    for (material, fecha, factura), grupo in sorted(agrupados.items()):
+        contenedores = ", ".join(sorted({a.numero_contenedor for a in grupo}))
+        resultado.append(
+            RundownTransitoOut(
+                id_transito=0,
+                id_proveedor=proveedor_por_material[material],
+                id_material=material,
+                fecha_eta=fecha.isoformat(),
+                tipo_via="Maritimo",
+                factura_numero=factura or None,
+                cantidad=sum(a.cantidad for a in grupo),
+                observacion=f"Plan de contenedores: {contenedores}",
+                estado="confirmado",
+            )
+        )
+    return resultado
+
+
+def _transitos_con_contenedores(
+    repo: RundownRepository,
+    params: List[Dict[str, Any]],
+    prov_ids: List[int],
+    desde: date,
+    hasta: date,
+    incluir_contenedores: bool,
+) -> List[RundownTransitoOut]:
+    transitos = repo.get_transitos(prov_ids, desde, hasta) if prov_ids else []
+    if not incluir_contenedores or not params:
+        return transitos
+    proveedor_por_material: Dict[str, int] = {}
+    for p in params:
+        proveedor_por_material.setdefault(p["id_material"], int(p["id_proveedor"]))
+    arribos = [ArriboContenedor(*fila) for fila in repo.get_arribos_contenedores_confirmados(sorted(proveedor_por_material))]
+    return combinar_arribos_contenedores(transitos, arribos, proveedor_por_material, desde, hasta)
 
 
 def rango_fechas(desde: date, hasta: date) -> List[date]:
@@ -66,6 +140,7 @@ def cargar_contexto(
     desde: date,
     hasta: date,
     ajustes: Optional[Dict[Tuple[int, date, str], float]] = None,
+    incluir_contenedores: bool = True,
 ) -> ContextoRundown:
     productos = sorted({p["id_producto"] for param in params for p in param.get("productos", [])})
     materiales = sorted({param["id_material"] for param in params})
@@ -92,7 +167,7 @@ def cargar_contexto(
         plan_vehiculos=plan_vehiculos,
         despachos=despacho_repo.get_diario(productos, desde, hasta) if productos else {},
         consumos_manuales=repo.get_consumos_manuales(materiales, desde, hasta) if materiales else {},
-        transitos=repo.get_transitos(prov_ids, desde, hasta) if prov_ids else [],
+        transitos=_transitos_con_contenedores(repo, params, prov_ids, desde, hasta, incluir_contenedores),
         ajustes=ajustes if ajustes is not None else (repo.get_stock_ajustes(prov_ids, desde, hasta) if prov_ids else {}),
         entregas_planta=repo.get_entregas_pedidos_planta(prov_ids, desde, hasta) if prov_ids else {},
     )

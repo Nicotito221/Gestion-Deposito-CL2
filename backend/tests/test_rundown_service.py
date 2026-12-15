@@ -122,6 +122,9 @@ class RepoFalso:
     def get_stock_ajustes(self, ids: Any, desde: date, hasta: date) -> Dict[Tuple[int, date, str], float]:
         return {k: v for k, v in self.ajustes.items() if desde <= k[1] <= hasta}
 
+    def get_arribos_contenedores_confirmados(self, materiales: List[str]) -> List[Any]:
+        return []
+
     def get_transitos(self, ids: Any, desde: date, hasta: date) -> List[RundownTransitoOut]:
         return [t for t in self.transitos if desde <= date.fromisoformat(t.fecha_eta) <= hasta]
 

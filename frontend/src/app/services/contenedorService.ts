@@ -430,6 +430,70 @@ export async function quitarPrevisualizacion(idFactura: number): Promise<void> {
   if (!res.ok) await leerJson<unknown>(res, "Error al quitar la previsualización");
 }
 
+export type MotivoDesactivacion = "YA_TRACCIONADO" | "RETENIDO" | "OTRO";
+
+export const MOTIVOS_DESACTIVACION: Record<MotivoDesactivacion, string> = {
+  YA_TRACCIONADO: "Ya traccionado con el Excel",
+  RETENIDO: "Retenido",
+  OTRO: "Otro",
+};
+
+export interface DesactivarContenedoresIn {
+  motivo: MotivoDesactivacion;
+  detalle?: string | null;
+}
+
+export interface CambioActivacionOut {
+  contenedores: string[];
+  mensaje: string;
+}
+
+export interface ContenedorGestion {
+  id_contenedor: number;
+  numero_contenedor: string;
+  id_factura: number;
+  numero_factura: string | null;
+  origen: string | null;
+  fecha_arribo: string | null;
+  desactivado: boolean;
+  en_plan_confirmado: boolean;
+  motivo: MotivoDesactivacion | null;
+  detalle: string | null;
+  usuario: string | null;
+  fecha: string | null;
+}
+
+export async function getContenedoresGestion(origen?: string): Promise<ContenedorGestion[]> {
+  const qs = origen ? `?${new URLSearchParams({ origen }).toString()}` : "";
+  const res = await apiFetch(`${URL_CONTENEDORES}/gestion${qs}`);
+  return leerJson<ContenedorGestion[]>(res, "Error al listar los contenedores");
+}
+
+async function cambiarActivacion(ruta: string, datos: DesactivarContenedoresIn | null, error: string): Promise<CambioActivacionOut> {
+  const res = await apiFetch(`${URL_CONTENEDORES}/${ruta}`, {
+    method: "POST",
+    headers: datos ? JSON_HEADERS : undefined,
+    body: datos ? JSON.stringify(datos) : undefined,
+  });
+  return leerJson<CambioActivacionOut>(res, error);
+}
+
+export function desactivarContenedor(idContenedor: number, datos: DesactivarContenedoresIn): Promise<CambioActivacionOut> {
+  return cambiarActivacion(`${idContenedor}/desactivar`, datos, "Error al desactivar el contenedor");
+}
+
+export function reactivarContenedor(idContenedor: number): Promise<CambioActivacionOut> {
+  return cambiarActivacion(`${idContenedor}/reactivar`, null, "Error al reactivar el contenedor");
+}
+
+export function desactivarFactura(idFactura: number, datos: DesactivarContenedoresIn): Promise<CambioActivacionOut> {
+  return cambiarActivacion(`facturas/${idFactura}/desactivar`, datos, "Error al desactivar la factura");
+}
+
+export function reactivarFactura(idFactura: number): Promise<CambioActivacionOut> {
+  return cambiarActivacion(`facturas/${idFactura}/reactivar`, null, "Error al reactivar la factura");
+}
+
 export async function getReglasTraccion(fechaLunes?: string): Promise<ReglasTraccionOut> {
   const qs = fechaLunes ? `?${new URLSearchParams({ fecha_lunes: fechaLunes }).toString()}` : "";
   const res = await apiFetch(`${URL_CONTENEDORES}/reglas-traccion${qs}`);

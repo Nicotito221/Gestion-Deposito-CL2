@@ -96,6 +96,7 @@ class RundownService:
         periodo: Optional[str] = None,
         id_seccion: Optional[int] = None,
         materiales: Optional[Set[str]] = None,
+        incluir_contenedores: bool = True,
     ) -> RundownSupplierReport:
         is_multi_prov = str(identifier).upper() in ["TODOS", "ALL"]
         proveedor: Dict[str, Any] = {}
@@ -171,7 +172,9 @@ class RundownService:
         anclas = {p["id_parametro"]: ancla_material(p, ajustes, d_start) for p in parametros}
         desde_sim = min([a[0] + timedelta(days=1) for a in anclas.values()] + [d_start])
         hasta_sim = max(fechas_base + [d_end])
-        ctx = cargar_contexto(self._repo, self._despacho_repo, parametros, prov_ids, desde_sim, hasta_sim, ajustes)
+        ctx = cargar_contexto(
+            self._repo, self._despacho_repo, parametros, prov_ids, desde_sim, hasta_sim, ajustes, incluir_contenedores
+        )
         cant_laborales = sum(1 for f in fechas_mes if f in ctx.laborales)
 
         material_grids: List[RundownMaterialGrid] = []

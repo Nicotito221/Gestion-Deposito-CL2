@@ -1,12 +1,15 @@
 import datetime
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 
 from app.core.auth_deps import id_usuario_de, require_editor_planificacion
 from app.core.errors import error_interno
 from app.schemas.contenedor import (
+    CambioActivacionOut,
+    ContenedorGestionOut,
+    DesactivarContenedoresIn,
     FacturaPrevisualizableOut,
     PrevisualizacionFacturaIn,
     ProyeccionMensualOut,
@@ -241,6 +244,79 @@ def delete_previsualizacion(
         raise
     except Exception as e:
         raise error_interno("Error al quitar la previsualización", e)
+
+
+@router.get("/gestion", response_model=List[ContenedorGestionOut])
+def get_gestion_contenedores(
+    origen: Optional[str] = Query(None, max_length=50),
+    _: Dict[str, Any] = Depends(require_editor_planificacion),
+    service: ContenedorService = Depends(get_contenedor_service),
+) -> List[ContenedorGestionOut]:
+    try:
+        return service.listar_gestion(origen)
+    except Exception as e:
+        raise error_interno("Error al listar los contenedores", e)
+
+
+def _cambiar_activacion(accion: Callable[[], CambioActivacionOut], mensaje_error: str) -> CambioActivacionOut:
+    try:
+        return accion()
+    except LookupError as le:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(le))
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(ve))
+    except Exception as e:
+        raise error_interno(mensaje_error, e)
+
+
+@router.post("/facturas/{id_factura}/desactivar", response_model=CambioActivacionOut)
+def desactivar_factura(
+    id_factura: int,
+    datos: DesactivarContenedoresIn,
+    current_user: Dict[str, Any] = Depends(require_editor_planificacion),
+    service: ContenedorService = Depends(get_contenedor_service),
+) -> CambioActivacionOut:
+    return _cambiar_activacion(
+        lambda: service.desactivar_factura(id_factura, datos, id_usuario_de(current_user)),
+        "Error al desactivar la factura",
+    )
+
+
+@router.post("/facturas/{id_factura}/reactivar", response_model=CambioActivacionOut)
+def reactivar_factura(
+    id_factura: int,
+    current_user: Dict[str, Any] = Depends(require_editor_planificacion),
+    service: ContenedorService = Depends(get_contenedor_service),
+) -> CambioActivacionOut:
+    return _cambiar_activacion(
+        lambda: service.reactivar_factura(id_factura, id_usuario_de(current_user)),
+        "Error al reactivar la factura",
+    )
+
+
+@router.post("/{id_contenedor}/desactivar", response_model=CambioActivacionOut)
+def desactivar_contenedor(
+    id_contenedor: int,
+    datos: DesactivarContenedoresIn,
+    current_user: Dict[str, Any] = Depends(require_editor_planificacion),
+    service: ContenedorService = Depends(get_contenedor_service),
+) -> CambioActivacionOut:
+    return _cambiar_activacion(
+        lambda: service.desactivar_contenedores([id_contenedor], datos, id_usuario_de(current_user)),
+        "Error al desactivar el contenedor",
+    )
+
+
+@router.post("/{id_contenedor}/reactivar", response_model=CambioActivacionOut)
+def reactivar_contenedor(
+    id_contenedor: int,
+    current_user: Dict[str, Any] = Depends(require_editor_planificacion),
+    service: ContenedorService = Depends(get_contenedor_service),
+) -> CambioActivacionOut:
+    return _cambiar_activacion(
+        lambda: service.reactivar_contenedores([id_contenedor], id_usuario_de(current_user)),
+        "Error al reactivar el contenedor",
+    )
 
 
 @router.post("/sugerir", response_model=SimulacionRundownOut)

@@ -231,3 +231,125 @@ def test_la_base_impide_confirmar_un_contenedor_en_dos_planes(cliente):
     _confirmar_en_plan(CONT_ACTIVO, 1)
     with pytest.raises(pyodbc.Error):
         _confirmar_en_plan(CONT_ACTIVO, 2)
+
+
+def _cargar_activo(cliente: Dict[str, Any]) -> None:
+    _subir(cliente, "/api/contenedores/importar-shipment", "vt.xlsx", _shipment_activo(), {"hojas": ORIGEN})
+    packing = _xlsx({"Inbound Plan": [
+        ("CONTAINER NO", "PN", "TOTAL QTY", "ETA", "INVOICE NO"),
+        (CONT_ACTIVO, "ZX-PN-1", 10, None, FACTURAS[1]),
+    ]})
+    _subir(cliente, "/api/contenedores/importar-packing-list", "inbound.xlsx", packing, {"origen": ORIGEN})
+
+
+def _requiere_migracion_36() -> None:
+    if not e._fetch_all("SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.contenedor') AND name = 'desactivado'"):
+        pytest.skip("falta aplicar la migracion 36")
+
+
+def _desactivado(contenedor: str) -> bool:
+    return bool(e._fetch_all("SELECT desactivado FROM dbo.contenedor WHERE numero_contenedor = ?", (contenedor,))[0][0])
+
+
+def _disponibles(cliente: Dict[str, Any]) -> set:
+    r = cliente["client"].get(
+        "/api/contenedores/disponibles", headers=cliente["h"], params={"origen": ORIGEN, "arribados_only": "false"},
+    )
+    assert r.status_code == 200, r.text
+    return {c["numero_contenedor"] for c in r.json()}
+
+
+def test_contenedor_desactivado_no_aparece_disponible_ni_se_reactiva_con_el_shipment(cliente):
+    _requiere_migracion_36()
+    _cargar_activo(cliente)
+    assert CONT_ACTIVO in _disponibles(cliente)
+
+    e._exec(
+        "UPDATE dbo.contenedor SET desactivado = 1, motivo_desactivado = 'YA_TRACCIONADO' WHERE numero_contenedor = ?",
+        (CONT_ACTIVO,),
+    )
+    assert CONT_ACTIVO not in _disponibles(cliente)
+
+    _cargar_activo(cliente)
+    assert _desactivado(CONT_ACTIVO)
+    assert CONT_ACTIVO not in _disponibles(cliente)
+
+
+def _id_contenedor(contenedor: str) -> int:
+    return int(e._fetch_all("SELECT id_contenedor FROM dbo.contenedor WHERE numero_contenedor = ?", (contenedor,))[0][0])
+
+
+def test_no_desactiva_un_contenedor_confirmado(cliente):
+    _requiere_migracion_36()
+    _cargar_activo(cliente)
+    _confirmar_en_plan(CONT_ACTIVO, 1)
+    r = cliente["client"].post(
+        f"/api/contenedores/{_id_contenedor(CONT_ACTIVO)}/desactivar", headers=cliente["h"], json={"motivo": "RETENIDO"},
+    )
+    assert r.status_code == 409, r.text
+    assert "Modificar plan" in r.json()["detail"]
+    assert not _desactivado(CONT_ACTIVO)
+
+
+def test_desactivar_lo_saca_de_los_borradores_y_reactivar_lo_devuelve(cliente):
+    _requiere_migracion_36()
+    _cargar_activo(cliente)
+    _confirmar_en_plan(CONT_ACTIVO, 1)
+    e._exec("UPDATE dbo.plan_traccion_semanal SET estado = 'Borrador' WHERE origen = ?", (ORIGEN,))
+    id_cont = _id_contenedor(CONT_ACTIVO)
+
+    r = cliente["client"].post(
+        f"/api/contenedores/{id_cont}/desactivar", headers=cliente["h"],
+        json={"motivo": "OTRO", "detalle": "Lo traccionamos con el Excel"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["contenedores"] == [CONT_ACTIVO]
+    assert e._fetch_all("SELECT COUNT(*) FROM dbo.plan_traccion_detalle WHERE id_contenedor = ?", (id_cont,))[0][0] == 0
+
+    r = cliente["client"].get("/api/contenedores/gestion", headers=cliente["h"], params={"origen": ORIGEN})
+    fila = next(c for c in r.json() if c["numero_contenedor"] == CONT_ACTIVO)
+    assert fila["desactivado"] is True
+    assert fila["motivo"] == "OTRO"
+    assert fila["detalle"] == "Lo traccionamos con el Excel"
+
+    r = cliente["client"].post(f"/api/contenedores/{id_cont}/reactivar", headers=cliente["h"])
+    assert r.status_code == 200, r.text
+    assert not _desactivado(CONT_ACTIVO)
+    assert CONT_ACTIVO in _disponibles(cliente)
+
+
+def test_desactivar_factura_entera(cliente):
+    _requiere_migracion_36()
+    _cargar_activo(cliente)
+    id_factura = int(e._fetch_all(
+        "SELECT id_factura FROM dbo.contenedor WHERE numero_contenedor = ?", (CONT_ACTIVO,)
+    )[0][0])
+    r = cliente["client"].post(
+        f"/api/contenedores/facturas/{id_factura}/desactivar", headers=cliente["h"], json={"motivo": "YA_TRACCIONADO"},
+    )
+    assert r.status_code == 200, r.text
+    assert _desactivado(CONT_ACTIVO)
+    r = cliente["client"].post("/api/contenedores/facturas/999999999/reactivar", headers=cliente["h"])
+    assert r.status_code == 404
+
+
+def test_fusion_de_duplicados_conserva_la_desactivacion(cliente):
+    _requiere_migracion_36()
+    eta = get_argentina_today() + timedelta(days=3)
+
+    def shipment(filas: List[Tuple[Any, ...]]) -> bytes:
+        return _xlsx({ORIGEN: [("CONTAINER", "CONTAINER ALT", "EXPORT INVOICE", "STATUS", "ETA BSAS REV", "VESSEL"), *filas]})
+
+    _subir(cliente, "/api/contenedores/importar-shipment", "vt.xlsx",
+           shipment([(CONT_FUTURO, None, FACTURAS[1], "EN TRANSITO", eta, "BUQUE B")]), {"hojas": ORIGEN})
+    e._exec(
+        "UPDATE dbo.contenedor SET desactivado = 1, motivo_desactivado = 'YA_TRACCIONADO' WHERE numero_contenedor = ?",
+        (CONT_FUTURO,),
+    )
+    _subir(cliente, "/api/contenedores/importar-shipment", "vt.xlsx",
+           shipment([(CONT_ACTIVO, None, FACTURAS[0], "EN TRANSITO", eta, "BUQUE A")]), {"hojas": ORIGEN})
+    _subir(cliente, "/api/contenedores/importar-shipment", "vt.xlsx",
+           shipment([(CONT_ACTIVO, CONT_FUTURO, FACTURAS[0], "EN TRANSITO", eta, "BUQUE A")]), {"hojas": ORIGEN})
+
+    assert e._fetch_all("SELECT COUNT(*) FROM dbo.contenedor WHERE numero_contenedor = ?", (CONT_FUTURO,))[0][0] == 0
+    assert _desactivado(CONT_ACTIVO)

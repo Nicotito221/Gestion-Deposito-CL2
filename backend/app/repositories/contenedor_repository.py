@@ -12,6 +12,7 @@ from app.schemas.contenedor import (
     PALABRAS_SIN_ARRIBO,
     VENTANA_DIAS_DEFAULT,
     ContenedorDetalleOut,
+    ContenedorGestionOut,
     ContenedorOut,
     ContenedorPnConversionOut,
     PlanTraccionDetalleItem,
@@ -45,6 +46,7 @@ _SQL_DISPONIBILIDAD = f"""
            {_SQL_PROVISORIA} AS provisoria,
            {_SQL_YA_ARRIBO} AS ya_arribo,
            {_SQL_CANCELADO} AS cancelado,
+           c.desactivado,
            COALESCE(c.estado_tracking, f.estado_tracking) AS estado_tracking,
            COALESCE(c.vessel, f.vessel) AS vessel
     FROM dbo.contenedor c
@@ -68,6 +70,7 @@ class Disponibilidad(NamedTuple):
     disponible_desde: Optional[datetime.date]
     sin_eta: bool
     cancelado: bool
+    desactivado: bool = False
 
 
 class MapaMateriales:
@@ -532,6 +535,18 @@ class ContenedorRepository:
                         (keep_id, drop_id, keep_id),
                     )
                     cursor.execute("DELETE FROM dbo.plan_traccion_detalle WHERE id_contenedor = ?", (drop_id,))
+                    cursor.execute(
+                        """
+                        UPDATE k
+                        SET desactivado = 1, motivo_desactivado = d.motivo_desactivado,
+                            detalle_desactivado = d.detalle_desactivado,
+                            id_usuario_desactivo = d.id_usuario_desactivo, fecha_desactivado = d.fecha_desactivado
+                        FROM dbo.contenedor k
+                        INNER JOIN dbo.contenedor d ON d.id_contenedor = ?
+                        WHERE k.id_contenedor = ? AND d.desactivado = 1 AND k.desactivado = 0
+                        """,
+                        (drop_id, keep_id),
+                    )
                     cursor.execute("DELETE FROM dbo.contenedor WHERE id_contenedor = ?", (drop_id,))
                     cambios_cont.pop(drop_id, None)
                     for clave, valor in list(existing_by_num.items()):
@@ -878,6 +893,7 @@ class ContenedorRepository:
             FROM base b
             LEFT JOIN dbo.contenedor_origen_ventana v ON v.origen = b.origen
             WHERE b.cancelado = 0
+              AND b.desactivado = 0
               AND (b.fecha_arribo IS NULL OR b.fecha_arribo >= DATEADD(DAY, -COALESCE(v.ventana_dias, ?), {SQL_HOY_AR}))
             """
             params: List[Any] = [VENTANA_DIAS_DEFAULT]
@@ -1551,7 +1567,7 @@ class ContenedorRepository:
             for marcas, lote in lotes_in(ids):
                 cursor.execute(
                     f"""
-                    SELECT d.id_contenedor, d.origen, d.fecha_arribo, d.ya_arribo, d.cancelado
+                    SELECT d.id_contenedor, d.origen, d.fecha_arribo, d.ya_arribo, d.cancelado, d.desactivado
                     FROM ({_SQL_DISPONIBILIDAD}) d
                     WHERE d.id_contenedor IN ({marcas})
                     """,
@@ -1564,8 +1580,169 @@ class ContenedorRepository:
                         disponible_desde=None if ya_arribo else r[2],
                         sin_eta=not ya_arribo and r[2] is None,
                         cancelado=bool(r[4]),
+                        desactivado=bool(r[5]),
                     )
             return resultado
+        finally:
+            cursor.close()
+            conn.close()
+
+    def ids_contenedores_factura(self, id_factura: int) -> List[int]:
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                f"""
+                SELECT c.id_contenedor
+                FROM dbo.contenedor c
+                INNER JOIN dbo.contenedor_factura f ON f.id_factura = c.id_factura
+                WHERE c.id_factura = ? AND f.numero_factura NOT IN {_SQL_FACTURAS_PROVISORIAS}
+                """,
+                (id_factura,),
+            )
+            return [int(r[0]) for r in cursor.fetchall()]
+        finally:
+            cursor.close()
+            conn.close()
+
+    def desactivar_contenedores(
+        self, ids: List[int], motivo: str, detalle: Optional[str], id_usuario: Optional[int]
+    ) -> List[str]:
+        if not ids:
+            return []
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            self._bloquear_planes(cursor)
+            confirmados: List[str] = []
+            for marcas, lote in lotes_in(ids):
+                cursor.execute(
+                    f"""
+                    SELECT DISTINCT c.numero_contenedor
+                    FROM dbo.plan_traccion_detalle pd
+                    INNER JOIN dbo.plan_traccion_semanal ps ON ps.id_plan = pd.id_plan
+                    INNER JOIN dbo.contenedor c ON c.id_contenedor = pd.id_contenedor
+                    WHERE ps.estado = 'Confirmado' AND pd.id_contenedor IN ({marcas})
+                    """,
+                    lote,
+                )
+                confirmados.extend(str(r[0]).strip() for r in cursor.fetchall())
+            if confirmados:
+                raise ValueError(
+                    "Están en un plan confirmado. Sacalos primero con Modificar plan: " + ", ".join(sorted(confirmados))
+                )
+
+            cambiados: List[str] = []
+            for marcas, lote in lotes_in(ids):
+                cursor.execute(
+                    f"""
+                    DELETE pd
+                    FROM dbo.plan_traccion_detalle pd
+                    INNER JOIN dbo.plan_traccion_semanal ps ON ps.id_plan = pd.id_plan
+                    WHERE ps.estado = 'Borrador' AND pd.id_contenedor IN ({marcas})
+                    """,
+                    lote,
+                )
+                cursor.execute(
+                    f"SELECT numero_contenedor FROM dbo.contenedor WHERE desactivado = 0 AND id_contenedor IN ({marcas})",
+                    lote,
+                )
+                cambiados.extend(str(r[0]).strip() for r in cursor.fetchall())
+                cursor.execute(
+                    f"""
+                    UPDATE dbo.contenedor
+                    SET desactivado = 1, motivo_desactivado = ?, detalle_desactivado = ?,
+                        id_usuario_desactivo = ?, fecha_desactivado = {SQL_AHORA_AR}
+                    WHERE desactivado = 0 AND id_contenedor IN ({marcas})
+                    """,
+                    [motivo, detalle, id_usuario, *lote],
+                )
+            conn.commit()
+            return sorted(cambiados)
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            cursor.close()
+            conn.close()
+
+    def reactivar_contenedores(self, ids: List[int]) -> List[str]:
+        if not ids:
+            return []
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            cambiados: List[str] = []
+            for marcas, lote in lotes_in(ids):
+                cursor.execute(
+                    f"SELECT numero_contenedor FROM dbo.contenedor WHERE desactivado = 1 AND id_contenedor IN ({marcas})",
+                    lote,
+                )
+                cambiados.extend(str(r[0]).strip() for r in cursor.fetchall())
+                cursor.execute(
+                    f"""
+                    UPDATE dbo.contenedor
+                    SET desactivado = 0, motivo_desactivado = NULL, detalle_desactivado = NULL,
+                        id_usuario_desactivo = NULL, fecha_desactivado = NULL
+                    WHERE desactivado = 1 AND id_contenedor IN ({marcas})
+                    """,
+                    lote,
+                )
+            conn.commit()
+            return sorted(cambiados)
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            cursor.close()
+            conn.close()
+
+    def get_contenedores_gestion(self, origen: Optional[str] = None) -> List[ContenedorGestionOut]:
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            sql = f"""
+                SELECT b.id_contenedor, b.numero_contenedor, b.id_factura,
+                       CASE WHEN b.provisoria = 1 THEN NULL ELSE b.numero_factura END,
+                       b.origen, b.fecha_arribo, b.desactivado,
+                       CASE WHEN EXISTS (
+                           SELECT 1 FROM dbo.plan_traccion_detalle pd
+                           INNER JOIN dbo.plan_traccion_semanal ps ON ps.id_plan = pd.id_plan
+                           WHERE pd.id_contenedor = b.id_contenedor AND ps.estado = 'Confirmado'
+                       ) THEN 1 ELSE 0 END,
+                       c.motivo_desactivado, c.detalle_desactivado,
+                       LTRIM(RTRIM(CONCAT(u.nombre, ' ', u.apellido))), c.fecha_desactivado
+                FROM ({_SQL_DISPONIBILIDAD}) b
+                INNER JOIN dbo.contenedor c ON c.id_contenedor = b.id_contenedor
+                LEFT JOIN dbo.usuario u ON u.id_usuario = c.id_usuario_desactivo
+                LEFT JOIN dbo.contenedor_origen_ventana v ON v.origen = b.origen
+                WHERE b.cancelado = 0
+                  AND (b.desactivado = 1 OR b.fecha_arribo IS NULL
+                       OR b.fecha_arribo >= DATEADD(DAY, -COALESCE(v.ventana_dias, ?), {SQL_HOY_AR}))
+            """
+            params: List[Any] = [VENTANA_DIAS_DEFAULT]
+            if origen:
+                sql += " AND b.origen = ?"
+                params.append(origen.strip().upper())
+            sql += " ORDER BY b.provisoria, b.numero_factura, b.numero_contenedor"
+            cursor.execute(sql, params)
+            return [
+                ContenedorGestionOut(
+                    id_contenedor=int(r[0]),
+                    numero_contenedor=str(r[1]).strip(),
+                    id_factura=int(r[2]),
+                    numero_factura=str(r[3]).strip() if r[3] else None,
+                    origen=str(r[4]) if r[4] else None,
+                    fecha_arribo=r[5],
+                    desactivado=bool(r[6]),
+                    en_plan_confirmado=bool(r[7]),
+                    motivo=r[8] if r[8] else None,
+                    detalle=r[9],
+                    usuario=r[10] or None,
+                    fecha=r[11],
+                )
+                for r in cursor.fetchall()
+            ]
         finally:
             cursor.close()
             conn.close()
@@ -1802,6 +1979,7 @@ class ContenedorRepository:
                 INNER JOIN dbo.contenedor_factura f ON f.id_factura = c.id_factura
                 INNER JOIN dbo.contenedor_factura fx ON fx.numero_factura = COALESCE(d.numero_factura, f.numero_factura)
                 WHERE fx.numero_factura NOT IN {_SQL_FACTURAS_PROVISORIAS}
+                  AND c.desactivado = 0
                   AND NOT EXISTS (SELECT 1 FROM dbo.plan_traccion_detalle pd WHERE pd.id_contenedor = c.id_contenedor)
             """
             params: List[Any] = []

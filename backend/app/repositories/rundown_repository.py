@@ -427,6 +427,44 @@ class RundownRepository:
             cursor.close()
             conn.close()
 
+    def get_arribos_contenedores_confirmados(
+        self, materiales: List[str]
+    ) -> List[Tuple[str, date, Optional[str], str, float]]:
+        if not materiales:
+            return []
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            filas: List[Tuple[str, date, Optional[str], str, float]] = []
+            for i in range(0, len(materiales), 1000):
+                lote = materiales[i : i + 1000]
+                marcas = ",".join("?" for _ in lote)
+                cursor.execute(
+                    f"""
+                    SELECT d.id_material, pd.fecha_asignada,
+                           CASE WHEN fx.numero_factura IN ('SIN_FACTURA_SHIPMENT', 'FACTURA_PROVISORIA') THEN NULL
+                                ELSE LEFT(fx.numero_factura, 50) END,
+                           c.numero_contenedor, CAST(SUM(d.cantidad) AS FLOAT)
+                    FROM dbo.plan_traccion_detalle pd
+                    INNER JOIN dbo.plan_traccion_semanal ps ON ps.id_plan = pd.id_plan AND ps.estado = 'Confirmado'
+                    INNER JOIN dbo.contenedor c ON c.id_contenedor = pd.id_contenedor
+                    INNER JOIN dbo.contenedor_factura f ON f.id_factura = c.id_factura
+                    INNER JOIN dbo.contenedor_detalle d ON d.id_contenedor = c.id_contenedor
+                    OUTER APPLY (SELECT COALESCE(d.numero_factura, f.numero_factura) AS numero_factura) fx
+                    WHERE d.id_material IN ({marcas})
+                    GROUP BY d.id_material, pd.fecha_asignada, fx.numero_factura, c.numero_contenedor
+                    """,
+                    lote,
+                )
+                filas.extend(
+                    (str(r[0]).strip(), r[1], str(r[2]).strip() if r[2] else None, str(r[3]).strip(), float(r[4] or 0.0))
+                    for r in cursor.fetchall()
+                )
+            return filas
+        finally:
+            cursor.close()
+            conn.close()
+
     def get_transitos(
         self, id_proveedor: Union[int, List[int]], fecha_desde: date, fecha_hasta: date
     ) -> List[RundownTransitoOut]:

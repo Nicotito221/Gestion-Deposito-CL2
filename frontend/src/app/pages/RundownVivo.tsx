@@ -192,10 +192,16 @@ function mesesFuturos(cantidad: number): { anio: number; mes: number; label: str
   });
 }
 
+const PREFIJO_PLAN_CONTENEDORES = "Plan de contenedores";
+
+function esPlanDeContenedores(obs: string | null | undefined, varias: boolean | null | undefined): boolean {
+  return !varias && Boolean(obs?.startsWith(PREFIJO_PLAN_CONTENEDORES));
+}
+
 export function RundownVivo() {
   const [secciones, setSecciones] = useState<RundownSeccionItem[]>([]);
   const [selectedSeccionId, setSelectedSeccionId] = useState<number>(0);
-  const [selectedSupplierCode, setSelectedSupplierCode] = useState<string>("HOWA");
+  const [selectedSupplierCode, setSelectedSupplierCode] = useState<string>("");
   const [searchParams] = useSearchParams();
   const initAlcance = searchParams.get("alcance") === "planta" ? "planta" : "total";
   const [alcance, setAlcance] = useState<"total" | "planta">(initAlcance);
@@ -585,7 +591,7 @@ export function RundownVivo() {
   }, [selectedSupplierCode, alcance, selectedPeriodo, selectedSeccionId, filterSoloRiesgo]);
 
   useEffect(() => {
-    if (activeSupplier?.tiene_parametros || selectedSupplierCode === "HOWA") {
+    if (activeSupplier?.tiene_parametros || (activeSupplier && selectedSupplierCode === "HOWA")) {
       fetchRundown();
     } else {
       setReport(null);
@@ -2022,10 +2028,18 @@ export function RundownVivo() {
         <Card className="p-12 text-center border bg-slate-50/50">
           <Building2 className="w-10 h-10 mx-auto mb-3 text-slate-400" />
           <h3 className="text-base font-bold text-slate-800">
-            {activeSupplier ? activeSupplier.nombre : selectedSupplierCode}
+            {activeSupplier ? activeSupplier.nombre : "Rundown sin proveedores"}
           </h3>
           <p className="text-sm text-slate-500 mt-1 max-w-md mx-auto">
-            Este proveedor está registrado en la línea <strong>{activeSeccion?.nombre}</strong>. Sus recetas de consumo y materiales aún no han sido configurados en el sistema.
+            {activeSupplier ? (
+              <>
+                Este proveedor está registrado en la línea <strong>{activeSeccion?.nombre}</strong>. Sus recetas de consumo y materiales aún no han sido configurados en el sistema.
+              </>
+            ) : secciones.length === 0 ? (
+              "Todavía no hay líneas configuradas. Creá una línea y sus proveedores desde Configurar Rundown."
+            ) : (
+              "Esta línea todavía no tiene proveedores. Asignalos desde la pantalla Proveedores."
+            )}
           </p>
           <div className="mt-4 flex items-center justify-center gap-2">
             <Button
@@ -2034,12 +2048,14 @@ export function RundownVivo() {
               className="bg-blue-600 hover:bg-blue-700 text-white text-xs gap-1.5"
             >
               <SlidersHorizontal className="w-3.5 h-3.5" />
-              Configurar Materiales para {activeSupplier ? activeSupplier.nombre : selectedSupplierCode}
+              {activeSupplier ? `Configurar Materiales para ${activeSupplier.nombre}` : "Configurar Rundown"}
             </Button>
           </div>
-          <p className="text-xs text-slate-400 mt-3">
-            O seleccione <strong>HOWA</strong> para visualizar el Rundown activo de Headliner.
-          </p>
+          {selectedSupplierCode !== "HOWA" && activeSeccion?.proveedores.some((p) => p.codigo_proveedor === "HOWA") && (
+            <p className="text-xs text-slate-400 mt-3">
+              O seleccione <strong>HOWA</strong> para visualizar el Rundown activo de Headliner.
+            </p>
+          )}
         </Card>
       ) : (
         <div className="space-y-8">
@@ -2394,6 +2410,10 @@ export function RundownVivo() {
                                   <td
                                     key={d.fecha}
                                     onClick={() => {
+                                      if (esPlanDeContenedores(d.maritimo_obs, d.maritimo_varias_facturas)) {
+                                        toast.info("Este arribo viene del plan de contenedores: se cambia desde Contenedores en planificación.");
+                                        return;
+                                      }
                                       if (!draggedPedido) {
                                         handleCellClickIngreso(mat.id_material, d.fecha, d.dia_nombre, "Maritimo", d.plan_maritimo, d.maritimo_po, d.maritimo_factura, d.maritimo_obs, d.maritimo_estado, d.maritimo_varias_facturas);
                                       }
@@ -2433,7 +2453,7 @@ export function RundownVivo() {
                                   >
                                     {d.plan_maritimo > 0 ? (
                                       <span
-                                        draggable={!d.maritimo_varias_facturas}
+                                        draggable={!d.maritimo_varias_facturas && !esPlanDeContenedores(d.maritimo_obs, d.maritimo_varias_facturas)}
                                         onDragStart={(e) => {
                                           if (d.maritimo_varias_facturas) {
                                             e.preventDefault();
