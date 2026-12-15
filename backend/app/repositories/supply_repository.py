@@ -101,8 +101,9 @@ class SupplyRepository:
             rows = cursor.fetchall()
 
             if rows:
+                meses_con_plan = {(r[1].year, r[1].month) for r in rows if float(r[2] or 0.0) > 0}
                 daily_months_set = {(firm_year, firm_month)} | {
-                    ym for ym in self._leer_meses_diarios(cursor) if ym >= (firm_year, firm_month)
+                    ym for ym in self._leer_meses_diarios(cursor) if ym in meses_con_plan and ym > (firm_year, firm_month)
                 }
 
                 daily_dates: Dict[datetime.date, str] = {}
