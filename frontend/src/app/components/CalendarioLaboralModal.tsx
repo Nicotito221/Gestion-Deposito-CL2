@@ -174,7 +174,7 @@ export function CalendarioLaboralModal({
         fecha: d.fecha,
         es_laboral: d.es_laboral,
         observacion: d.observacion,
-        factor: diasFactoresMap[d.fecha] ?? 1.0,
+        factor: diasFactoresMap[d.fecha] ?? null,
       }));
 
       await saveRundownCalendarioMes({

@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
@@ -51,12 +52,24 @@ def sumas_plan_semanal(items: List[Any]) -> List[Tuple[str, date, float]]:
     return [(pid, f, cant) for (pid, f), cant in grupos.items()]
 
 
-def accion_calendario_dia(es_laboral: bool, fecha_planificada: bool, mes_con_plan: bool) -> Optional[str]:
+def accion_calendario_dia(
+    es_laboral: bool, fecha_planificada: bool, mes_con_plan: bool, factor: Optional[float] = None
+) -> Optional[str]:
     if not es_laboral:
         return "borrar" if fecha_planificada else None
     if mes_con_plan and not fecha_planificada:
         return "completar"
+    if fecha_planificada and factor is not None:
+        return "recalcular"
     return None
+
+
+def factor_desde_observacion(observacion: Optional[str]) -> float:
+    m = re.match(r"\s*Factor\s+(\d+(?:[.,]\d+)?)\s*%", observacion or "")
+    if not m:
+        return 1.0
+    valor = float(m.group(1).replace(",", ".")) / 100
+    return valor if 0 < valor <= 1.0 else 1.0
 
 
 def clave_factura(factura_numero: Optional[str]) -> str:
@@ -1881,7 +1894,7 @@ class RundownRepository:
         self,
         anio: int,
         mes: int,
-        dias: List[Tuple[date, bool, Optional[str], float]],
+        dias: List[Tuple[date, bool, Optional[str], Optional[float]]],
         id_usuario: Optional[int] = None,
     ) -> bool:
         if not dias:
@@ -1890,10 +1903,12 @@ class RundownRepository:
         cursor = conn.cursor()
         try:
             cursor.execute(
-                "SELECT fecha, es_laboral FROM dbo.rundown_calendario_laboral WHERE fecha >= ? AND fecha <= ?",
+                "SELECT fecha, es_laboral, observacion FROM dbo.rundown_calendario_laboral WHERE fecha >= ? AND fecha <= ?",
                 (min(d[0] for d in dias), max(d[0] for d in dias)),
             )
-            previos = {r[0]: bool(r[1]) for r in cursor.fetchall()}
+            filas_previas = cursor.fetchall()
+            previos = {r[0]: bool(r[1]) for r in filas_previas}
+            factores_previos = {r[0]: factor_desde_observacion(r[2]) for r in filas_previas}
             cambios = [
                 f"{f.isoformat()}:{'laboral' if es_lab else 'no_laboral'}"
                 for f, es_lab, _, _ in dias
@@ -1943,28 +1958,53 @@ class RundownRepository:
                     cursor.execute("DELETE FROM dbo.produccion_planificada WHERE fecha = ?", (f,))
                     fechas_existentes.discard(f)
 
-            for f, es_lab, _, factor in dias:
-                if accion_calendario_dia(es_lab, f in fechas_existentes, bool(fechas_existentes)) != "completar":
+            mes_con_plan = bool(fechas_existentes)
+            acciones = [
+                (f, factor, accion_calendario_dia(es_lab, f in fechas_existentes, mes_con_plan, factor))
+                for f, es_lab, _, factor in dias
+            ]
+            acciones = [(f, factor, accion) for f, factor, accion in acciones if accion in ("completar", "recalcular")]
+            if not acciones:
+                conn.commit()
+                return True
+
+            excluidas = [f for f, factor, _ in acciones if factor is not None]
+            excluir_sql = f"AND pp.fecha NOT IN ({','.join('?' for _ in excluidas)})" if excluidas else ""
+            cursor.execute(
+                f"""
+                SELECT
+                    pp.id_producto,
+                    SUM(pp.cantidad_planificada) AS total_cant,
+                    COUNT(DISTINCT pp.fecha) AS cant_dias,
+                    MAX(pp.id_importacion) AS id_imp,
+                    MAX(pp.id_usuario) AS id_usr
+                FROM dbo.produccion_planificada pp
+                LEFT JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
+                WHERE pp.fecha >= DATEFROMPARTS(?, ?, 1)
+                  AND pp.fecha < DATEADD(month, 1, DATEFROMPARTS(?, ?, 1))
+                  {excluir_sql}
+                  AND {_NO_SEMANAL}
+                GROUP BY pp.id_producto
+                """,
+                (*_rango_mes(anio, mes), *excluidas),
+            )
+            prods = cursor.fetchall()
+
+            for f, factor, accion in acciones:
+                if accion == "recalcular":
+                    cursor.execute(
+                        f"""
+                        UPDATE pp
+                        SET cantidad_planificada = ROUND(CAST(pp.cantidad_planificada AS FLOAT) * ?, 4)
+                        FROM dbo.produccion_planificada pp
+                        LEFT JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
+                        WHERE pp.fecha = ? AND {_NO_SEMANAL}
+                        """,
+                        (factor / factores_previos.get(f, 1.0), f),
+                    )
                     continue
-                cursor.execute(
-                    f"""
-                    SELECT
-                        pp.id_producto,
-                        SUM(pp.cantidad_planificada) AS total_cant,
-                        COUNT(DISTINCT pp.fecha) AS cant_dias,
-                        MAX(pp.id_importacion) AS id_imp,
-                        MAX(pp.id_usuario) AS id_usr
-                    FROM dbo.produccion_planificada pp
-                    LEFT JOIN dbo.importacion_archivo ia ON ia.id_importacion = pp.id_importacion
-                    WHERE pp.fecha >= DATEFROMPARTS(?, ?, 1)
-                      AND pp.fecha < DATEADD(month, 1, DATEFROMPARTS(?, ?, 1))
-                      AND pp.fecha != ?
-                      AND ISNULL(ia.nombre_archivo, '') NOT LIKE 'Plan Semanal%'
-                    GROUP BY pp.id_producto
-                    """,
-                    (*_rango_mes(anio, mes), f),
-                )
-                prods = cursor.fetchall()
+                if not prods:
+                    continue
                 eff_factor = factor if (factor and 0 < factor <= 1.0) else 1.0
                 for p_row in prods:
                     pid = str(p_row[0])
@@ -1973,7 +2013,7 @@ class RundownRepository:
                     id_imp = int(p_row[3] or 1)
                     id_usr = int(p_row[4] or 1)
                     prom = (total_c / dias_c) if dias_c > 0 else 0.0
-                    nueva_cant = int(round(prom * eff_factor))
+                    nueva_cant = round(prom * eff_factor, 4)
                     if nueva_cant > 0:
                         cursor.execute(
                             """

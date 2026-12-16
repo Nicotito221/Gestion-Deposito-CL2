@@ -259,7 +259,7 @@ class RundownCalendarioDiaUpdate(BaseModel):
     fecha: str
     es_laboral: bool
     observacion: Optional[str] = Field(default=None, max_length=150)
-    factor: Optional[float] = Field(default=1.0, gt=0, le=1.0)
+    factor: Optional[float] = Field(default=None, gt=0, le=1.0)
 
 
 class RundownCalendarioMesSave(BaseModel):

@@ -765,7 +765,7 @@ export interface RundownCalendarioDiaUpdate {
   fecha: string;
   es_laboral: boolean;
   observacion?: string | null;
-  factor?: number;
+  factor?: number | null;
 }
 
 export interface RundownCalendarioMesSave {

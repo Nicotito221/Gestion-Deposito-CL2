@@ -782,7 +782,7 @@ class RundownService:
 
     def save_calendario_mes(self, data: RundownCalendarioMesSave, id_usuario: Optional[int] = None) -> bool:
         tuplas = [
-            (date.fromisoformat(d.fecha), d.es_laboral, d.observacion, getattr(d, "factor", 1.0) or 1.0)
+            (date.fromisoformat(d.fecha), d.es_laboral, d.observacion, d.factor)
             for d in data.dias
         ]
         return self._repo.save_calendario_dias_con_suministro(data.anio, data.mes, tuplas, id_usuario=id_usuario)

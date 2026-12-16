@@ -1,6 +1,11 @@
 from datetime import date
 
-from app.repositories.rundown_repository import accion_calendario_dia, lineas_plan_semanal, sumas_plan_semanal
+from app.repositories.rundown_repository import (
+    accion_calendario_dia,
+    factor_desde_observacion,
+    lineas_plan_semanal,
+    sumas_plan_semanal,
+)
 from app.schemas.rundown import PlanSemanalItemConfirm
 
 
@@ -40,3 +45,37 @@ def test_dia_habilitado_ya_planificado_queda_igual():
 
 def test_mes_sin_plan_no_completa_dias():
     assert accion_calendario_dia(es_laboral=True, fecha_planificada=False, mes_con_plan=False) is None
+
+
+def test_dia_planificado_con_porcentaje_se_recalcula():
+    assert accion_calendario_dia(es_laboral=True, fecha_planificada=True, mes_con_plan=True, factor=0.65) == "recalcular"
+
+
+def test_dia_planificado_sin_porcentaje_tocado_queda_igual():
+    assert accion_calendario_dia(es_laboral=True, fecha_planificada=True, mes_con_plan=True, factor=None) is None
+
+
+def test_dia_sacado_con_porcentaje_igual_se_borra():
+    assert accion_calendario_dia(es_laboral=False, fecha_planificada=True, mes_con_plan=True, factor=0.65) == "borrar"
+
+
+def test_factor_previo_se_lee_de_la_observacion():
+    assert factor_desde_observacion("Factor 65%") == 0.65
+
+
+def test_observacion_sin_factor_vale_cien_por_ciento():
+    assert factor_desde_observacion(None) == 1.0
+    assert factor_desde_observacion("Sábado laboral") == 1.0
+
+
+def test_volver_a_aplicar_el_mismo_porcentaje_no_acumula():
+    cantidad_original = 530.0
+    reducida = round(cantidad_original * 0.65, 4)
+    assert round(reducida * (0.65 / factor_desde_observacion("Factor 65%")), 4) == reducida
+    assert round(reducida * (1.0 / factor_desde_observacion("Factor 65%")), 4) == cantidad_original
+
+
+def test_productos_chicos_al_65_suman_el_65_del_total():
+    cantidades = [2.0] * 7 + [3.0, 3.0]
+    assert sum(cantidades) == 20
+    assert round(sum(round(c * 0.65, 4) for c in cantidades), 4) == 13.0
