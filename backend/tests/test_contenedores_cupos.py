@@ -173,3 +173,67 @@ def test_semana_que_arranca_el_primero_toma_la_apertura_del_mes(monkeypatch):
 
     resultado = servicio._rundown_por_dia([domingo, lunes], {"MAT-1"})
     assert resultado == {"MAT-1": {domingo: (100, 0), lunes: (70, 30)}}
+
+
+def _rundown_que_cuenta(llamadas: List[Tuple[str, frozenset]]):
+    class RundownFalso:
+        def get_supplier_rundown(
+            self, identifier: str, alcance: str, periodo: str, materiales: set, incluir_contenedores: bool = True
+        ) -> object:
+            llamadas.append((periodo, frozenset(materiales)))
+            anio, mes = int(periodo[:4]), int(periodo[5:7])
+            dias = [_Celda(datetime.date(anio, mes, d), 100 - d, 1) for d in range(1, 29)]
+            return type("Reporte", (), {"materiales": [_Material(m, dias, 100) for m in materiales]})()
+
+    return RundownFalso
+
+
+def test_semanas_del_mismo_mes_calculan_el_rundown_una_sola_vez(monkeypatch):
+    llamadas: List[Tuple[str, frozenset]] = []
+    monkeypatch.setattr(rs, "RundownService", _rundown_que_cuenta(llamadas))
+    servicio = _servicio(RepoFalso([], [], []))
+    semana1 = [datetime.date(2033, 3, d) for d in range(7, 12)]
+    semana2 = [datetime.date(2033, 3, d) for d in range(14, 19)]
+
+    primera = servicio._rundown_por_dia(semana1, {"MAT-1"})
+    segunda = servicio._rundown_por_dia(semana2, {"MAT-1"})
+
+    assert llamadas == [("2033-03", frozenset({"MAT-1"}))]
+    assert primera["MAT-1"][datetime.date(2033, 3, 7)] == (93, 1)
+    assert segunda["MAT-1"][datetime.date(2033, 3, 14)] == (86, 1)
+    assert set(segunda["MAT-1"]) == set(semana2)
+
+
+def test_el_cache_del_mes_sirve_para_menos_materiales_y_suma_los_nuevos(monkeypatch):
+    llamadas: List[Tuple[str, frozenset]] = []
+    monkeypatch.setattr(rs, "RundownService", _rundown_que_cuenta(llamadas))
+    servicio = _servicio(RepoFalso([], [], []))
+    semana = [datetime.date(2033, 3, d) for d in range(7, 12)]
+
+    servicio._rundown_por_dia(semana, {"MAT-1", "MAT-2"})
+    solo_uno = servicio._rundown_por_dia(semana, {"MAT-1"})
+    servicio._rundown_por_dia(semana, {"MAT-1", "MAT-3"})
+
+    assert set(solo_uno) == {"MAT-1"}
+    assert llamadas == [
+        ("2033-03", frozenset({"MAT-1", "MAT-2"})),
+        ("2033-03", frozenset({"MAT-1", "MAT-2", "MAT-3"})),
+    ]
+
+
+def test_precalentar_carga_la_semana_anterior_y_la_siguiente(monkeypatch):
+    servicio = _servicio(RepoFalso([], [], []))
+    pedidas: List[Tuple[datetime.date, Optional[str]]] = []
+
+    def cargar(fechas, origen=None):
+        pedidas.append((fechas[0], origen))
+        if fechas[0] < LUNES:
+            raise RuntimeError("sin conexion")
+
+    monkeypatch.setattr(servicio, "_get_materiales_y_consumos_semana", cargar)
+    servicio.precalentar_semanas_vecinas(LUNES, "vt")
+
+    assert pedidas == [
+        (LUNES + datetime.timedelta(days=7), "vt"),
+        (LUNES - datetime.timedelta(days=7), "vt"),
+    ]

@@ -1,7 +1,7 @@
 import datetime
 import re
 from typing import Any, Callable, Dict, List, Optional
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 
 from app.core.auth_deps import id_usuario_de, require_editor_planificacion
@@ -172,15 +172,18 @@ def save_conversion(
 @router.post("/simular", response_model=SimulacionRundownOut)
 def simular_plan(
     req: SimularPlanRequest,
+    tareas: BackgroundTasks,
     _: Dict[str, Any] = Depends(require_editor_planificacion),
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> SimulacionRundownOut:
     try:
-        return service.simular_plan_semanal(
+        resultado = service.simular_plan_semanal(
             fecha_lunes=req.fecha_lunes,
             asignacion_contenedores=req.asignacion,
             origen=req.origen,
         )
+        tareas.add_task(service.precalentar_semanas_vecinas, req.fecha_lunes, req.origen)
+        return resultado
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
     except Exception as e:

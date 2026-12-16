@@ -7,6 +7,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.core.cache_datos import marcar_cambio_datos, pedido_modifica_datos
 from app.core.config import get_db_connection, CORS_ORIGINS, CL2_SYNC_ENABLED, CL2_SYNC_INTERVAL_SECONDS
 from app.routers import auth, bom, supply, rundown, stock, conteo, pedidos, usuarios, dashboard, ingreso, auditoria, contenedor, despacho
 
@@ -21,6 +22,7 @@ async def _cl2_sync_polling_loop():
     while True:
         try:
             await asyncio.to_thread(sync_svc.pull_updates_from_cl2)
+            marcar_cambio_datos()
         except Exception as e:
             logger.error("Error en bucle de sincronizacion CL2: %s", str(e))
         await asyncio.sleep(CL2_SYNC_INTERVAL_SECONDS)
@@ -77,6 +79,13 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def invalidar_caches_al_escribir(request: Request, call_next):
+    respuesta = await call_next(request)
+    if pedido_modifica_datos(request.method, request.url.path, respuesta.status_code):
+        marcar_cambio_datos()
+    return respuesta
 
 
 @app.exception_handler(Exception)

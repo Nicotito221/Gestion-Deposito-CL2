@@ -10,6 +10,7 @@ import time
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 import pyodbc
 
+from app.core.cache_datos import version_datos
 from app.core.config import get_db_connection
 from app.core.time import get_argentina_today
 from app.repositories.auditoria_repository import AuditoriaRepository
@@ -51,8 +52,8 @@ from app.services.contenedor_parser import (
     parse_shipment_workbook_por_hoja,
 )
 
-_SEGUNDOS_CACHE_RUNDOWN = 60
-_SEGUNDOS_CACHE_DATOS = 60
+_SEGUNDOS_CACHE_RUNDOWN = 120
+_SEGUNDOS_CACHE_DATOS = 120
 
 _PERIODO_TEXTO = {"DIARIO": "diario", "SEMANAL": "semanal", "MENSUAL": "mensual"}
 _DOH_ALERTA = 2.0
@@ -62,6 +63,8 @@ _PESO_RIESGO = {"QUIEBRE": Decimal("25"), "ALERTA": Decimal("10"), "CRITICA": De
 _NIVELES_EXTREMOS = ("QUIEBRE", "ALERTA")
 
 logger = logging.getLogger(__name__)
+
+_RundownMes = Dict[str, Tuple[Dict[datetime.date, Tuple[Decimal, Decimal]], Decimal]]
 
 
 def _limite_arribo(arribados_only: bool, anio: Optional[int], semana: Optional[int]) -> Optional[datetime.date]:
@@ -169,14 +172,22 @@ class ContenedorService:
         self._stock = stock or StockRepository(connection_factory)
         self._auditoria = auditoria or AuditoriaRepository()
         self._get_connection = connection_factory
-        self._cache_rundown: Dict[
-            Tuple[datetime.date, datetime.date, FrozenSet[str]],
-            Tuple[float, Dict[str, Dict[datetime.date, Tuple[Decimal, Decimal]]]],
-        ] = {}
+        self._cache_rundown: Dict[str, Tuple[float, FrozenSet[str], _RundownMes]] = {}
         self._lock_cache_rundown = threading.Lock()
+        self._locks_mes: Dict[str, threading.Lock] = {}
+        self._version_cache = version_datos()
         self._cache_datos: Dict[Tuple[Any, ...], Tuple[float, Any]] = {}
 
+    def _descartar_si_cambiaron_datos(self) -> None:
+        version = version_datos()
+        with self._lock_cache_rundown:
+            if version != self._version_cache:
+                self._version_cache = version
+                self._cache_datos = {}
+                self._cache_rundown = {}
+
     def _cacheado(self, clave: Tuple[Any, ...], cargar: Callable[[], Any]) -> Any:
+        self._descartar_si_cambiaron_datos()
         ahora = time.monotonic()
         with self._lock_cache_rundown:
             en_cache = self._cache_datos.get(clave)
@@ -207,42 +218,68 @@ class ContenedorService:
             ),
         )
 
+    def _rundown_mes(self, periodo: str, materiales: FrozenSet[str]) -> _RundownMes:
+        self._descartar_si_cambiaron_datos()
+        with self._lock_cache_rundown:
+            lock_mes = self._locks_mes.setdefault(periodo, threading.Lock())
+        with lock_mes:
+            ahora = time.monotonic()
+            with self._lock_cache_rundown:
+                en_cache = self._cache_rundown.get(periodo)
+            pedir = materiales
+            if en_cache and en_cache[0] > ahora:
+                if materiales <= en_cache[1]:
+                    return en_cache[2]
+                pedir = materiales | en_cache[1]
+            from app.services.rundown_service import RundownService
+
+            reporte = RundownService().get_supplier_rundown(
+                identifier="TODOS", alcance="total", periodo=periodo, materiales=set(pedir),
+                incluir_contenedores=False,
+            )
+            datos: _RundownMes = {
+                m.id_material: (
+                    {
+                        datetime.date.fromisoformat(c.fecha): (Decimal(str(c.stock_final)), Decimal(str(c.uso)))
+                        for c in m.dias
+                    },
+                    Decimal(str(m.stock_inicial)),
+                )
+                for m in reporte.materiales
+            }
+            with self._lock_cache_rundown:
+                self._cache_rundown = {k: v for k, v in self._cache_rundown.items() if v[0] > ahora}
+                self._cache_rundown[periodo] = (ahora + _SEGUNDOS_CACHE_RUNDOWN, pedir, datos)
+            return datos
+
     def _rundown_por_dia(
         self, fechas: List[datetime.date], materiales: Set[str]
     ) -> Dict[str, Dict[datetime.date, Tuple[Decimal, Decimal]]]:
         if not materiales or not fechas:
             return {}
-        clave = (min(fechas), max(fechas), frozenset(materiales))
-        ahora = time.monotonic()
-        with self._lock_cache_rundown:
-            en_cache = self._cache_rundown.get(clave)
-            if en_cache and en_cache[0] > ahora:
-                return en_cache[1]
-        from app.services.rundown_service import RundownService
-
-        rundown = RundownService()
-        buscadas = {f.strftime("%Y-%m-%d"): f for f in fechas}
+        buscadas = set(fechas)
+        pedidos = frozenset(materiales)
         resultado: Dict[str, Dict[datetime.date, Tuple[Decimal, Decimal]]] = {}
         for periodo in sorted({f"{f.year:04d}-{f.month:02d}" for f in fechas}):
-            reporte = rundown.get_supplier_rundown(
-                identifier="TODOS", alcance="total", periodo=periodo, materiales=set(materiales),
-                incluir_contenedores=False,
-            )
-            anio_p, mes_p = int(periodo[:4]), int(periodo[5:7])
-            vispera_mes = datetime.date(anio_p, mes_p, 1) - datetime.timedelta(days=1)
-            for m in reporte.materiales:
-                por_dia = resultado.setdefault(m.id_material, {})
-                for celda in m.dias:
-                    fecha = buscadas.get(celda.fecha)
-                    if fecha is None or fecha in por_dia:
-                        continue
-                    por_dia[fecha] = (Decimal(str(celda.stock_final)), Decimal(str(celda.uso)))
-                if vispera_mes.strftime("%Y-%m-%d") in buscadas and vispera_mes not in por_dia:
-                    por_dia[vispera_mes] = (Decimal(str(m.stock_inicial)), Decimal("0"))
-        with self._lock_cache_rundown:
-            self._cache_rundown = {k: v for k, v in self._cache_rundown.items() if v[0] > ahora}
-            self._cache_rundown[clave] = (ahora + _SEGUNDOS_CACHE_RUNDOWN, resultado)
+            vispera_mes = datetime.date(int(periodo[:4]), int(periodo[5:7]), 1) - datetime.timedelta(days=1)
+            for id_material, (por_fecha, stock_inicial) in self._rundown_mes(periodo, pedidos).items():
+                if id_material not in pedidos:
+                    continue
+                por_dia = resultado.setdefault(id_material, {})
+                for fecha, valores in por_fecha.items():
+                    if fecha in buscadas and fecha not in por_dia:
+                        por_dia[fecha] = valores
+                if vispera_mes in buscadas and vispera_mes not in por_dia:
+                    por_dia[vispera_mes] = (stock_inicial, Decimal("0"))
         return resultado
+
+    def precalentar_semanas_vecinas(self, fecha_lunes: datetime.date, origen: Optional[str] = None) -> None:
+        for desplazamiento in (7, -7):
+            lunes = fecha_lunes + datetime.timedelta(days=desplazamiento)
+            try:
+                self._get_materiales_y_consumos_semana([lunes + datetime.timedelta(days=i) for i in range(5)], origen)
+            except Exception:
+                logger.warning("No se pudo precalcular el rundown de la semana del %s", lunes, exc_info=True)
 
     def inspect_excel_sheets(self, file_content: bytes) -> List[str]:
         return get_excel_sheet_names(file_content)
