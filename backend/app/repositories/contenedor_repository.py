@@ -1719,6 +1719,9 @@ class ContenedorRepository:
                 WHERE b.cancelado = 0
                   AND (b.desactivado = 1 OR b.fecha_arribo IS NULL
                        OR b.fecha_arribo >= DATEADD(DAY, -COALESCE(v.ventana_dias, ?), {SQL_HOY_AR}))
+                  AND (b.desactivado = 1
+                       OR NOT EXISTS (SELECT 1 FROM dbo.contenedor_detalle)
+                       OR EXISTS (SELECT 1 FROM dbo.contenedor_detalle cd WHERE cd.id_contenedor = b.id_contenedor))
             """
             params: List[Any] = [VENTANA_DIAS_DEFAULT]
             if origen:
