@@ -25,7 +25,7 @@ import {
 import { cn } from "./ui/utils";
 import { useAuth } from "../context/AuthContext";
 import tbarLogo from "../../assets/tbar-logo.png";
-import { PERMISOS_RUTA } from "../permisos";
+import { PERMISOS_RUTA, esUsuarioCL2 } from "../permisos";
 
 interface NavItem {
   path: string;
@@ -114,13 +114,9 @@ function NavContent({
           if (!user) return false;
           if (user.rol === "administrador") return true;
 
-          const isDepositoOrCL2 =
-            user.rol === "deposito" ||
-            user.rol === "operario_deposito" ||
-            user.sector?.toUpperCase() === "CL2";
-
-          if (isDepositoOrCL2) {
+          if (esUsuarioCL2(user)) {
             if (
+              item.path === "/inicio" ||
               item.path === "/conteo-ciclico" ||
               item.path === "/conteo" ||
               item.path === "/rundown" ||

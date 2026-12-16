@@ -1,4 +1,4 @@
-import { createBrowserRouter } from "react-router";
+import { createBrowserRouter, Navigate } from "react-router";
 import { Layout } from "./components/Layout";
 import { ProtectedRoute } from "./components/ProtectedRoute";
 import { Login } from "./pages/Login";
@@ -22,7 +22,16 @@ import { MaterialConfig } from "./pages/MaterialConfig";
 import { UserManagement } from "./pages/UserManagement";
 import { ContenedoresPlanificacion } from "./pages/ContenedoresPlanificacion";
 import { Proveedores } from "./pages/Proveedores";
-import { PERMISOS_RUTA } from "./permisos";
+import { PERMISOS_RUTA, esUsuarioCL2 } from "./permisos";
+import { useAuth } from "./context/AuthContext";
+
+function Inicio() {
+  const { user } = useAuth();
+  if (user && user.rol !== "administrador" && esUsuarioCL2(user)) {
+    return <Navigate to="/pedidos" replace />;
+  }
+  return <Home />;
+}
 
 export const router = createBrowserRouter([
   {
@@ -42,7 +51,7 @@ export const router = createBrowserRouter([
         path: "inicio",
         element: (
           <ProtectedRoute>
-            <Home />
+            <Inicio />
           </ProtectedRoute>
         ),
       },

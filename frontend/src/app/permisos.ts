@@ -17,3 +17,7 @@ export const PERMISOS_RUTA: Record<string, string[]> = {
   "/proveedores": [...PLANIFICACION, "supervisor"],
   "/usuarios": ["administrador"],
 };
+
+export function esUsuarioCL2(user: { rol: string; sector?: string | null }): boolean {
+  return user.rol === "deposito" || user.rol === "operario_deposito" || user.sector?.toUpperCase() === "CL2";
+}
