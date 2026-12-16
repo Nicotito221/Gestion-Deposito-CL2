@@ -37,18 +37,18 @@ const DOH_SIN_CONSUMO = 999;
 const ORDEN_NIVEL: Nivel[] = ["QUIEBRE", "ALERTA", "CRITICA", "SEGURA"];
 
 const CLASE_CELDA: Record<Nivel, string> = {
-  QUIEBRE: "bg-red-100 ring-red-300 text-red-800 font-bold",
-  ALERTA: "bg-orange-50 ring-orange-200 text-orange-800 font-semibold",
-  CRITICA: "bg-amber-50 ring-amber-200 text-amber-800",
+  QUIEBRE: "bg-red-300 ring-red-500 text-red-950 font-bold",
+  ALERTA: "bg-orange-200 ring-orange-400 text-orange-950 font-semibold",
+  CRITICA: "bg-amber-200 ring-amber-400 text-amber-950",
   SEGURA: "bg-white ring-slate-200 text-slate-800",
   SIN_CONSUMO: "bg-slate-50 ring-slate-100 text-slate-400",
 };
 
 const BARRA_NIVEL: Record<Nivel, string> = {
-  QUIEBRE: "bg-red-500",
-  ALERTA: "bg-orange-400",
-  CRITICA: "bg-amber-300",
-  SEGURA: "bg-emerald-400",
+  QUIEBRE: "bg-red-600",
+  ALERTA: "bg-orange-500",
+  CRITICA: "bg-amber-400",
+  SEGURA: "bg-emerald-500",
   SIN_CONSUMO: "bg-slate-200",
 };
 
@@ -57,9 +57,9 @@ const FONDO_NO_LABORABLE: CSSProperties = {
 };
 
 const ESTADOS: { nivel: Nivel; titulo: string; punto: string }[] = [
-  { nivel: "QUIEBRE", titulo: "Quiebre", punto: "bg-red-500" },
-  { nivel: "ALERTA", titulo: "Alerta", punto: "bg-orange-400" },
-  { nivel: "CRITICA", titulo: "Crítica", punto: "bg-amber-300" },
+  { nivel: "QUIEBRE", titulo: "Quiebre", punto: "bg-red-600" },
+  { nivel: "ALERTA", titulo: "Alerta", punto: "bg-orange-500" },
+  { nivel: "CRITICA", titulo: "Crítica", punto: "bg-amber-400" },
   { nivel: "SEGURA", titulo: "Segura", punto: "bg-emerald-500" },
   { nivel: "SIN_CONSUMO", titulo: "Sin consumo", punto: "bg-slate-300" },
 ];
@@ -117,10 +117,10 @@ function aFilaRundown(fila: ProyeccionMensualFila, fechas: string[]): MaterialRu
   };
 }
 
-function textoIngreso(valor: number): string {
-  const abs = Math.abs(valor);
-  const texto = abs >= 10000 ? `${Math.round(abs / 1000)}k` : abs >= 1000 ? `${(abs / 1000).toFixed(1)}k` : String(Math.round(abs));
-  return `${valor > 0 ? "+" : "−"}${texto}`;
+function textoDoh(doh: number | null, sinConsumo: boolean): string {
+  if (sinConsumo || doh === null) return "—";
+  if (doh >= 100) return "99+d";
+  return `${doh.toFixed(doh < 10 ? 1 : 0)}d`;
 }
 
 interface FilaResumenProps {
@@ -183,24 +183,12 @@ const FilaResumen = memo(function FilaResumen({ fila, columnas, umbrales, estilo
                 .filter(Boolean)
                 .join("\n")}
             >
-              <span className="h-3.5 flex items-center">
-                {previo > 0 ? (
-                  <span className="px-1 rounded-sm bg-violet-600 text-white text-[9px] font-bold leading-[14px]">
-                    {textoIngreso(previo + contenedor)}
-                  </span>
-                ) : contenedor > 0 ? (
-                  <span className="px-1 rounded-sm bg-blue-600 text-white text-[9px] font-bold leading-[14px]">
-                    {textoIngreso(contenedor)}
-                  </span>
-                ) : otros !== 0 ? (
-                  <span className="px-1 rounded-sm bg-slate-200 text-slate-700 text-[9px] font-semibold leading-[14px]">
-                    {textoIngreso(otros)}
-                  </span>
-                ) : null}
+              <span className="h-3 text-[10px] leading-3 font-mono font-bold text-red-700">
+                {consumo > 0 ? `−${formatoNumero(consumo, consumo < 10 ? 1 : 0)}` : ""}
               </span>
               <span className="font-mono text-[12px] leading-none">{formatoNumero(Math.round(stock))}</span>
-              <span className="h-3 text-[9px] leading-3 font-mono text-red-500/90">
-                {consumo > 0 ? `−${formatoNumero(consumo, consumo < 10 ? 1 : 0)}` : ""}
+              <span className="h-3.5 px-1 rounded-sm bg-slate-900/10 text-[11px] leading-[14px] font-mono font-extrabold text-slate-900">
+                {textoDoh(doh, fila.sin_consumo)}
               </span>
             </div>
           </div>
@@ -489,10 +477,10 @@ export function VistaMensualContenedores({ fechaReferencia, origen, onCerrar }: 
               <div className="sticky left-0 z-10 bg-white border-r border-slate-200 px-4 py-2 flex flex-col justify-center gap-1">
                 <span className="text-xs font-semibold text-slate-800">{filas.length} piezas</span>
                 <span className="flex items-center gap-1.5 text-[10px] text-slate-500">
-                  <span className="px-1 rounded-sm bg-blue-600 text-white font-bold">+ingreso</span>
-                  <span className="px-1 rounded-sm bg-violet-600 text-white font-bold">+previsto</span>
-                  <span className="font-mono text-slate-700">stock</span>
                   <span className="font-mono text-red-500">−consumo</span>
+                  <span className="font-mono text-slate-700">stock</span>
+                  <span className="font-mono font-semibold text-slate-600">DOH</span>
+                  <span className="px-1 rounded-sm outline-1 outline-dashed outline-violet-500 text-violet-700">previsto</span>
                 </span>
               </div>
               {columnas.map((c) => {
