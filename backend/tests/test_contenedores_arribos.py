@@ -17,7 +17,7 @@ from app.schemas.contenedor import (
     estado_sin_arribo,
 )
 from app.services import contenedor_parser
-from app.repositories.contenedor_repository import Disponibilidad, LineaFactura
+from app.repositories.contenedor_repository import ArriboConfirmado, Disponibilidad, LineaFactura
 from app.services.contenedor_service import ContenedorService, _limite_arribo, filtrar_por_ventana
 from tests.test_contenedores_cupos import CalendarioFalso, _servicio
 
@@ -135,7 +135,7 @@ def _servicio_con_quiebre(monkeypatch: pytest.MonkeyPatch, contenedores: List[Co
     materiales = {"MAT-1": {"id_material": "MAT-1", "nombre": "Mat 1", "unidad": "UN", "stock_actual": Decimal("0")}}
     consumos = {("MAT-1", f): Decimal("10") for f in fechas}
 
-    def falso(fechas_semana: List[datetime.date], origen: Optional[str] = None) -> Tuple[object, ...]:
+    def falso(fechas_semana: List[datetime.date], origen: Optional[str] = None, excluir_semana=None) -> Tuple[object, ...]:
         return materiales, consumos, {}, {"MAT-1"}, {"MAT-1": "TH"}, {}
 
     monkeypatch.setattr(servicio, "_get_materiales_y_consumos_semana", falso)
@@ -176,7 +176,7 @@ def _servicio_minimo(
     materiales = {m: {"id_material": m, "nombre": m, "unidad": "UN", "stock_actual": stock} for m in ids}
     consumos = {(m, f): Decimal("10") for m in ids for f in fechas}
 
-    def falso(fechas_semana: List[datetime.date], origen: Optional[str] = None) -> Tuple[object, ...]:
+    def falso(fechas_semana: List[datetime.date], origen: Optional[str] = None, excluir_semana=None) -> Tuple[object, ...]:
         return materiales, consumos, {}, set(ids), {m: "TH" for m in ids}, {}
 
     monkeypatch.setattr(servicio, "_get_materiales_y_consumos_semana", falso)
@@ -381,8 +381,8 @@ class RepoMateriales:
     def get_consumo_planificado(self, *args: object) -> Dict[Tuple[str, datetime.date], Decimal]:
         return {}
 
-    def get_consumo_promedio_mes(self, *args: object) -> Dict[str, Decimal]:
-        return {}
+    def get_arribos_confirmados(self, desde, hasta) -> List[ArriboConfirmado]:
+        return []
 
     def get_transitos_rundown_de_contenedores(self, *args: object) -> Dict[Tuple[str, datetime.date], Decimal]:
         return {("MAT-1", LUNES): Decimal("40")}
@@ -418,7 +418,7 @@ def test_pieza_sin_consumo_ni_stock_no_cuenta_como_alerta(monkeypatch):
     }
     consumos = {("ACTIVA", f): Decimal("10") for f in fechas}
 
-    def falso(fechas_semana: List[datetime.date], origen: Optional[str] = None) -> Tuple[object, ...]:
+    def falso(fechas_semana: List[datetime.date], origen: Optional[str] = None, excluir_semana=None) -> Tuple[object, ...]:
         return materiales, consumos, {}, {"VIEJA", "ACTIVA"}, {}, {}
 
     monkeypatch.setattr(servicio, "_get_materiales_y_consumos_semana", falso)
@@ -437,8 +437,8 @@ class RepoMensual(RepoSugerencia):
         super().__init__([])
         self.planificados = planificados
 
-    def get_ingresos_planificados(self, desde, hasta, origen=None) -> Dict[Tuple[str, datetime.date], Decimal]:
-        return self.planificados
+    def get_arribos_confirmados(self, desde, hasta) -> List[ArriboConfirmado]:
+        return [ArriboConfirmado(m, f, 2033, 9, "TH", c) for (m, f), c in self.planificados.items()]
 
     def get_conteo_contenedores_planificados(self, desde, hasta, origen=None) -> Dict[datetime.date, int]:
         return {f: 1 for (_, f) in self.planificados}
@@ -458,9 +458,9 @@ def test_proyeccion_mensual_suma_contenedores_planificados(monkeypatch):
     servicio = _servicio(RepoMensual({("MAT-1", dia_5): Decimal("50")}))
     materiales = {"MAT-1": {"id_material": "MAT-1", "nombre": "Mat 1", "unidad": "UN", "stock_actual": Decimal("100")}}
 
-    def falso(fechas: List[datetime.date], origen: Optional[str] = None) -> Tuple[object, ...]:
+    def falso(fechas: List[datetime.date], origen: Optional[str] = None, excluir_semana=None) -> Tuple[object, ...]:
         consumos = {("MAT-1", f): Decimal("10") for f in fechas}
-        return materiales, consumos, {}, {"MAT-1"}, {"MAT-1": "TH"}, {}
+        return materiales, consumos, {}, {"MAT-1"}, {"MAT-1": "TH"}, {("MAT-1", dia_5): Decimal("50")}
 
     monkeypatch.setattr(servicio, "_get_materiales_y_consumos_semana", falso)
     resultado = servicio.proyeccion_mensual(2033, 3)
@@ -478,7 +478,7 @@ def _servicio_previsualizacion(monkeypatch, repo: "RepoMensual") -> ContenedorSe
     servicio = _servicio(repo)
     materiales = {"MAT-1": {"id_material": "MAT-1", "nombre": "Mat 1", "unidad": "UN", "stock_actual": Decimal("100")}}
 
-    def falso(fechas: List[datetime.date], origen: Optional[str] = None) -> Tuple[object, ...]:
+    def falso(fechas: List[datetime.date], origen: Optional[str] = None, excluir_semana=None) -> Tuple[object, ...]:
         return materiales, {("MAT-1", f): Decimal("10") for f in fechas}, {}, {"MAT-1"}, {"MAT-1": "TH"}, {}
 
     monkeypatch.setattr(servicio, "_get_materiales_y_consumos_semana", falso)
@@ -552,7 +552,7 @@ def test_mover_contenedores_reutiliza_los_datos_base_hasta_que_algo_cambia(monke
     cargas: List[int] = []
     materiales = {"MAT-1": {"id_material": "MAT-1", "nombre": "Mat 1", "unidad": "UN", "stock_actual": Decimal("50")}}
 
-    def cargar(fechas_semana: List[datetime.date], origen: Optional[str]) -> Tuple[object, ...]:
+    def cargar(fechas_semana: List[datetime.date], origen: Optional[str], excluir_semana=None) -> Tuple[object, ...]:
         cargas.append(1)
         return materiales, {}, {}, {"MAT-1"}, {"MAT-1": "TH"}, {}
 
@@ -560,13 +560,13 @@ def test_mover_contenedores_reutiliza_los_datos_base_hasta_que_algo_cambia(monke
 
     primera = servicio.simular_plan_semanal(LUNES, {1: [1]}, "TH")
     segunda = servicio.simular_plan_semanal(LUNES, {2: [1]}, "TH")
-    assert (len(cargas), repo.lecturas) == (1, 1)
+    assert (len(cargas), repo.lecturas) == (2, 1)
     assert primera.filas[0].dias[0].ingreso_contenedores == 100
     assert segunda.filas[0].dias[0].ingreso_contenedores == 0
 
     servicio.save_pn_conversion(ContenedorPnConversionCreate(pn_factura="PN-1", id_material="MAT-1", origen="TH"))
     servicio.simular_plan_semanal(LUNES, {1: [1]}, "TH")
-    assert (len(cargas), repo.lecturas) == (2, 2)
+    assert (len(cargas), repo.lecturas) == (4, 2)
 
 
 class RepoModificar(RepoGuardar):

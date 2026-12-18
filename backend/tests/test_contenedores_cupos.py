@@ -221,19 +221,19 @@ def test_el_cache_del_mes_sirve_para_menos_materiales_y_suma_los_nuevos(monkeypa
     ]
 
 
-def test_precalentar_carga_la_semana_anterior_y_la_siguiente(monkeypatch):
+def test_precalentar_calcula_una_vez_cada_mes_desde_el_actual(monkeypatch):
+    import app.services.contenedor_service as cs
+
     servicio = _servicio(RepoFalso([], [], []))
-    pedidas: List[Tuple[datetime.date, Optional[str]]] = []
+    monkeypatch.setattr(cs, "get_argentina_today", lambda: datetime.date(2033, 3, 20))
+    servicio._calendario = type(
+        "Cal", (), {"get_meses_disponibles": lambda self: [{"periodo": p} for p in ("2033-02", "2033-04", "2033-05")]}
+    )()
+    monkeypatch.setattr(servicio, "_materiales_importacion", lambda origen: ({"MAT-1", "MAT-2"}, {}))
+    pedidos: List[Tuple[str, frozenset]] = []
+    monkeypatch.setattr(servicio, "_rundown_mes", lambda periodo, mats: pedidos.append((periodo, mats)))
 
-    def cargar(fechas, origen=None):
-        pedidas.append((fechas[0], origen))
-        if fechas[0] < LUNES:
-            raise RuntimeError("sin conexion")
+    servicio.precalentar_horizonte()
 
-    monkeypatch.setattr(servicio, "_get_materiales_y_consumos_semana", cargar)
-    servicio.precalentar_semanas_vecinas(LUNES, "vt")
-
-    assert pedidas == [
-        (LUNES + datetime.timedelta(days=7), "vt"),
-        (LUNES - datetime.timedelta(days=7), "vt"),
-    ]
+    todos = frozenset({"MAT-1", "MAT-2"})
+    assert pedidos == [("2033-03", todos), ("2033-04", todos), ("2033-05", todos)]

@@ -65,6 +65,15 @@ class LineaFactura(NamedTuple):
     fecha_arribo: Optional[datetime.date]
 
 
+class ArriboConfirmado(NamedTuple):
+    id_material: str
+    fecha: datetime.date
+    anio: int
+    semana: int
+    origen: Optional[str]
+    cantidad: Decimal
+
+
 class Disponibilidad(NamedTuple):
     origen: Optional[str]
     disponible_desde: Optional[datetime.date]
@@ -1798,49 +1807,6 @@ class ContenedorRepository:
             cursor.close()
             conn.close()
 
-    def get_consumo_promedio_mes(
-        self, materiales: List[str], mes: datetime.date
-    ) -> Dict[str, Decimal]:
-        if not materiales:
-            return {}
-        desde = mes.replace(day=1)
-        hasta = (desde.replace(day=28) + datetime.timedelta(days=4)).replace(day=1)
-        conn: pyodbc.Connection = self._get_connection()
-        cursor = conn.cursor()
-        try:
-            cursor.execute(
-                """
-                SELECT COUNT(DISTINCT fecha) FROM dbo.produccion_planificada
-                WHERE fecha >= ? AND fecha < ? AND cantidad_planificada > 0
-                """,
-                (desde, hasta),
-            )
-            dias_activos = int(cursor.fetchone()[0] or 0)
-            if dias_activos == 0:
-                return {}
-            promedios: Dict[str, Decimal] = {}
-            for marcas, lote in lotes_in(materiales):
-                cursor.execute(
-                    f"""
-                    SELECT b.id_material_insumo,
-                           CAST(SUM(p.cantidad_planificada * b.factor_consumo_total) AS DECIMAL(18,4))
-                    FROM dbo.produccion_planificada p
-                    INNER JOIN dbo.bom_explosion_plana b ON p.id_producto = b.id_producto_raiz
-                    INNER JOIN dbo.bom_version v ON v.id_version = b.id_version AND v.es_vigente = 1
-                    WHERE p.fecha >= ? AND p.fecha < ? AND b.id_material_insumo IN ({marcas})
-                    GROUP BY b.id_material_insumo
-                    """,
-                    [desde, hasta, *lote],
-                )
-                for r in cursor.fetchall():
-                    total = Decimal(str(r[1] or 0))
-                    if total > 0:
-                        promedios[str(r[0]).strip()] = total / Decimal(dias_activos)
-            return promedios
-        finally:
-            cursor.close()
-            conn.close()
-
     def get_detalles_plan(self, id_plan: int) -> List[Tuple[int, str, datetime.date]]:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
@@ -1859,31 +1825,39 @@ class ContenedorRepository:
             cursor.close()
             conn.close()
 
-    def get_ingresos_planificados(
-        self, desde: datetime.date, hasta: datetime.date, origen: Optional[str] = None
-    ) -> Dict[Tuple[str, datetime.date], Decimal]:
+    def get_arribos_confirmados(self, desde: datetime.date, hasta: datetime.date) -> List[ArriboConfirmado]:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
-            sql = """
-                SELECT cd.id_material, pd.fecha_asignada, SUM(cd.cantidad)
+            cursor.execute(
+                """
+                SELECT cd.id_material, pd.fecha_asignada, ps.anio, ps.semana,
+                       UPPER(COALESCE(c.origen, f.origen)), SUM(cd.cantidad)
                 FROM dbo.plan_traccion_detalle pd
+                INNER JOIN dbo.plan_traccion_semanal ps ON ps.id_plan = pd.id_plan AND ps.estado = 'Confirmado'
                 INNER JOIN dbo.contenedor c ON c.id_contenedor = pd.id_contenedor
                 LEFT JOIN dbo.contenedor_factura f ON f.id_factura = c.id_factura
                 INNER JOIN dbo.contenedor_detalle cd ON cd.id_contenedor = c.id_contenedor
                 WHERE pd.fecha_asignada >= ? AND pd.fecha_asignada <= ?
                   AND cd.id_material IS NOT NULL
-            """
-            params: List[Any] = [desde, hasta]
-            if origen:
-                sql += " AND UPPER(COALESCE(c.origen, f.origen)) = ?"
-                params.append(origen.strip().upper())
-            cursor.execute(sql + " GROUP BY cd.id_material, pd.fecha_asignada", params)
-            return {(str(r[0]).strip(), r[1]): Decimal(str(r[2] or 0)) for r in cursor.fetchall()}
+                GROUP BY cd.id_material, pd.fecha_asignada, ps.anio, ps.semana, UPPER(COALESCE(c.origen, f.origen))
+                """,
+                (desde, hasta),
+            )
+            return [
+                ArriboConfirmado(
+                    id_material=str(r[0]).strip(),
+                    fecha=r[1],
+                    anio=int(r[2]),
+                    semana=int(r[3]),
+                    origen=str(r[4]).strip() if r[4] else None,
+                    cantidad=Decimal(str(r[5] or 0)),
+                )
+                for r in cursor.fetchall()
+            ]
         finally:
             cursor.close()
             conn.close()
-
     def get_previsualizaciones(
         self, desde: Optional[datetime.date] = None, hasta: Optional[datetime.date] = None
     ) -> Dict[int, datetime.date]:
@@ -2016,6 +1990,7 @@ class ContenedorRepository:
             sql = """
                 SELECT pd.fecha_asignada, COUNT(DISTINCT pd.id_contenedor)
                 FROM dbo.plan_traccion_detalle pd
+                INNER JOIN dbo.plan_traccion_semanal ps ON ps.id_plan = pd.id_plan AND ps.estado = 'Confirmado'
                 INNER JOIN dbo.contenedor c ON c.id_contenedor = pd.id_contenedor
                 LEFT JOIN dbo.contenedor_factura f ON f.id_factura = c.id_factura
                 WHERE pd.fecha_asignada >= ? AND pd.fecha_asignada <= ?

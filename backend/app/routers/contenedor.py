@@ -182,7 +182,7 @@ def simular_plan(
             asignacion_contenedores=req.asignacion,
             origen=req.origen,
         )
-        tareas.add_task(service.precalentar_semanas_vecinas, req.fecha_lunes, req.origen)
+        tareas.add_task(service.precalentar_horizonte)
         return resultado
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
@@ -192,6 +192,7 @@ def simular_plan(
 
 @router.get("/proyeccion-mensual", response_model=ProyeccionMensualOut)
 def get_proyeccion_mensual(
+    tareas: BackgroundTasks,
     anio: int = Query(..., ge=2000, le=2100),
     mes: int = Query(..., ge=1, le=12),
     origen: Optional[str] = Query(None, max_length=50),
@@ -200,7 +201,9 @@ def get_proyeccion_mensual(
     service: ContenedorService = Depends(get_contenedor_service),
 ) -> ProyeccionMensualOut:
     try:
-        return service.proyeccion_mensual(anio, mes, origen, incluir_previsualizacion)
+        resultado = service.proyeccion_mensual(anio, mes, origen, incluir_previsualizacion)
+        tareas.add_task(service.precalentar_horizonte)
+        return resultado
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
     except Exception as e:
