@@ -929,6 +929,42 @@ class StockRepository:
             cursor.close()
             conn.close()
 
+    @staticmethod
+    def _pasar_parametro_a_proveedor(cursor: Any, id_material: str, id_proveedor: int) -> None:
+        cursor.execute(
+            """
+            SELECT id_parametro, id_proveedor FROM dbo.rundown_parametro_material WITH (UPDLOCK, HOLDLOCK)
+            WHERE id_material = ? AND activo = 1
+            """,
+            (id_material,),
+        )
+        activa = cursor.fetchone()
+        if activa is None or int(activa[1]) == id_proveedor:
+            return
+        id_activa, proveedor_anterior = int(activa[0]), int(activa[1])
+        cursor.execute(
+            """
+            SELECT id_parametro FROM dbo.rundown_parametro_material WITH (UPDLOCK, HOLDLOCK)
+            WHERE id_material = ? AND id_proveedor = ?
+            """,
+            (id_material, id_proveedor),
+        )
+        vieja = cursor.fetchone()
+        if vieja is None:
+            cursor.execute(
+                "UPDATE dbo.rundown_parametro_material SET id_proveedor = ? WHERE id_parametro = ?",
+                (id_proveedor, id_activa),
+            )
+            return
+        cursor.execute(
+            """
+            UPDATE dbo.rundown_parametro_material
+            SET id_proveedor = CASE WHEN id_parametro = ? THEN ? ELSE ? END
+            WHERE id_parametro IN (?, ?)
+            """,
+            (id_activa, id_proveedor, proveedor_anterior, id_activa, int(vieja[0])),
+        )
+
     def update_material_configuracion(
         self,
         id_material: str,
@@ -964,6 +1000,23 @@ class StockRepository:
 
             # 2. Update/Insert into dbo.proveedor_material if id_proveedor is valid
             if id_proveedor and id_proveedor > 0:
+                self._pasar_parametro_a_proveedor(cursor, id_material, id_proveedor)
+                cursor.execute(
+                    """
+                    UPDATE dbo.proveedor_material
+                    SET activo = 0
+                    WHERE id_material = ? AND id_proveedor != ?
+                    """,
+                    (id_material, id_proveedor),
+                )
+                cursor.execute(
+                    """
+                    UPDATE dbo.rundown_parametro_material
+                    SET activo = 0
+                    WHERE id_material = ? AND id_proveedor != ?
+                    """,
+                    (id_material, id_proveedor),
+                )
                 cursor.execute(
                     """
                     MERGE dbo.proveedor_material AS target
@@ -976,14 +1029,6 @@ class StockRepository:
                         VALUES (?, ?, 1);
                     """,
                     (id_proveedor, id_material, id_proveedor, id_material),
-                )
-                cursor.execute(
-                    """
-                    UPDATE dbo.proveedor_material
-                    SET activo = 0
-                    WHERE id_material = ? AND id_proveedor != ?
-                    """,
-                    (id_material, id_proveedor),
                 )
 
                 # 3. Update or Insert into dbo.rundown_parametro_material scoped by id_proveedor
@@ -1010,14 +1055,6 @@ class StockRepository:
                         tipo_empaque, lote_mts, unidad_por_bulto, bultos_por_pallet, doh_sugerido_planta, unidad, cl2_val,
                         id_proveedor, id_material, tipo_empaque, lote_mts, unidad_por_bulto, bultos_por_pallet, doh_sugerido_planta, unidad, cl2_val,
                     ),
-                )
-                cursor.execute(
-                    """
-                    UPDATE dbo.rundown_parametro_material
-                    SET activo = 0
-                    WHERE id_material = ? AND id_proveedor != ?
-                    """,
-                    (id_material, id_proveedor),
                 )
             else:
                 cursor.execute(
