@@ -4242,7 +4242,7 @@ export function RundownVivo() {
                     </span>
                     <span className="text-slate-300">|</span>
                     <span className="text-slate-600">
-                      SDs Detectados: <strong className="text-indigo-950">{planPreview.filas.length}</strong>
+                      SDs Detectados: <strong className="text-indigo-950">{new Set(planPreview.filas.map((f) => f.sd)).size}</strong>
                     </span>
                   </div>
                   <div className="flex items-center gap-2">
@@ -4286,7 +4286,7 @@ export function RundownVivo() {
                     </thead>
                     <tbody className="divide-y">
                       {planPreview.filas.map((f) => (
-                        <tr key={f.sd} className="hover:bg-slate-50">
+                        <tr key={`${f.sd}-${f.id_producto ?? ""}`} className="hover:bg-slate-50">
                           <td className="p-2 font-mono font-bold text-slate-800">{f.sd}</td>
                           <td className="p-2 font-mono text-slate-600">
                             {f.id_producto ? (

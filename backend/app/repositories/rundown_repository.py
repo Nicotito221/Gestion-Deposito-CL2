@@ -2912,6 +2912,39 @@ class RundownRepository:
             cursor.close()
             conn.close()
 
+    def get_sd_sets_bom(self, codigos_sd: List[str]) -> Dict[str, List[Dict[str, Any]]]:
+        codigos = sorted({c for c in codigos_sd if c})
+        if not codigos:
+            return {}
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            resultado: Dict[str, List[Dict[str, Any]]] = {}
+            for i in range(0, len(codigos), 1000):
+                lote = codigos[i : i + 1000]
+                marcas = ",".join("?" * len(lote))
+                cursor.execute(
+                    f"""
+                    SELECT UPPER(LTRIM(RTRIM(s.codigo_sd))), LTRIM(RTRIM(s.id_set)), s.cantidad,
+                           ISNULL(NULLIF(LTRIM(RTRIM(m.nombre)), ''), s.id_set)
+                    FROM dbo.bom_sd_set s
+                    LEFT JOIN dbo.material m ON m.id_material = s.id_set
+                    WHERE UPPER(LTRIM(RTRIM(s.codigo_sd))) IN ({marcas})
+                    ORDER BY s.codigo_sd, s.id_set
+                    """,
+                    lote,
+                )
+                for sd, id_set, cantidad, nombre in cursor.fetchall():
+                    resultado.setdefault(str(sd), []).append({
+                        "id_producto": str(id_set),
+                        "descripcion": str(nombre),
+                        "cantidad": float(cantidad) if cantidad is not None else 1.0,
+                    })
+            return resultado
+        finally:
+            cursor.close()
+            conn.close()
+
     def save_plan_semanal_linea(
         self, id_seccion: int, items: List[PlanSemanalItemConfirm], id_usuario: Optional[int] = None
     ) -> Tuple[int, int]:

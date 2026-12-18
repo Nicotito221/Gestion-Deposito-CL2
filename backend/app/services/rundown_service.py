@@ -58,6 +58,54 @@ from app.core.time import get_argentina_today, get_fecha_operativa_stock
 DIAS_ESP = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
 
 
+def normalizar_sd(valor: str) -> str:
+    sd = valor.strip().upper()
+    if sd.endswith(".0") and sd[:-2].isdigit():
+        sd = sd[:-2]
+    return sd
+
+
+def filas_plan_semanal(
+    filas_parseadas: List[Dict[str, Any]],
+    sd_seccion: Dict[str, Dict[str, str]],
+    sd_bom: Dict[str, List[Dict[str, Any]]],
+) -> Tuple[List[PlanSemanalFila], List[str]]:
+    filas: List[PlanSemanalFila] = []
+    advertencias: List[str] = []
+    for f in filas_parseadas:
+        sd = normalizar_sd(f["sd"])
+        propio = sd_seccion.get(sd)
+        if propio is not None:
+            filas.append(PlanSemanalFila(
+                sd=sd,
+                id_producto=propio["id_producto"],
+                descripcion=propio["descripcion"],
+                cantidades=f["cantidades"],
+                total_semana=f["total_semana"],
+            ))
+            continue
+        sets = sd_bom.get(sd)
+        if sets:
+            for s in sets:
+                factor = s["cantidad"] or 1.0
+                filas.append(PlanSemanalFila(
+                    sd=sd,
+                    id_producto=s["id_producto"],
+                    descripcion=s["descripcion"],
+                    cantidades={d: round(c * factor, 4) for d, c in f["cantidades"].items()},
+                    total_semana=round(f["total_semana"] * factor, 4),
+                ))
+            continue
+        advertencias.append(f"El código SD '{sd}' no tiene un SET asociado en la BOM ni en la sección.")
+        filas.append(PlanSemanalFila(
+            sd=sd,
+            cantidades=f["cantidades"],
+            total_semana=f["total_semana"],
+            mapeado=False,
+        ))
+    return filas, advertencias
+
+
 class RundownService:
     def __init__(
         self,
@@ -852,27 +900,12 @@ class RundownService:
         except Exception as e:
             raise error_interno("Error al interpretar el archivo de plan semanal", e)
 
-        sd_mapping = self._repo.get_sd_mappings_by_seccion(id_seccion)
-        advertencias: List[str] = []
-        filas_out: List[PlanSemanalFila] = []
-
-        for f in parsed["filas"]:
-            sd_code = f["sd"].strip().upper()
-            mapping_info = sd_mapping.get(sd_code)
-            is_mapped = mapping_info is not None
-            if not is_mapped:
-                advertencias.append(f"El código SD '{sd_code}' no tiene un número de parte asociado en la sección.")
-
-            filas_out.append(
-                PlanSemanalFila(
-                    sd=sd_code,
-                    id_producto=mapping_info["id_producto"] if mapping_info else None,
-                    descripcion=mapping_info["descripcion"] if mapping_info else None,
-                    cantidades=f["cantidades"],
-                    total_semana=f["total_semana"],
-                    mapeado=is_mapped,
-                )
-            )
+        sd_seccion = self._repo.get_sd_mappings_by_seccion(id_seccion)
+        sin_seccion = [
+            sd for sd in (normalizar_sd(f["sd"]) for f in parsed["filas"]) if sd not in sd_seccion
+        ]
+        sd_bom = self._repo.get_sd_sets_bom(sin_seccion)
+        filas_out, advertencias = filas_plan_semanal(parsed["filas"], sd_seccion, sd_bom)
 
         dias_out = [
             PlanSemanalDiaHeader(
