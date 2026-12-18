@@ -140,6 +140,7 @@ export interface DemandItemApi {
   id: string;
   part_number: string;
   tasa_code: string;
+  sd?: string;
   description: string;
   dock: string;
   box_type: string;

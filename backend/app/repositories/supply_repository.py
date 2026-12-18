@@ -1,6 +1,6 @@
 import datetime
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 import pyodbc
 
 from app.core.config import get_db_connection
@@ -47,6 +47,15 @@ END
 """
 
 
+def agrupar_sds(filas: Iterable[Tuple[str, Optional[str]]]) -> Dict[str, str]:
+    por_producto: Dict[str, set] = {}
+    for producto, sd in filas:
+        codigo = (sd or "").strip().upper()
+        if codigo:
+            por_producto.setdefault(producto, set()).add(codigo)
+    return {producto: ", ".join(sorted(codigos)) for producto, codigos in por_producto.items()}
+
+
 class SupplyRepository:
     def __init__(self, connection_factory=get_db_connection) -> None:
         self._get_connection = connection_factory
@@ -56,6 +65,23 @@ class SupplyRepository:
         cursor.execute(_DDL_PLAN_MES_DIARIO)
         cursor.execute("SELECT anio, mes FROM dbo.plan_mes_diario")
         return {(int(r[0]), int(r[1])) for r in cursor.fetchall()}
+
+    @staticmethod
+    def _leer_sds(cursor: pyodbc.Cursor, productos: List[str]) -> Dict[str, str]:
+        filas: List[Tuple[str, Optional[str]]] = []
+        for i in range(0, len(productos), 1000):
+            lote = productos[i:i + 1000]
+            marcas = ",".join("?" for _ in lote)
+            cursor.execute(
+                f"""
+                SELECT codigo_sap_padre, sd FROM dbo.set_componente WHERE codigo_sap_padre IN ({marcas})
+                UNION
+                SELECT id_set, codigo_sd FROM dbo.bom_sd_set WHERE id_set IN ({marcas})
+                """,
+                [*lote, *lote],
+            )
+            filas.extend((str(r[0]), r[1]) for r in cursor.fetchall())
+        return agrupar_sds(filas)
 
     def get_meses_diarios(self) -> set[Tuple[int, int]]:
         conn: pyodbc.Connection = self._get_connection()
@@ -166,6 +192,7 @@ class SupplyRepository:
                 sorted_tent = [tent_months[k] for k in sorted(tent_months.keys())]
                 columnas_fechas_map = {daily_dates[d]: d.strftime("%Y-%m-%d") for d in sorted(daily_dates.keys())}
 
+                sds = self._leer_sds(cursor, list(grouped))
                 items: List[DemandRowOut] = []
                 for idx, (prod_id, data) in enumerate(grouped.items()):
                     d_values_raw = data.get("daily_values", {})
@@ -183,6 +210,7 @@ class SupplyRepository:
                             id=str(idx + 1),
                             part_number=str(data["part_number"]),
                             tasa_code=str(data["tasa_code"]),
+                            sd=sds.get(prod_id, ""),
                             description=str(data["description"]),
                             dock="DK-01",
                             box_type="RACK-A",

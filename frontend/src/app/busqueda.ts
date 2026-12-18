@@ -20,6 +20,13 @@ export function coincideCodigo(valor: string | null | undefined, termino: string
   return terminoCompacto.length > 0 && compactar(texto).includes(terminoCompacto);
 }
 
+export function terminosMultiples(texto: string): string[] {
+  return texto
+    .split(/[\s,;]+/)
+    .map(normalizarTermino)
+    .filter(Boolean);
+}
+
 export function coincideNumero(valor: number, termino: string): boolean {
   const limpio = termino.replace(/^#/, "").replace(/^0+(?=\d)/, "");
   return limpio.length > 0 && /^\d+$/.test(limpio) && String(valor).includes(limpio);

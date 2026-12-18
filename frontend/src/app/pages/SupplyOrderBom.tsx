@@ -78,7 +78,7 @@ import {
   type DemandItemApi,
 } from "../services/api";
 import { useAuth } from "../context/AuthContext";
-import { coincideCodigo, coincideTexto, normalizarTermino } from "../busqueda";
+import { coincideCodigo, coincideTexto, normalizarTermino, terminosMultiples } from "../busqueda";
 
 const TENTATIVE_MONTHS_LOOKUP: Record<string, number> = {
   ene: 1, enero: 1, jan: 1,
@@ -289,11 +289,15 @@ export function SupplyOrderBom() {
 
   const filteredDemand = useMemo(() => {
     const term = normalizarTermino(searchDemand);
+    const terminos = terminosMultiples(searchDemand);
     return demandItems.filter((item) => {
+      const sds = (item.sd ?? "").split(",").map((s) => s.trim());
       const matchSearch =
-        coincideCodigo(item.part_number, term) ||
-        coincideCodigo(item.tasa_code, term) ||
-        coincideTexto(item.description, term);
+        !term ||
+        coincideTexto(item.description, term) ||
+        terminos.some(
+          (t) => coincideCodigo(item.part_number, t) || sds.some((sd) => coincideCodigo(sd, t))
+        );
       const matchStatus =
         filterStatus === "todos" ? true : item.status === filterStatus;
       return matchSearch && matchStatus;
@@ -1155,7 +1159,7 @@ export function SupplyOrderBom() {
                 <div className="relative flex-1">
                   <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                   <Input
-                    placeholder="Buscar por Nº de Parte, Código TASA o descripción..."
+                    placeholder="Buscar por SD, Nº de Parte o descripción. Varios SD separados por coma o espacio..."
                     className="pl-9"
                     value={searchDemand}
                     onChange={(e) => setSearchDemand(e.target.value)}
@@ -1186,7 +1190,7 @@ export function SupplyOrderBom() {
                         Nº Parte
                       </th>
                       <th className="font-semibold bg-slate-100 border-b border-r border-slate-200 min-w-[130px] px-3 py-2 text-left text-slate-700 whitespace-nowrap">
-                        Código TASA
+                        SD
                       </th>
                       <th className="font-semibold bg-slate-100 border-b border-r border-slate-200 min-w-[200px] px-3 py-2 text-left text-slate-700 whitespace-nowrap">
                         Descripción
@@ -1240,8 +1244,11 @@ export function SupplyOrderBom() {
                           <TableCell className="sticky left-0 bg-white group-hover:bg-slate-50 z-10 font-mono text-xs font-semibold px-3 py-1.5 border-r border-slate-200 text-slate-900 whitespace-nowrap">
                             {d.part_number}
                           </TableCell>
-                          <TableCell className="font-mono text-xs text-slate-600 px-3 py-1.5 border-r border-slate-200 whitespace-nowrap">
-                            {d.tasa_code}
+                          <TableCell
+                            className="font-mono text-xs font-semibold text-indigo-700 px-3 py-1.5 border-r border-slate-200 whitespace-nowrap max-w-[180px] truncate"
+                            title={d.sd || undefined}
+                          >
+                            {d.sd || "—"}
                           </TableCell>
                           <TableCell className="text-xs text-slate-800 px-3 py-1.5 border-r border-slate-200 truncate max-w-[220px]">
                             {d.description}

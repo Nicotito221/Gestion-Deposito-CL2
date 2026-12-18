@@ -9,6 +9,7 @@ class DemandRowOut(BaseModel):
     id: str
     part_number: str
     tasa_code: str
+    sd: str = ""
     description: str
     dock: str = ""
     box_type: str = ""
