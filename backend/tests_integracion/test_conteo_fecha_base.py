@@ -24,7 +24,7 @@ def material_nuevo() -> Iterator[Dict[str, Any]]:
             "VALUES (?, 'x', 'Prueba', 'Ficticia', 'administrador', 1)",
             (e.USUARIOS[0],),
         )[0])
-        e._exec("INSERT INTO dbo.material (id_material, nombre, unidad, activo) VALUES (?, 'Material ficticio', 'UN', 1)", (e.MATERIAL,))
+        e._exec("INSERT INTO dbo.material (id_material, nombre, unidad, activo, en_cl2) VALUES (?, 'Material ficticio', 'UN', 1, 1)", (e.MATERIAL,))
         client = TestClient(app)
         h = {"Authorization": f"Bearer {create_access_token({'id_usuario': id_admin})}"}
         r = client.post("/api/rundown/proveedores", headers=h, json={"codigo_proveedor": e.PROVEEDOR, "nombre": "Proveedor ficticio", "deposito_en_planta": False})

@@ -154,7 +154,7 @@ def escenario() -> Iterator[Dict[str, Any]]:
             (USUARIOS[1],),
         )[0])
         for id_material in (MATERIAL, MATERIAL_SIN_USO):
-            _exec("INSERT INTO dbo.material (id_material, nombre, unidad, activo) VALUES (?, 'Material ficticio', 'UN', 1)", (id_material,))
+            _exec("INSERT INTO dbo.material (id_material, nombre, unidad, activo, en_cl2) VALUES (?, 'Material ficticio', 'UN', 1, 1)", (id_material,))
         _exec("INSERT INTO dbo.producto (id_producto, nombre, descripcion, sector, activo) VALUES (?, ?, ?, 'ZZT', 1)", (PRODUCTO, PRODUCTO, PRODUCTO))
 
         client = TestClient(app)

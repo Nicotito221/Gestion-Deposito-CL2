@@ -99,7 +99,7 @@ def test_calendario_con_detalle_inserta_promedio_sin_plan_semanal(limpieza):
         "SELECT cantidad_planificada FROM dbo.produccion_planificada WHERE id_producto = ? AND fecha = ?",
         (PRODUCTO, date(ANIO, MES, 3)),
     )[0]
-    assert insertado == round((10 + 20) / 2 * 0.5)
+    assert float(insertado) == (10 + 20) / 2 * 0.5
 
 
 def test_dos_sd_conservan_lineas_y_una_fila_de_plan(limpieza):

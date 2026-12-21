@@ -13,6 +13,7 @@ from app.repositories.stock_movimientos import (
     delta_confirmado,
     efecto_stock_confirmado,
     signo_stock,
+    va_directo_a_planta,
 )
 from app.schemas.plan import PlanMes
 from app.schemas.rundown import (
@@ -238,9 +239,11 @@ class RundownRepository:
                        CAST(ISNULL(sd.stock_actual, 0.0) AS FLOAT) AS stock_cl2,
                        ISNULL(m.tipo_empaque, 'pallet') AS tipo_empaque,
                        ef.id_seccion_efectiva,
-                       ISNULL(pr.deposito_en_planta, 0) AS deposito_en_planta
+                       CASE WHEN ISNULL(pr.deposito_en_planta, 0) = 1 OR COALESCE(m.en_cl2, mat.en_cl2, 0) = 0
+                            THEN 1 ELSE 0 END AS deposito_en_planta
                 FROM dbo.rundown_parametro_material m
                 INNER JOIN dbo.proveedor pr ON pr.id_proveedor = m.id_proveedor
+                LEFT JOIN dbo.material mat ON mat.id_material = m.id_material
                 LEFT JOIN dbo.rundown_parametro_producto p ON m.id_parametro = p.id_parametro
                 LEFT JOIN dbo.stock_deposito sd ON m.id_material = sd.id_material
                 OUTER APPLY (
@@ -525,7 +528,7 @@ class RundownRepository:
             cursor.close()
             conn.close()
 
-    def es_deposito_en_planta(self, id_proveedor: int) -> bool:
+    def es_deposito_en_planta(self, id_proveedor: int, id_material: str) -> bool:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
@@ -534,7 +537,7 @@ class RundownRepository:
                 (id_proveedor,),
             )
             row = cursor.fetchone()
-            return bool(row[0]) if row else False
+            return va_directo_a_planta(cursor, id_material, bool(row[0]) if row else False)
         finally:
             cursor.close()
             conn.close()
@@ -793,9 +796,11 @@ class RundownRepository:
                 (id_parametro,),
             )
             row = cursor.fetchone()
-            dep_en_planta = bool(row[0]) if row else False
             stock_cl2 = float(row[1]) if row and row[1] is not None else 0.0
             id_material_param = str(row[2]) if row else None
+            dep_en_planta = (
+                va_directo_a_planta(cursor, id_material_param, bool(row[0])) if row and id_material_param else False
+            )
             usa_planta = dep_en_planta or tipo_stock == "planta"
             valor_anterior = (row[3] if usa_planta else row[4]) if row else None
 
@@ -894,7 +899,7 @@ class RundownRepository:
             )
             row = cursor.fetchone()
             fecha_init = row[0] if row else None
-            dep_en_planta = bool(row[1]) if row else False
+            dep_en_planta = va_directo_a_planta(cursor, id_material, bool(row[1])) if row else False
             base_total = float(row[2]) if row and row[2] is not None else None
             base_planta = float(row[3]) if row and row[3] is not None else None
 

@@ -4,15 +4,37 @@ from app.repositories.stock_movimientos import aplicar_ingreso_confirmado
 
 
 class CursorFalso:
-    def __init__(self, fila: Optional[Tuple[Any, ...]]) -> None:
+    def __init__(self, fila: Optional[Tuple[Any, ...]], en_cl2: bool = True) -> None:
         self.fila = fila
+        self.en_cl2 = en_cl2
+        self.consulta_cl2 = False
         self.ejecutados: List[Tuple[str, Tuple[Any, ...]]] = []
 
     def execute(self, sql: str, params: Tuple[Any, ...] = ()) -> None:
+        if "en_cl2" in sql:
+            self.consulta_cl2 = True
+            return
         self.ejecutados.append((" ".join(sql.split()), params))
 
     def fetchone(self) -> Optional[Tuple[Any, ...]]:
+        if self.consulta_cl2:
+            self.consulta_cl2 = False
+            return (1 if self.en_cl2 else 0,)
         return self.fila
+
+
+def test_material_sin_cl2_va_a_stock_planta_aunque_el_proveedor_no_sea_en_planta():
+    cur = CursorFalso((10.0,), en_cl2=False)
+    aplicar_ingreso_confirmado(cur, "M1", 5.0, False, 1, "obs")
+    assert "SELECT stock_planta" in cur.ejecutados[0][0]
+    assert "SET stock_planta = ?" in cur.ejecutados[1][0]
+
+
+def test_material_sin_cl2_inexistente_inserta_en_planta():
+    cur = CursorFalso(None, en_cl2=False)
+    aplicar_ingreso_confirmado(cur, "M1", 20.0, False, 1, "obs")
+    sql, _ = cur.ejecutados[1]
+    assert sql.startswith("INSERT INTO dbo.stock_deposito") and "stock_planta" in sql
 
 
 def test_sin_deposito_en_planta_suma_a_stock_actual():

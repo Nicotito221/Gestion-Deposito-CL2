@@ -4,6 +4,26 @@ import pyodbc
 
 from app.core.time import get_argentina_now_naive
 
+SQL_EN_CL2 = """
+    SELECT COALESCE(
+        (SELECT TOP 1 rpm.en_cl2 FROM dbo.rundown_parametro_material rpm
+         WHERE rpm.id_material = m.id_material AND rpm.activo = 1
+         ORDER BY CASE WHEN rpm.en_cl2 IS NULL THEN 1 ELSE 0 END, rpm.id_parametro DESC),
+        m.en_cl2, 0)
+    FROM dbo.material m
+    WHERE m.id_material = ?
+"""
+
+
+def material_en_cl2(cursor: pyodbc.Cursor, id_material: str) -> bool:
+    cursor.execute(SQL_EN_CL2, (id_material,))
+    fila = cursor.fetchone()
+    return bool(fila[0]) if fila and fila[0] is not None else False
+
+
+def va_directo_a_planta(cursor: pyodbc.Cursor, id_material: str, dep_proveedor: bool) -> bool:
+    return dep_proveedor or not material_en_cl2(cursor, id_material)
+
 
 def aplicar_ingreso_confirmado(
     cursor: pyodbc.Cursor,
@@ -13,6 +33,7 @@ def aplicar_ingreso_confirmado(
     id_usuario: int,
     observacion: str,
 ) -> None:
+    dep_en_planta = va_directo_a_planta(cursor, id_material, dep_en_planta)
     columna = "stock_planta" if dep_en_planta else "stock_actual"
     cursor.execute(
         f"SELECT {columna} FROM dbo.stock_deposito WITH (UPDLOCK, HOLDLOCK) WHERE id_material = ?",

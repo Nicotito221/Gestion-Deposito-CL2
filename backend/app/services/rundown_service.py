@@ -493,13 +493,13 @@ class RundownService:
             deposito_en_planta=es_dep_en_planta,
         )
 
-    def _resolver_destino(self, id_proveedor: int, destino: str) -> str:
-        if destino == "planta" and self._repo.es_deposito_en_planta(id_proveedor):
+    def _resolver_destino(self, id_proveedor: int, id_material: str, destino: str) -> str:
+        if destino == "planta" and self._repo.es_deposito_en_planta(id_proveedor, id_material):
             return "total"
         return destino
 
     def add_transito(self, data: RundownTransitoCreate, id_usuario: Optional[int] = None) -> int:
-        destino = self._resolver_destino(data.id_proveedor, data.destino)
+        destino = self._resolver_destino(data.id_proveedor, data.id_material, data.destino)
         cambios: Dict[str, Any] = {"destino": destino}
         if destino == "planta":
             cambios["tipo_via"] = "Local"
@@ -559,7 +559,7 @@ class RundownService:
         return True
 
     def upsert_ingreso_dia(self, data: RundownIngresoDiaUpdate, id_usuario: Optional[int] = None) -> bool:
-        destino = self._resolver_destino(data.id_proveedor, data.destino)
+        destino = self._resolver_destino(data.id_proveedor, data.id_material, data.destino)
         try:
             return self._repo.upsert_ingreso_dia(
                 id_proveedor=data.id_proveedor,
