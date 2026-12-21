@@ -95,6 +95,10 @@ const TENTATIVE_MONTHS_LOOKUP: Record<string, number> = {
   dic: 12, diciembre: 12, dec: 12,
 };
 
+function esFilaDespacho(d: { status: string }): boolean {
+  return d.status === "despacho" || d.status === "stock_seguridad";
+}
+
 function isoADdMmAaaa(iso: string): string {
   const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso);
   return m ? `${m[3]}/${m[2]}/${m[1]}` : iso;
@@ -411,7 +415,8 @@ export function SupplyOrderBom() {
     const parsed = parseFloat(newValStr);
     const newQty = isNaN(parsed) || parsed < 0 ? 0 : Math.round(parsed);
     const isoDate = dateMap[col];
-    const valorActual = demandItems.find((d) => d.part_number === partNumber)?.daily_values?.[col] ?? 0;
+    const valorActual =
+      demandItems.find((d) => d.part_number === partNumber && !esFilaDespacho(d))?.daily_values?.[col] ?? 0;
     if (Math.round(valorActual) === newQty) {
       setEditingCell(null);
       return;
@@ -433,7 +438,7 @@ export function SupplyOrderBom() {
 
       setDemandItems((prev) =>
         prev.map((item) => {
-          if (item.part_number !== partNumber) return item;
+          if (item.part_number !== partNumber || esFilaDespacho(item)) return item;
           const oldVal = item.daily_values?.[col] || 0;
           const diff = newQty - oldVal;
           const updatedDaily = {
@@ -918,7 +923,8 @@ export function SupplyOrderBom() {
                   <div>
                     <p className="text-slate-500 text-xs uppercase tracking-wider">Productos Mapeados</p>
                     <p className="font-bold text-slate-900 text-xl">
-                      {demandItems.filter((d) => d.status === "validado").length} / {demandItems.length}
+                      {demandItems.filter((d) => d.status === "validado").length} /{" "}
+                      {demandItems.filter((d) => !esFilaDespacho(d)).length}
                     </p>
                   </div>
                 </div>
@@ -1174,6 +1180,8 @@ export function SupplyOrderBom() {
                       <SelectItem value="todos">Todos los estados</SelectItem>
                       <SelectItem value="validado">Validado con BOM</SelectItem>
                       <SelectItem value="sin_bom">Sin receta activa</SelectItem>
+                      <SelectItem value="despacho">Despachos a terceros</SelectItem>
+                      <SelectItem value="stock_seguridad">Stock de seguridad</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -1239,8 +1247,13 @@ export function SupplyOrderBom() {
                         </TableCell>
                       </TableRow>
                     ) : (
-                      filteredDemand.map((d) => (
-                        <TableRow key={d.id} className="hover:bg-slate-50/80 border-b border-slate-100 group">
+                      filteredDemand.map((d) => {
+                        const soloLectura = esFilaDespacho(d);
+                        return (
+                        <TableRow
+                          key={d.id}
+                          className={`border-b border-slate-100 group ${soloLectura ? "bg-indigo-50/30 hover:bg-indigo-50/60" : "hover:bg-slate-50/80"}`}
+                        >
                           <TableCell className="sticky left-0 bg-white group-hover:bg-slate-50 z-10 font-mono text-xs font-semibold px-3 py-1.5 border-r border-slate-200 text-slate-900 whitespace-nowrap">
                             {d.part_number}
                           </TableCell>
@@ -1263,7 +1276,7 @@ export function SupplyOrderBom() {
                           {extractedDaily.map((col) => {
                             const val = d.daily_values?.[col] || 0;
                             const isEditing =
-                              editingCell?.partNumber === d.part_number && editingCell?.col === col;
+                              !soloLectura && editingCell?.partNumber === d.part_number && editingCell?.col === col;
 
                             if (isEditing) {
                               return (
@@ -1298,7 +1311,7 @@ export function SupplyOrderBom() {
                               <TableCell
                                 key={col}
                                 onClick={() => {
-                                  if (canEdit && !savingCell) {
+                                  if (canEdit && !soloLectura && !savingCell) {
                                     setEditingCell({
                                       partNumber: d.part_number,
                                       col,
@@ -1307,11 +1320,11 @@ export function SupplyOrderBom() {
                                   }
                                 }}
                                 className={`text-right font-mono text-xs px-2.5 py-1.5 border-r border-slate-100 whitespace-nowrap select-none ${
-                                  canEdit ? "cursor-pointer hover:bg-amber-50/50" : ""
+                                  canEdit && !soloLectura ? "cursor-pointer hover:bg-amber-50/50" : ""
                                 } ${
                                   val > 0 ? "text-slate-900 font-semibold bg-slate-50/40" : "text-slate-300"
                                 }`}
-                                title={canEdit ? `Click para editar ${d.part_number} (${col})` : undefined}
+                                title={canEdit && !soloLectura ? `Click para editar ${d.part_number} (${col})` : undefined}
                               >
                                 {val > 0 ? val.toLocaleString() : "-"}
                               </TableCell>
@@ -1336,7 +1349,15 @@ export function SupplyOrderBom() {
                             {d.total.toLocaleString()}
                           </TableCell>
                           <TableCell className="text-center px-2 py-1.5 whitespace-nowrap">
-                            {d.status === "validado" ? (
+                            {d.status === "despacho" ? (
+                              <Badge className="bg-indigo-50 text-indigo-700 border-indigo-200 text-[11px] py-0" variant="outline">
+                                Despacho
+                              </Badge>
+                            ) : d.status === "stock_seguridad" ? (
+                              <Badge className="bg-teal-50 text-teal-700 border-teal-200 text-[11px] py-0" variant="outline">
+                                Stock de seguridad
+                              </Badge>
+                            ) : d.status === "validado" ? (
                               <Badge className="bg-emerald-50 text-emerald-700 border-emerald-200 text-[11px] py-0" variant="outline">
                                 Validado
                               </Badge>
@@ -1347,7 +1368,8 @@ export function SupplyOrderBom() {
                             )}
                           </TableCell>
                         </TableRow>
-                      ))
+                        );
+                      })
                     )}
                   </TableBody>
                   {filteredDemand.length > 0 && (

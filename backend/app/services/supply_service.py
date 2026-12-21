@@ -1,15 +1,37 @@
 from datetime import date, timedelta
+import logging
 import os
 import tempfile
+import threading
 from typing import Dict, List, Optional, Set, Tuple
 
 from app.core.time import get_argentina_today
 from app.repositories.despacho_repository import DespachoRepository
 from app.repositories.explosion_consumo_repository import ExplosionConsumoRepository, FilaExplosionConsumo
-from app.repositories.supply_repository import SupplyRepository
+from app.repositories.supply_repository import SPANISH_MONTHS, SupplyRepository
+from app.schemas.despacho import DespachoItem
 from app.schemas.supply import DemandRowOut, SupplyConsolidateResult, SupplySummaryOut
 from app.services.conversion_orden_service import ConversionOrdenService
 from consolidate_production import ProductionConsolidator
+
+logger = logging.getLogger(__name__)
+_lock_explosion = threading.Lock()
+_explosion_pendiente = threading.Event()
+
+
+def recalcular_explosion_consumo() -> None:
+    _explosion_pendiente.set()
+    if not _lock_explosion.acquire(blocking=False):
+        return
+    try:
+        while _explosion_pendiente.is_set():
+            _explosion_pendiente.clear()
+            try:
+                SupplyService().actualizar_explosion_consumo()
+            except Exception:
+                logger.exception("No se pudo recalcular la explosion de consumo")
+    finally:
+        _lock_explosion.release()
 
 
 class SupplyService:
@@ -26,7 +48,25 @@ class SupplyService:
         self.explosion_repository = explosion_repository or ExplosionConsumoRepository()
 
     def get_summary(self) -> SupplySummaryOut:
-        return self.repository.get_consolidated_summary()
+        resumen = self.repository.get_consolidated_summary()
+        if not resumen.items:
+            return resumen
+        hoy = get_argentina_today()
+        despachos = [
+            d for d in self.despacho_repository.listar(hoy.year, hoy.month, hoy.year + 3, 12) if d.cantidad > 0
+        ]
+        if not despachos:
+            return resumen
+        meses_diarios = meses_diarios_resumen(resumen, (hoy.year, hoy.month))
+        en_dias = [d for d in despachos if (d.anio, d.mes) in meses_diarios]
+        repartidos: Dict[str, Dict[date, float]] = {}
+        if en_dias:
+            desde = min(date(d.anio, d.mes, 1) for d in en_dias)
+            hasta = max(date(d.anio + (d.mes == 12), d.mes % 12 + 1, 1) for d in en_dias) - timedelta(days=1)
+            repartidos = self.despacho_repository.repartir_diario(
+                [(clave_despacho(d), d.anio, d.mes, d.cantidad) for d in en_dias], desde, hasta
+            )
+        return sumar_despachos_resumen(resumen, despachos, meses_diarios, repartidos)
 
     def update_produccion_diaria(
         self, id_producto: str, fecha: "datetime.date", cantidad: float, id_usuario: Optional[int] = None
@@ -403,3 +443,100 @@ def agregar_piezas_sin_hijos(consolidator: ProductionConsolidator, piezas: Set[s
             BomItem(sector="Stock de seguridad", codigo_tasa=codigo, codigo_sap_padre=codigo, hijo=codigo, uso=1.0, clave=f"{canonica}{canonica}")
         )
         ya_agregadas.add(canonica)
+
+
+def clave_despacho(d: DespachoItem) -> str:
+    return f"{d.tipo}|{d.empresa_destino}|{d.id_producto}"
+
+
+def etiqueta_dia(d: date) -> str:
+    return f"{d.day}-{SPANISH_MONTHS.get(d.month, 'mes')}"
+
+
+def etiqueta_mes(anio: int, mes: int) -> str:
+    return f"{SPANISH_MONTHS.get(mes, 'mes').capitalize()} {anio}"
+
+
+def meses_diarios_resumen(resumen: SupplySummaryOut, mes_firme: Tuple[int, int]) -> Set[Tuple[int, int]]:
+    meses = {mes_firme}
+    for iso in resumen.columnas_fechas_map.values():
+        f = date.fromisoformat(iso)
+        meses.add((f.year, f.month))
+    return meses
+
+
+def sumar_despachos_resumen(
+    resumen: SupplySummaryOut,
+    despachos: List[DespachoItem],
+    meses_diarios: Set[Tuple[int, int]],
+    repartidos: Dict[str, Dict[date, float]],
+) -> SupplySummaryOut:
+    filas: Dict[str, DemandRowOut] = {}
+    fechas_dia: Dict[str, date] = {
+        etiqueta: date.fromisoformat(iso) for etiqueta, iso in resumen.columnas_fechas_map.items()
+    }
+    meses_tent: Dict[str, Tuple[int, int]] = {}
+    for col in resumen.columnas_tentativas:
+        partes = col.split()
+        num = next((n for n, abrev in SPANISH_MONTHS.items() if abrev.capitalize() == partes[0]), None) if len(partes) == 2 else None
+        if num is not None and partes[1].isdigit():
+            meses_tent[col] = (int(partes[1]), num)
+
+    for d in despachos:
+        clave = clave_despacho(d)
+        fila = filas.get(clave)
+        if fila is None:
+            es_seguridad = d.tipo == "stock_seguridad"
+            fila = DemandRowOut(
+                id=f"{d.tipo}-{len(filas) + 1}",
+                part_number=d.id_producto,
+                tasa_code=d.id_producto,
+                description="Stock de seguridad" if es_seguridad else f"Despacho · {d.empresa_destino}",
+                dock="—",
+                box_type="—",
+                status=d.tipo,
+            )
+            filas[clave] = fila
+        if (d.anio, d.mes) in meses_diarios:
+            for dia, cuota in repartidos.get(clave, {}).items():
+                if (dia.year, dia.month) != (d.anio, d.mes):
+                    continue
+                etiqueta = etiqueta_dia(dia)
+                fechas_dia.setdefault(etiqueta, dia)
+                fila.daily_values[etiqueta] = round(fila.daily_values.get(etiqueta, 0.0) + cuota, 4)
+        else:
+            etiqueta = etiqueta_mes(d.anio, d.mes)
+            meses_tent.setdefault(etiqueta, (d.anio, d.mes))
+            fila.tentative_values[etiqueta] = fila.tentative_values.get(etiqueta, 0.0) + d.cantidad
+
+    extras: List[DemandRowOut] = []
+    for fila in filas.values():
+        fila.daily_values = {k: round(v, 2) for k, v in fila.daily_values.items()}
+        fila.tentative_total = round(sum(fila.tentative_values.values()), 2)
+        fila.total = round(sum(fila.daily_values.values()) + fila.tentative_total, 2)
+        if fila.total > 0:
+            extras.append(fila)
+    if not extras:
+        return resumen
+
+    por_producto: Dict[str, List[DemandRowOut]] = {}
+    for fila in extras:
+        por_producto.setdefault(fila.part_number, []).append(fila)
+    items: List[DemandRowOut] = []
+    for it in resumen.items:
+        items.append(it)
+        items.extend(por_producto.pop(it.part_number, []))
+    for resto in por_producto.values():
+        items.extend(resto)
+
+    orden_dias = sorted(fechas_dia, key=lambda e: fechas_dia[e])
+    return resumen.model_copy(update={
+        "items": items,
+        "total_demanda": resumen.total_demanda + sum(f.total for f in extras),
+        "columnas_diarias": orden_dias,
+        "columnas_fechas_map": {e: fechas_dia[e].isoformat() for e in orden_dias},
+        "columnas_tentativas": sorted(
+            list(dict.fromkeys(resumen.columnas_tentativas + list(meses_tent))),
+            key=lambda e: meses_tent.get(e, (9999, 12)),
+        ),
+    })

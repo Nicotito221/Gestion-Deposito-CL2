@@ -46,6 +46,10 @@ class ExplosionConsumoRepository:
                 END
                 """
             )
+            if id_importacion is None:
+                cursor.execute("SELECT MAX(id_importacion) FROM dbo.explosion_consumo_material")
+                fila = cursor.fetchone()
+                id_importacion = int(fila[0]) if fila and fila[0] is not None else None
             cursor.execute("DELETE FROM dbo.explosion_consumo_material")
             if filas:
                 cursor.fast_executemany = True

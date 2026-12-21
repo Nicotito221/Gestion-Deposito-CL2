@@ -3,7 +3,7 @@ import shutil
 import tempfile
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile, status
 
 from app.core.auth_deps import require_editor_planificacion, require_user
 
@@ -24,6 +24,7 @@ from app.schemas.bom import (
     SetComponenteUpdate,
 )
 from app.services.bom_service import BomExtensionError, BomService
+from app.services.supply_service import recalcular_explosion_consumo
 from app.core.errors import error_interno
 
 router = APIRouter(prefix="/api/bom", tags=["BOM"], dependencies=[Depends(require_user)])
@@ -213,13 +214,16 @@ def listar_extension(_: Dict[str, Any] = Depends(require_user)) -> List[BomExten
 @router.put("/extension", response_model=BomExtensionResult)
 def guardar_extension(
     data: BomExtensionUpsert,
+    tareas: BackgroundTasks,
     payload: Dict[str, Any] = Depends(require_editor_planificacion),
 ) -> BomExtensionResult:
     if data.id_padre == data.id_hijo:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="El padre y el componente no pueden ser el mismo PN.")
     id_usuario = payload.get("id_usuario")
     try:
-        return _bom_service.guardar_extension(data, int(id_usuario) if id_usuario is not None else None)
+        resultado = _bom_service.guardar_extension(data, int(id_usuario) if id_usuario is not None else None)
+        tareas.add_task(recalcular_explosion_consumo)
+        return resultado
     except BomExtensionError as err:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(err))
 
@@ -227,11 +231,14 @@ def guardar_extension(
 @router.post("/extension/baja", response_model=BomExtensionResult)
 def dar_de_baja_componente(
     data: BomBajaInput,
+    tareas: BackgroundTasks,
     payload: Dict[str, Any] = Depends(require_editor_planificacion),
 ) -> BomExtensionResult:
     id_usuario = payload.get("id_usuario")
     try:
-        return _bom_service.dar_de_baja(data, int(id_usuario) if id_usuario is not None else None)
+        resultado = _bom_service.dar_de_baja(data, int(id_usuario) if id_usuario is not None else None)
+        tareas.add_task(recalcular_explosion_consumo)
+        return resultado
     except BomExtensionError as err:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(err))
 
@@ -239,11 +246,14 @@ def dar_de_baja_componente(
 @router.post("/extension/reemplazo", response_model=BomExtensionResult)
 def reemplazar_componente(
     data: BomReemplazoInput,
+    tareas: BackgroundTasks,
     payload: Dict[str, Any] = Depends(require_editor_planificacion),
 ) -> BomExtensionResult:
     id_usuario = payload.get("id_usuario")
     try:
-        return _bom_service.reemplazar_componente(data, int(id_usuario) if id_usuario is not None else None)
+        resultado = _bom_service.reemplazar_componente(data, int(id_usuario) if id_usuario is not None else None)
+        tareas.add_task(recalcular_explosion_consumo)
+        return resultado
     except BomExtensionError as err:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(err))
 
@@ -251,10 +261,13 @@ def reemplazar_componente(
 @router.delete("/extension/{id_extension}", response_model=BomExtensionResult)
 def eliminar_extension(
     id_extension: int,
+    tareas: BackgroundTasks,
     _: Dict[str, Any] = Depends(require_editor_planificacion),
 ) -> BomExtensionResult:
     try:
-        return _bom_service.eliminar_extension(id_extension)
+        resultado = _bom_service.eliminar_extension(id_extension)
+        tareas.add_task(recalcular_explosion_consumo)
+        return resultado
     except BomExtensionError as err:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(err))
 
@@ -283,6 +296,7 @@ def importar_sd_sets(
 
 @router.post("/extension/importar", response_model=BomExtensionImportResult)
 def importar_extension(
+    tareas: BackgroundTasks,
     file: UploadFile = File(...),
     payload: Dict[str, Any] = Depends(require_editor_planificacion),
 ) -> BomExtensionImportResult:
@@ -293,9 +307,11 @@ def importar_extension(
     try:
         with open(temp_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
-        return _bom_service.importar_extension(
+        resultado = _bom_service.importar_extension(
             temp_path, nombre, int(id_usuario) if id_usuario is not None else None
         )
+        tareas.add_task(recalcular_explosion_consumo)
+        return resultado
     except BomExtensionError as err:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(err))
     except ValueError as err:

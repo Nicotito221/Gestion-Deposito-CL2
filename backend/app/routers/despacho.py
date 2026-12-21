@@ -1,10 +1,11 @@
 from typing import Any, Dict, List
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 
 from app.core.auth_deps import require_editor_planificacion as require_editor, require_user
 from app.repositories.despacho_repository import DespachoRepository
 from app.schemas.despacho import DespachoItem, DespachoUpsertBatch, DespachoUpsertResult
+from app.services.supply_service import recalcular_explosion_consumo
 
 router = APIRouter(prefix="/api/despachos", tags=["Despachos a terceros"], dependencies=[Depends(require_user)])
 
@@ -30,19 +31,24 @@ def listar_despachos(
 @router.put("", response_model=DespachoUpsertResult)
 def guardar_despachos(
     data: DespachoUpsertBatch,
+    tareas: BackgroundTasks,
     payload: Dict[str, Any] = Depends(require_editor),
     repo: DespachoRepository = Depends(get_despacho_repository),
 ) -> DespachoUpsertResult:
     id_usuario = payload.get("id_usuario")
-    return repo.upsert_batch(data.items, int(id_usuario) if id_usuario is not None else None)
+    resultado = repo.upsert_batch(data.items, int(id_usuario) if id_usuario is not None else None)
+    tareas.add_task(recalcular_explosion_consumo)
+    return resultado
 
 
 @router.delete("/{id_despacho}")
 def eliminar_despacho(
     id_despacho: int,
+    tareas: BackgroundTasks,
     _: Dict[str, Any] = Depends(require_editor),
     repo: DespachoRepository = Depends(get_despacho_repository),
 ) -> Dict[str, bool]:
     if not repo.eliminar(id_despacho):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Despacho inexistente.")
+    tareas.add_task(recalcular_explosion_consumo)
     return {"ok": True}

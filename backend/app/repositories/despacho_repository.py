@@ -208,40 +208,58 @@ class DespachoRepository:
                 for r in cursor.fetchall()
                 if filtro is None or str(r[0]) in filtro
             ]
-            if not mensuales:
-                return {}
-
-            meses = {(a, m) for _, a, m, _ in mensuales}
-            cal_desde = min(date(a, m, 1) for a, m in meses)
-            cal_hasta = max(_fin_de_mes(a, m) for a, m in meses)
-            cursor.execute(
-                "SELECT fecha, es_laboral FROM dbo.rundown_calendario_laboral WHERE fecha BETWEEN ? AND ?",
-                (cal_desde, cal_hasta),
-            )
-            overrides: Dict[date, bool] = {r[0]: bool(r[1]) for r in cursor.fetchall()}
-
-            laborales_por_mes: Dict[Tuple[int, int], List[date]] = {}
-            for a, m in meses:
-                dias: List[date] = []
-                d = date(a, m, 1)
-                fin = _fin_de_mes(a, m)
-                while d <= fin:
-                    if overrides.get(d, d.weekday() < 5):
-                        dias.append(d)
-                    d += timedelta(days=1)
-                laborales_por_mes[(a, m)] = dias
-
-            resultado: Dict[str, Dict[date, float]] = {}
-            for prod, a, m, cant in mensuales:
-                dias = laborales_por_mes[(a, m)]
-                if not dias:
-                    continue
-                cuota = cant / len(dias)
-                destino = resultado.setdefault(prod, {})
-                for d in dias:
-                    if fecha_desde <= d <= fecha_hasta:
-                        destino[d] = destino.get(d, 0.0) + cuota
-            return resultado
+            return self._repartir(cursor, mensuales, fecha_desde, fecha_hasta)
         finally:
             cursor.close()
             conn.close()
+
+    def repartir_diario(
+        self, mensuales: List[Tuple[str, int, int, float]], fecha_desde: date, fecha_hasta: date
+    ) -> Dict[str, Dict[date, float]]:
+        if not mensuales:
+            return {}
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            return self._repartir(cursor, mensuales, fecha_desde, fecha_hasta)
+        finally:
+            cursor.close()
+            conn.close()
+
+    @staticmethod
+    def _repartir(
+        cursor: pyodbc.Cursor, mensuales: List[Tuple[str, int, int, float]], fecha_desde: date, fecha_hasta: date
+    ) -> Dict[str, Dict[date, float]]:
+        if not mensuales:
+            return {}
+        meses = {(a, m) for _, a, m, _ in mensuales}
+        cal_desde = min(date(a, m, 1) for a, m in meses)
+        cal_hasta = max(_fin_de_mes(a, m) for a, m in meses)
+        cursor.execute(
+            "SELECT fecha, es_laboral FROM dbo.rundown_calendario_laboral WHERE fecha BETWEEN ? AND ?",
+            (cal_desde, cal_hasta),
+        )
+        overrides: Dict[date, bool] = {r[0]: bool(r[1]) for r in cursor.fetchall()}
+
+        laborales_por_mes: Dict[Tuple[int, int], List[date]] = {}
+        for a, m in meses:
+            dias: List[date] = []
+            d = date(a, m, 1)
+            fin = _fin_de_mes(a, m)
+            while d <= fin:
+                if overrides.get(d, d.weekday() < 5):
+                    dias.append(d)
+                d += timedelta(days=1)
+            laborales_por_mes[(a, m)] = dias
+
+        resultado: Dict[str, Dict[date, float]] = {}
+        for prod, a, m, cant in mensuales:
+            dias = laborales_por_mes[(a, m)]
+            if not dias:
+                continue
+            cuota = cant / len(dias)
+            destino = resultado.setdefault(prod, {})
+            for d in dias:
+                if fecha_desde <= d <= fecha_hasta:
+                    destino[d] = destino.get(d, 0.0) + cuota
+        return resultado
