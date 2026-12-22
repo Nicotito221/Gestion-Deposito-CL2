@@ -1324,6 +1324,13 @@ export async function confirmPlanSemanal(
   return res.json();
 }
 
+export async function exportarPedidosProveedor(params: { codigoProveedor: string; idSeccion: number }): Promise<void> {
+  const qs = new URLSearchParams({ codigo_proveedor: params.codigoProveedor });
+  if (params.idSeccion > 0) qs.set("id_seccion", String(params.idSeccion));
+  const res = await apiFetch(`${API_BASE_URL}/api/rundown/pedidos-proveedor/excel?${qs.toString()}`);
+  await descargarRespuesta(res, "Pedidos_proveedores.xlsx", "Error al exportar los pedidos");
+}
+
 export interface StockMaterialItem {
   id_material: string;
   nombre: string;

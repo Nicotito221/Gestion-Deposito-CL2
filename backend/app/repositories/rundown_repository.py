@@ -528,6 +528,59 @@ class RundownRepository:
             cursor.close()
             conn.close()
 
+    def get_pedidos_planificados(
+        self, desde: date, codigo_proveedor: Optional[str], id_seccion: Optional[int]
+    ) -> List[Dict[str, Any]]:
+        if codigo_proveedor is None and id_seccion is None:
+            return []
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            filtro = (
+                "p.codigo_proveedor = ?"
+                if codigo_proveedor is not None
+                else "EXISTS (SELECT 1 FROM dbo.proveedor_seccion ps WHERE ps.id_proveedor = p.id_proveedor AND ps.id_seccion = ?)"
+            )
+            cursor.execute(
+                f"""
+                SELECT p.codigo_proveedor, p.nombre, t.id_material,
+                       COALESCE(NULLIF(LTRIM(RTRIM(rpm.descripcion)), ''), m.nombre, t.id_material),
+                       t.fecha_eta, CAST(t.cantidad AS FLOAT),
+                       COALESCE(NULLIF(rpm.unidad, ''), m.unidad, 'UN'),
+                       NULLIF(LTRIM(RTRIM(t.po_numero)), ''), t.observacion
+                FROM dbo.rundown_transito_arribo t
+                JOIN dbo.proveedor p ON p.id_proveedor = t.id_proveedor
+                LEFT JOIN dbo.material m ON m.id_material = t.id_material
+                OUTER APPLY (
+                    SELECT TOP 1 r.descripcion, r.unidad
+                    FROM dbo.rundown_parametro_material r
+                    WHERE r.id_material = t.id_material AND r.id_proveedor = t.id_proveedor AND r.activo = 1
+                    ORDER BY r.id_parametro DESC
+                ) rpm
+                WHERE t.estado = 'planificado' AND t.tipo_via <> 'AjusteScrap' AND t.cantidad > 0
+                  AND t.fecha_eta >= ? AND {filtro}
+                ORDER BY p.codigo_proveedor, t.fecha_eta, t.id_material
+                """,
+                (desde, codigo_proveedor if codigo_proveedor is not None else id_seccion),
+            )
+            return [
+                {
+                    "codigo_proveedor": str(r[0]),
+                    "nombre_proveedor": str(r[1] or r[0]),
+                    "id_material": str(r[2]),
+                    "descripcion": str(r[3] or r[2]),
+                    "fecha": r[4],
+                    "cantidad": float(r[5] or 0.0),
+                    "unidad": str(r[6] or "UN"),
+                    "po_numero": str(r[7]) if r[7] else None,
+                    "observacion": str(r[8]) if r[8] else None,
+                }
+                for r in cursor.fetchall()
+            ]
+        finally:
+            cursor.close()
+            conn.close()
+
     def es_deposito_en_planta(self, id_proveedor: int, id_material: str) -> bool:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()

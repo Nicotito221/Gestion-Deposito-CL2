@@ -65,6 +65,7 @@ import {
   Search,
   GripVertical,
   FileSpreadsheet,
+  FileDown,
   UploadCloud,
   CheckCircle2,
   Loader2,
@@ -99,6 +100,7 @@ import {
   deletePeriodoProyeccion,
   previewPlanSemanal,
   confirmPlanSemanal,
+  exportarPedidosProveedor,
   type RundownSeccionItem,
   type RundownSupplierReport,
   type RundownMaterialGrid,
@@ -1555,6 +1557,20 @@ export function RundownVivo() {
     setCalModalOpen(true);
   }, [selectedPeriodo]);
 
+  const [exportandoPedidos, setExportandoPedidos] = useState(false);
+  const handleExportarPedidos = useCallback(async () => {
+    if (!selectedSupplierCode) return;
+    setExportandoPedidos(true);
+    try {
+      await exportarPedidosProveedor({ codigoProveedor: selectedSupplierCode, idSeccion: selectedSeccionId });
+      toast.success("Pedidos exportados");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Error al exportar los pedidos");
+    } finally {
+      setExportandoPedidos(false);
+    }
+  }, [selectedSupplierCode, selectedSeccionId]);
+
   const handleOpenPlanSemanalModal = () => {
     setPlanFile(null);
     setPlanPreview(null);
@@ -1702,6 +1718,20 @@ export function RundownVivo() {
             <Plus className="w-4 h-4" />
             <span>Registrar Arribo / PO</span>
           </Button>
+
+          {alcance === "total" && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={handleExportarPedidos}
+              disabled={!selectedSupplierCode || exportandoPedidos}
+              className="flex items-center gap-1.5 text-emerald-700 hover:text-emerald-900 border-emerald-300 hover:bg-emerald-50 shadow-xs"
+              title="Descarga los arribos planificados desde el mes en firme, una hoja por proveedor"
+            >
+              {exportandoPedidos ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileDown className="w-4 h-4 text-emerald-600" />}
+              <span>Exportar pedidos</span>
+            </Button>
+          )}
 
           <Button
             variant="outline"

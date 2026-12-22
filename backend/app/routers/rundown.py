@@ -1,6 +1,7 @@
+import re
 from datetime import date
 from typing import List, Literal, Optional
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 
 from app.core.auth_deps import ROLES_PLANTA, id_usuario_de, require_roles, require_user
@@ -33,6 +34,7 @@ from app.schemas.rundown import (
     PlanSemanalConfirmRequest,
     PlanSemanalConfirmOut,
 )
+from app.services.pedidos_proveedor_service import PedidosProveedorService
 from app.services.rundown_service import RundownService
 
 router = APIRouter(prefix="/api/rundown", tags=["Rundown"], dependencies=[Depends(require_user)])
@@ -340,3 +342,26 @@ def confirm_plan_semanal(
     return service.confirm_plan_semanal(id_seccion, payload, id_usuario_de(token_data))
 
 
+@router.get("/pedidos-proveedor/excel", dependencies=[Depends(require_planta)])
+def exportar_pedidos_proveedor(
+    codigo_proveedor: Optional[str] = Query(None, max_length=50),
+    id_seccion: Optional[int] = Query(None, ge=1),
+) -> Response:
+    codigo = codigo_proveedor.strip() if codigo_proveedor else None
+    if not codigo or codigo.upper() == "TODOS":
+        codigo = None
+    try:
+        contenido, nombre = PedidosProveedorService().exportar(codigo, id_seccion)
+    except ValueError as err:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(err))
+    except Exception as err:
+        raise error_interno("Error al exportar los pedidos a proveedores", err)
+    nombre_seguro = re.sub(r"[^A-Za-z0-9_.-]", "_", nombre)
+    return Response(
+        content=contenido,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{nombre_seguro}"',
+            "Access-Control-Expose-Headers": "Content-Disposition",
+        },
+    )
