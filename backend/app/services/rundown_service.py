@@ -286,6 +286,7 @@ class RundownService:
                     self._vehiculos_dia(param, ctx, f)
                     * param["factor_conversion"]
                     * (1.0 + param["scrap_porcentaje"])
+                    + ctx.seguridad_piezas.get(id_material, {}).get(f, 0.0)
                 )
 
             ped_info = ctx.entregas_planta.get((id_material, f))
@@ -369,7 +370,11 @@ class RundownService:
         for d, estado, stock, cobertura in zip(fechas_mes, estados, serie, coberturas):
             e = entradas[d]
             tiene_consumo_manual = (id_material, d) in ctx.consumos_manuales
-            veh_prod = e.uso if tiene_consumo_manual else self._vehiculos_dia(param, ctx, d)
+            veh_prod = (
+                e.uso
+                if tiene_consumo_manual
+                else self._vehiculos_dia(param, ctx, d) + ctx.seguridad_piezas.get(id_material, {}).get(d, 0.0)
+            )
 
             ajuste_valido = d > fecha_base
             tiene_ajuste_pl = ajuste_valido and (id_parametro, d, "planta") in ctx.ajustes

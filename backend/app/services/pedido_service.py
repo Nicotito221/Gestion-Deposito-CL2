@@ -153,7 +153,9 @@ class PedidoService:
 
         desp_desde = min(today, fecha_req, fecha_sig).replace(day=1)
         desp_hasta = max(today, fecha_req, fecha_sig)
-        despachos = self._despacho_repo.get_diario(all_products, desp_desde, desp_hasta)
+        mat_ids = [m["id_material"] for m in materiales]
+        demanda = self._despacho_repo.get_diario_rundown(all_products, mat_ids, desp_desde, desp_hasta)
+        despachos = demanda.productos
         cuota_mes_req = {
             p: max((c for d, c in por_dia.items() if (d.year, d.month) == (fecha_req.year, fecha_req.month)), default=0.0)
             for p, por_dia in despachos.items()
@@ -170,7 +172,6 @@ class PedidoService:
         prod_map_sig = con_despacho(prod_map_sig, {p: d.get(fecha_sig, 0.0) for p, d in despachos.items()})
         prod_map_prom_mes = con_despacho(prod_map_prom_mes, cuota_mes_req)
 
-        mat_ids = [m["id_material"] for m in materiales]
         consumos_manuales_map = rundown_svc._repo.get_consumos_manuales(
             mat_ids, min(today, fecha_req), max(today, fecha_sig)
         )
@@ -211,6 +212,10 @@ class PedidoService:
         for m in materiales:
             mat_id = m["id_material"]
             stock_contado = counts_map.get(mat_id, float(m.get("stock_inicial_planta") or 0.0))
+            pieza = demanda.piezas.get(mat_id, {})
+            pieza_prom_mes = max(
+                (c for d, c in pieza.items() if (d.year, d.month) == (fecha_req.year, fecha_req.month)), default=0.0
+            )
 
             if (mat_id, today) in consumos_manuales_map:
                 consumo_hoy = round(consumos_manuales_map[(mat_id, today)], 2)
@@ -220,7 +225,7 @@ class PedidoService:
                     for p in m["productos"]
                 )
                 consumo_hoy = round(
-                    veh_prod_hoy * m["factor_conversion"] * (1.0 + m["scrap_porcentaje"]),
+                    veh_prod_hoy * m["factor_conversion"] * (1.0 + m["scrap_porcentaje"]) + pieza.get(today, 0.0),
                     2,
                 )
 
@@ -232,7 +237,7 @@ class PedidoService:
                     for p in m["productos"]
                 )
                 consumo_diario = round(
-                    veh_prod_req * m["factor_conversion"] * (1.0 + m["scrap_porcentaje"]),
+                    veh_prod_req * m["factor_conversion"] * (1.0 + m["scrap_porcentaje"]) + pieza.get(fecha_req, 0.0),
                     2,
                 )
                 if consumo_diario == 0 and consumo_hoy > 0:
@@ -246,7 +251,7 @@ class PedidoService:
                     for p in m["productos"]
                 )
                 consumo_sig = round(
-                    veh_prod_sig * m["factor_conversion"] * (1.0 + m["scrap_porcentaje"]),
+                    veh_prod_sig * m["factor_conversion"] * (1.0 + m["scrap_porcentaje"]) + pieza.get(fecha_sig, 0.0),
                     2,
                 )
                 if consumo_sig == 0 and consumo_diario > 0:
@@ -264,7 +269,7 @@ class PedidoService:
                 for p in m["productos"]
             )
             consumo_prom_mes = round(
-                veh_prod_prom * m["factor_conversion"] * (1.0 + m["scrap_porcentaje"]),
+                veh_prod_prom * m["factor_conversion"] * (1.0 + m["scrap_porcentaje"]) + pieza_prom_mes,
                 2,
             )
 

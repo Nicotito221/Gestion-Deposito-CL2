@@ -233,7 +233,7 @@ export function DespachosTerceros() {
             <p className="text-xs sm:text-sm text-slate-500">
               Despachos: cantidades mensuales que se producen para otras empresas; suman al rundown, a los pedidos
               sugeridos y a la orden de suministro. Stock de seguridad: demanda extra de un producto o una pieza
-              (si tiene hijos se explota la BOM); suma solo a la orden de suministro.
+              (si tiene hijos se explota la BOM); suma a lo mismo que los despachos.
             </p>
           </div>
         </div>

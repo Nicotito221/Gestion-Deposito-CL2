@@ -56,7 +56,7 @@ def test_stock_de_seguridad_acepta_una_pieza_y_despacho_no(cliente):
     assert [(f["tipo"], f["empresa_destino"], f["cantidad"]) for f in filas] == [("stock_seguridad", "Stock de seguridad", 30.0)]
 
 
-def test_stock_de_seguridad_no_cuenta_como_consumo_pero_si_para_suministro(cliente):
+def test_stock_de_seguridad_no_cuenta_para_pedidos_pero_si_para_suministro(cliente):
     _guardar(cliente, id_producto=e.MATERIAL, tipo="stock_seguridad", cantidad=30)
     repo = DespachoRepository()
     desde, hasta = date(ANIO, MES, 1), date(ANIO, MES, 31)
@@ -71,3 +71,10 @@ def test_poner_cero_borra_solo_el_stock_de_seguridad(cliente):
     _guardar(cliente, id_producto=e.MATERIAL, tipo="stock_seguridad", cantidad=30)
     res = _guardar(cliente, id_producto=e.MATERIAL, tipo="stock_seguridad", cantidad=0)
     assert res["eliminados"] == 1
+
+
+def test_stock_de_seguridad_de_una_pieza_suma_al_rundown(cliente):
+    _guardar(cliente, id_producto=e.MATERIAL, tipo="stock_seguridad", cantidad=30)
+    demanda = DespachoRepository().get_diario_rundown([], [e.MATERIAL], date(ANIO, MES, 1), date(ANIO, MES, 31))
+    assert demanda.productos == {}
+    assert round(sum(demanda.piezas[e.MATERIAL].values()), 6) == 30.0

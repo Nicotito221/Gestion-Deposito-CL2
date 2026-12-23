@@ -1,5 +1,5 @@
 from datetime import date, timedelta
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
 import pyodbc
 
@@ -10,6 +10,11 @@ from app.schemas.despacho import DespachoItem, DespachoUpsert, DespachoUpsertRes
 def _fin_de_mes(anio: int, mes: int) -> date:
     siguiente = date(anio + 1, 1, 1) if mes == 12 else date(anio, mes + 1, 1)
     return siguiente - timedelta(days=1)
+
+
+class DemandaDiariaRundown(NamedTuple):
+    productos: Dict[str, Dict[date, float]]
+    piezas: Dict[str, Dict[date, float]]
 
 
 class DespachoRepository:
@@ -113,7 +118,7 @@ class DespachoRepository:
                 )
                 guardados += 1
 
-            vinculables = sorted({it.id_producto for it in items if it.tipo == "despacho" and it.id_producto in en_bom})
+            vinculables = sorted({it.id_producto for it in items if it.id_producto in en_bom})
             if vinculables:
                 ph = ",".join("?" for _ in vinculables)
                 cursor.execute(
@@ -209,6 +214,47 @@ class DespachoRepository:
                 if filtro is None or str(r[0]) in filtro
             ]
             return self._repartir(cursor, mensuales, fecha_desde, fecha_hasta)
+        finally:
+            cursor.close()
+            conn.close()
+
+    def get_diario_rundown(
+        self, productos: List[str], materiales: List[str], fecha_desde: date, fecha_hasta: date
+    ) -> DemandaDiariaRundown:
+        if not productos and not materiales:
+            return DemandaDiariaRundown({}, {})
+        conn: pyodbc.Connection = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                """
+                SELECT d.id_producto, d.anio, d.mes, CAST(SUM(d.cantidad) AS FLOAT),
+                       CASE WHEN d.tipo = 'stock_seguridad' AND NOT EXISTS (
+                           SELECT 1 FROM dbo.bom_explosion_plana e
+                           INNER JOIN dbo.bom_version v ON v.id_version = e.id_version AND v.es_vigente = 1
+                           WHERE e.id_producto_raiz = d.id_producto
+                       ) THEN 1 ELSE 0 END AS es_pieza
+                FROM dbo.demanda_despacho d
+                WHERE (d.anio * 100 + d.mes) BETWEEN ? AND ?
+                GROUP BY d.id_producto, d.anio, d.mes, d.tipo
+                """,
+                (fecha_desde.year * 100 + fecha_desde.month, fecha_hasta.year * 100 + fecha_hasta.month),
+            )
+            filtro_productos = set(productos)
+            filtro_materiales = set(materiales)
+            de_productos: List[Tuple[str, int, int, float]] = []
+            de_piezas: List[Tuple[str, int, int, float]] = []
+            for r in cursor.fetchall():
+                fila = (str(r[0]), int(r[1]), int(r[2]), float(r[3] or 0.0))
+                if r[4]:
+                    if fila[0] in filtro_materiales:
+                        de_piezas.append(fila)
+                elif fila[0] in filtro_productos:
+                    de_productos.append(fila)
+            return DemandaDiariaRundown(
+                productos=self._repartir(cursor, de_productos, fecha_desde, fecha_hasta),
+                piezas=self._repartir(cursor, de_piezas, fecha_desde, fecha_hasta),
+            )
         finally:
             cursor.close()
             conn.close()

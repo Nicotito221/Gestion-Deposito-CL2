@@ -342,7 +342,7 @@ class SupplyService:
                 if col_name not in consolidator.custom_tentative_dates:
                     sec_wed = get_second_wednesday(anio, mes)
                     consolidator.custom_tentative_dates[col_name] = sec_wed.strftime("%d.%m.%Y")
-            consolidator.register_demand_item(item)
+            consolidator.register_demand_por_codigo(item)
 
         agregar_piezas_sin_hijos(consolidator, {prod_id for (prod_id, _, _), cant in mensuales.items() if cant > 0})
 

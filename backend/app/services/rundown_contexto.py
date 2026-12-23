@@ -24,6 +24,7 @@ class ContextoRundown:
     transito_facturas: Dict[Tuple[str, date, str], Set[str]] = field(default_factory=dict)
     envios_planta: Dict[Tuple[str, date], float] = field(default_factory=dict)
     envios_planta_meta: Dict[Tuple[str, date], Dict[str, Any]] = field(default_factory=dict)
+    seguridad_piezas: Dict[str, Dict[date, float]] = field(default_factory=dict)
 
 
 class ArriboContenedor(NamedTuple):
@@ -162,10 +163,12 @@ def cargar_contexto(
             for p, dias in plan_vehiculos_mes(fechas_mes, laborales_mes, plan, productos).items():
                 plan_vehiculos[p].update(dias)
 
+    demanda = despacho_repo.get_diario_rundown(productos, materiales, desde, hasta)
     ctx = ContextoRundown(
         laborales=laborales,
         plan_vehiculos=plan_vehiculos,
-        despachos=despacho_repo.get_diario(productos, desde, hasta) if productos else {},
+        despachos=demanda.productos,
+        seguridad_piezas=demanda.piezas,
         consumos_manuales=repo.get_consumos_manuales(materiales, desde, hasta) if materiales else {},
         transitos=_transitos_con_contenedores(repo, params, prov_ids, desde, hasta, incluir_contenedores),
         ajustes=ajustes if ajustes is not None else (repo.get_stock_ajustes(prov_ids, desde, hasta) if prov_ids else {}),

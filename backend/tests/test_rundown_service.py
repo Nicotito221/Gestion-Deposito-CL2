@@ -3,6 +3,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
 
+from app.repositories.despacho_repository import DemandaDiariaRundown
 from app.repositories.rundown_repository import cantidad_en_destino, clave_busqueda_factura
 from app.schemas.rundown import RundownTransitoOut
 from app.services.rundown_service import RundownService
@@ -136,15 +137,23 @@ class RepoFalso:
 
 
 class DespachoFalso:
-    def __init__(self, diario: Optional[Dict[str, Dict[date, float]]] = None) -> None:
+    def __init__(
+        self,
+        diario: Optional[Dict[str, Dict[date, float]]] = None,
+        piezas: Optional[Dict[str, Dict[date, float]]] = None,
+    ) -> None:
         self.diario = diario or {}
+        self.piezas = piezas or {}
 
-    def get_diario(self, productos: List[str], desde: date, hasta: date) -> Dict[str, Dict[date, float]]:
-        return {
-            p: {f: c for f, c in dias.items() if desde <= f <= hasta}
-            for p, dias in self.diario.items()
-            if p in productos
-        }
+    def get_diario_rundown(
+        self, productos: List[str], materiales: List[str], desde: date, hasta: date
+    ) -> DemandaDiariaRundown:
+        def filtrar(origen: Dict[str, Dict[date, float]], codigos: List[str]) -> Dict[str, Dict[date, float]]:
+            return {
+                p: {f: c for f, c in dias.items() if desde <= f <= hasta} for p, dias in origen.items() if p in codigos
+            }
+
+        return DemandaDiariaRundown(filtrar(self.diario, productos), filtrar(self.piezas, materiales))
 
 
 def _laborales(desde: date, n: int) -> List[date]:
