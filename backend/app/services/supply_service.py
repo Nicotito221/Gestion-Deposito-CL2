@@ -332,6 +332,7 @@ class SupplyService:
                     col_name = f"{dia.day}-{SPANISH_MONTHS.get(dia.month, 'mes')}"
                     if col_name not in consolidator.daily_columns:
                         consolidator.daily_columns.append(col_name)
+                        consolidator.custom_tentative_dates[col_name] = dia.strftime("%d.%m.%Y")
                     item.daily_values[col_name] = item.daily_values.get(col_name, 0.0) + cuota
             else:
                 col_name = f"{SPANISH_MONTHS.get(mes, 'mes').capitalize()} {anio}"

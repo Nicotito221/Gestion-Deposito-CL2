@@ -47,6 +47,16 @@ END
 """
 
 
+def anio_orden_firme(plan_year: int, mes: int, hoy: datetime.date) -> int:
+    # Los encabezados "1-ene" no traen año (o Excel les pone el actual): cerca del cambio de año hay que corregirlo.
+    distancia = (plan_year * 12 + mes) - (hoy.year * 12 + hoy.month)
+    if distancia <= -9:
+        return plan_year + 1
+    if distancia >= 9:
+        return plan_year - 1
+    return plan_year
+
+
 def agrupar_sds(filas: Iterable[Tuple[str, Optional[str]]]) -> Dict[str, str]:
     por_producto: Dict[str, set] = {}
     for producto, sd in filas:
@@ -367,7 +377,8 @@ class SupplyRepository:
         plan_year: Optional[int] = None,
         pn_reemplazados: Optional[List[str]] = None,
     ) -> int:
-        plan_year = plan_year or get_argentina_today().year
+        hoy = get_argentina_today()
+        plan_year = plan_year or hoy.year
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
@@ -431,6 +442,11 @@ class SupplyRepository:
                 if firm_month_detected != 9:
                     break
 
+            if any(it.daily_values for it in items):
+                anio_firme = anio_orden_firme(plan_year, firm_month_detected, hoy)
+            else:
+                anio_firme = plan_year
+
             daily_dates_seen: set[datetime.date] = set()
             meses_tentativos: set[Tuple[int, int]] = set()
             meses_ya_diarios = self._leer_meses_diarios(cursor)
@@ -443,7 +459,7 @@ class SupplyRepository:
                         day = int(m_daily.group(1))
                         m_str = m_daily.group(2)
                         month = MONTHS_LOOKUP.get(m_str, firm_month_detected)
-                        fecha_date = datetime.date(plan_year, month, day)
+                        fecha_date = datetime.date(anio_orden_firme(plan_year, month, hoy), month, day)
                         daily_dates_seen.add(fecha_date)
                         if qty > 0:
                             has_any_qty = True
@@ -453,13 +469,14 @@ class SupplyRepository:
                         m_num = re.match(r"^(\d{1,2})$", col_name.strip())
                         if m_num:
                             day = int(m_num.group(1))
-                            fecha_date = datetime.date(plan_year, firm_month_detected, day)
+                            fecha_date = datetime.date(anio_firme, firm_month_detected, day)
                             daily_dates_seen.add(fecha_date)
                             if qty > 0:
                                 has_any_qty = True
                                 key = (it.part_number, fecha_date)
                                 planned_dict[key] = planned_dict.get(key, 0.0) + float(qty)
 
+                meses_por_dia = meses_ya_diarios | {(d.year, d.month) for d in daily_dates_seen}
                 for col_name, qty in it.tentative_values.items():
                     if qty > 0:
                         c_clean = col_name.strip().lower()
@@ -468,8 +485,8 @@ class SupplyRepository:
                                 if m_val == firm_month_detected:
                                     break
                                 has_any_qty = True
-                                year = plan_year + (1 if m_val < firm_month_detected else 0)
-                                if (year, m_val) in meses_ya_diarios:
+                                year = anio_firme + (1 if m_val < firm_month_detected else 0)
+                                if (year, m_val) in meses_por_dia:
                                     break
                                 fecha_date = get_second_wednesday(year, m_val)
                                 meses_tentativos.add((year, m_val))
@@ -478,7 +495,7 @@ class SupplyRepository:
                                 break
 
                 if not has_any_qty:
-                    key = (it.part_number, datetime.date(plan_year, firm_month_detected, 1))
+                    key = (it.part_number, datetime.date(anio_firme, firm_month_detected, 1))
                     if key not in planned_dict:
                         planned_dict[key] = 0.0
 
@@ -499,7 +516,7 @@ class SupplyRepository:
                         (anio_d, mes_d, id_importacion, anio_d, mes_d, id_importacion),
                     )
             if not daily_months:
-                daily_months = {(plan_year, firm_month_detected)}
+                daily_months = {(anio_firme, firm_month_detected)}
 
             for anio, mes in daily_months:
                 d_start = datetime.date(anio, mes, 1)
