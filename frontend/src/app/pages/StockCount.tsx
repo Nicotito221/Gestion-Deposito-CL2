@@ -996,7 +996,7 @@ export function StockCount() {
                   <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 z-10 pointer-events-none" />
                   <Input
                     ref={searchRef}
-                    placeholder="Código SAP (ej: PU188) o nombre..."
+                    placeholder="Código SAP o nombre (varios códigos: separá con coma)"
                     value={search}
                     onChange={(e) => {
                       setSearch(e.target.value);

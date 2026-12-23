@@ -18,6 +18,7 @@ import {
 } from "../components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
+import { coincideBusqueda } from "../busqueda";
 import {
   createRundownProveedor,
   getProveedoresAdmin,
@@ -78,16 +79,14 @@ export function Proveedores() {
   }, [cargar]);
 
   const filtrados = useMemo(() => {
-    const q = busqueda.trim().toLowerCase();
     return proveedores.filter((p) => {
       const coincideEstado =
         filtroEstado === "todos" || (filtroEstado === "activos" ? p.activo : !p.activo);
-      const coincideBusqueda =
-        !q ||
-        p.nombre.toLowerCase().includes(q) ||
-        p.codigo_proveedor.toLowerCase().includes(q) ||
-        (p.pais ?? "").toLowerCase().includes(q);
-      return coincideEstado && coincideBusqueda;
+      const coincideTextoBuscado = coincideBusqueda(busqueda, {
+        codigos: [p.codigo_proveedor],
+        textos: [p.nombre, p.pais],
+      });
+      return coincideEstado && coincideTextoBuscado;
     });
   }, [proveedores, busqueda, filtroEstado]);
 

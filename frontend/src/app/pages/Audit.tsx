@@ -3,6 +3,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card"
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Badge } from "../components/ui/badge";
+import { coincideBusqueda } from "../busqueda";
 import {
   Table,
   TableBody,
@@ -279,13 +280,11 @@ export function Audit() {
   }, [orders]);
 
   const filteredOrders = useMemo(() => {
-    const q = search.trim().toLowerCase();
     return orders.filter((o) => {
-      const matchSearch =
-        !q ||
-        o.number.toLowerCase().includes(q) ||
-        o.sector.toLowerCase().includes(q) ||
-        o.events.some((e) => e.detail.toLowerCase().includes(q) || e.user.toLowerCase().includes(q));
+      const matchSearch = coincideBusqueda(search, {
+        codigos: [o.number],
+        textos: [o.sector, ...o.events.flatMap((e) => [e.detail, e.user])],
+      });
 
       const matchSector = sectorFilter === "all" || o.sector === sectorFilter;
       const matchStatus = statusFilter === "all" || o.status === statusFilter;
@@ -301,16 +300,12 @@ export function Audit() {
   }, [orders]);
 
   const filteredLogs = useMemo(() => {
-    const q = logSearch.trim().toLowerCase();
     return allLogs.filter((l) => {
       const matchType = logFilter === "all" || l.type === logFilter;
-      const matchSearch =
-        !q ||
-        l.orderNumber.toLowerCase().includes(q) ||
-        l.sector.toLowerCase().includes(q) ||
-        l.user.toLowerCase().includes(q) ||
-        l.action.toLowerCase().includes(q) ||
-        l.detail.toLowerCase().includes(q);
+      const matchSearch = coincideBusqueda(logSearch, {
+        codigos: [l.orderNumber],
+        textos: [l.sector, l.user, l.action, l.detail],
+      });
 
       return matchType && matchSearch;
     });
@@ -386,7 +381,7 @@ export function Audit() {
                     <div className="relative md:col-span-1">
                       <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                       <Input
-                        placeholder="Buscar por N.º de pedido o solicitante..."
+                        placeholder="Buscar por N.º de pedido o solicitante (varios: separá con coma)"
                         value={search}
                         onChange={(e) => setSearch(e.target.value)}
                         className="pl-9"

@@ -13,6 +13,7 @@ import {
 } from "../../services/contenedorService";
 import { mensajeError } from "../../services/api";
 import { formatoFecha, formatoFechaCorta, formatoNumero } from "./fechas";
+import { coincideBusqueda } from "../../busqueda";
 
 interface PrevisualizarFacturaDialogProps {
   fecha: string | null;
@@ -44,8 +45,7 @@ export function PrevisualizarFacturaDialog({ fecha, origen, onCerrar, onGuardado
   }, [fecha, origen]);
 
   const visibles = useMemo(() => {
-    const term = busqueda.trim().toLowerCase();
-    const filtradas = term ? facturas.filter((f) => f.numero_factura.toLowerCase().includes(term)) : facturas;
+    const filtradas = facturas.filter((f) => coincideBusqueda(busqueda, { codigos: [f.numero_factura] }));
     const rango = (f: FacturaPrevisualizable): number => (f.fecha_previsualizada === fecha ? 0 : f.fecha_previsualizada ? 1 : 2);
     return [...filtradas].sort((a, b) => rango(a) - rango(b));
   }, [facturas, busqueda, fecha]);
@@ -99,7 +99,7 @@ export function PrevisualizarFacturaDialog({ fecha, origen, onCerrar, onGuardado
             autoFocus
             value={busqueda}
             onChange={(e) => setBusqueda(e.target.value)}
-            placeholder="Buscar número de factura..."
+            placeholder="Buscar factura (varias: separá con coma o espacio)"
             className="h-8 pl-8 text-xs"
           />
         </div>

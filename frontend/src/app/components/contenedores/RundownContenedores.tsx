@@ -19,6 +19,7 @@ import {
 } from "../rundown/RundownBloque";
 import { MaterialRundownFilaOut, SimulacionRundownOut } from "../../services/contenedorService";
 import { DIAS_CORTOS, formatoFechaCorta, formatoNumero } from "./fechas";
+import { coincideBusqueda } from "../../busqueda";
 
 type FiltroCriticidad = "TODOS" | "QUIEBRE" | "ALERTA" | "CRITICA" | "SEGURA" | "RESCATADAS";
 
@@ -302,12 +303,11 @@ export function RundownContenedores({ fechaLunes, origen, simulacion: simulacion
 
   const filas = useMemo(() => {
     if (!simulacion) return [];
-    const term = busqueda.trim().toLowerCase();
     return simulacion.filas.filter(
       (f) =>
         (mostrarSinConsumo || !f.sin_consumo) &&
         cumpleFiltro(f, filtro, umbrales) &&
-        (!term || f.id_material.toLowerCase().includes(term) || f.nombre_material.toLowerCase().includes(term))
+        coincideBusqueda(busqueda, { codigos: [f.id_material], textos: [f.nombre_material] })
     );
   }, [simulacion, busqueda, filtro, umbrales, mostrarSinConsumo]);
 
@@ -403,7 +403,7 @@ export function RundownContenedores({ fechaLunes, origen, simulacion: simulacion
             <Input
               value={busquedaActual}
               onChange={(e) => setBusqueda(e.target.value)}
-              placeholder="Buscar código o descripción..."
+              placeholder="Buscar código o descripción (varios códigos: separá con coma)"
               className="h-8 pl-8 text-xs"
             />
           </div>

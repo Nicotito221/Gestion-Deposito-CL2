@@ -1,6 +1,7 @@
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
 import pyodbc
+from app.repositories.sql_utils import condicion_busqueda
 
 from app.core.config import get_db_connection
 from app.core.time import get_argentina_now
@@ -34,11 +35,10 @@ class ConteoRepository:
             else:
                 t_date = get_argentina_now().date()
 
-            if search and search.strip():
-                term = f"%{search.strip()}%"
-                compacto = "%" + "".join(c for c in search.strip() if c not in "- ") + "%"
-                where_clauses.append("(m.id_material LIKE ? OR m.nombre LIKE ? OR REPLACE(REPLACE(m.id_material, '-', ''), ' ', '') LIKE ?)")
-                params.extend([term, term, compacto])
+            condicion, valores = condicion_busqueda(search, ["m.id_material"], ["m.nombre"])
+            if condicion:
+                where_clauses.append(condicion)
+                params.extend(valores)
 
             if id_proveedor and id_proveedor > 0:
                 where_clauses.append("prov.id_proveedor = ?")

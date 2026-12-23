@@ -52,6 +52,7 @@ import {
   type UsuarioUpdateInput,
 } from "../services/api";
 import { useAuth } from "../context/AuthContext";
+import { coincideBusqueda } from "../busqueda";
 
 const SECTORES_DISPONIBLES = [
   "TODOS",
@@ -135,13 +136,10 @@ export function UserManagement() {
 
   const filteredUsuarios = useMemo(() => {
     return usuarios.filter((u) => {
-      const q = search.toLowerCase().trim();
-      const matchSearch =
-        !q ||
-        u.username.toLowerCase().includes(q) ||
-        u.nombre.toLowerCase().includes(q) ||
-        u.apellido.toLowerCase().includes(q) ||
-        (u.email && u.email.toLowerCase().includes(q));
+      const matchSearch = coincideBusqueda(search, {
+        codigos: [u.username],
+        textos: [u.nombre, u.apellido, u.email],
+      });
 
       const matchRol = filterRol === "TODOS" || u.rol === filterRol;
       const matchSector = filterSector === "TODOS" || u.sector === filterSector;

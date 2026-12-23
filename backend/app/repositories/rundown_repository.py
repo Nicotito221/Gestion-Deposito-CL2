@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import pyodbc
+from app.repositories.sql_utils import condicion_busqueda
 
 from app.core.config import get_db_connection
 from app.core.time import get_argentina_today, get_fecha_operativa_stock
@@ -2281,10 +2282,9 @@ class RundownRepository:
         conn: pyodbc.Connection = self._get_connection()
         cursor = conn.cursor()
         try:
-            term = f"%{query.strip()}%" if query.strip() else "%"
-            compacto = "%" + "".join(c for c in query.strip() if c not in "- ") + "%"
+            condicion, valores = condicion_busqueda(query, ["m.id_material"], ["m.nombre"])
             cursor.execute(
-                """
+                f"""
                 SELECT TOP (?)
                     m.id_material,
                     m.nombre,
@@ -2345,10 +2345,10 @@ class RundownRepository:
                     WHERE id_material = m.id_material AND activo = 1
                     ORDER BY id_parametro DESC
                 ) rpm
-                WHERE m.activo = 1 AND (m.id_material LIKE ? OR m.nombre LIKE ? OR REPLACE(REPLACE(m.id_material, '-', ''), ' ', '') LIKE ?)
+                WHERE m.activo = 1{" AND " + condicion if condicion else ""}
                 ORDER BY m.id_material
                 """,
-                (limit, term, term, compacto),
+                (limit, *valores),
             )
             rows = cursor.fetchall()
             result = []

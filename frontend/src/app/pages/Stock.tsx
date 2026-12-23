@@ -427,7 +427,7 @@ export function Stock() {
                 <form onSubmit={handleSearchStockSubmit} className="relative flex-1">
                   <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                   <Input
-                    placeholder="Buscar por código SAP o descripción..."
+                    placeholder="Buscar por código SAP o descripción (varios códigos: separá con coma o espacio)"
                     className="pl-9 h-9 text-xs"
                     value={searchStockInput}
                     onChange={(e) => setSearchStockInput(e.target.value)}
@@ -681,7 +681,7 @@ export function Stock() {
                 <form onSubmit={handleSearchMovSubmit} className="relative flex-1">
                   <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                   <Input
-                    placeholder="Buscar por código, descripción u observación..."
+                    placeholder="Buscar por código, descripción u observación (varios códigos: separá con coma)"
                     className="pl-9 h-9 text-xs"
                     value={searchMovInput}
                     onChange={(e) => setSearchMovInput(e.target.value)}

@@ -3203,7 +3203,7 @@ export function RundownVivo() {
                     <div className="relative">
                       <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
                       <Input
-                        placeholder="Buscar por código o descripción en el catálogo de materiales..."
+                        placeholder="Buscar en el catálogo por código o descripción (varios códigos: separá con coma)"
                         value={catalogoSearchQuery}
                         onChange={(e) => handleSearchCatalogo(e.target.value)}
                         className="pl-8 text-xs h-8 bg-white"

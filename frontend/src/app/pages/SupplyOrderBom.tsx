@@ -78,7 +78,7 @@ import {
   type DemandItemApi,
 } from "../services/api";
 import { useAuth } from "../context/AuthContext";
-import { coincideCodigo, coincideTexto, normalizarTermino, terminosMultiples } from "../busqueda";
+import { coincideBusqueda } from "../busqueda";
 
 const TENTATIVE_MONTHS_LOOKUP: Record<string, number> = {
   ene: 1, enero: 1, jan: 1,
@@ -292,16 +292,12 @@ export function SupplyOrderBom() {
   }, [fetchData]);
 
   const filteredDemand = useMemo(() => {
-    const term = normalizarTermino(searchDemand);
-    const terminos = terminosMultiples(searchDemand);
     return demandItems.filter((item) => {
       const sds = (item.sd ?? "").split(",").map((s) => s.trim());
-      const matchSearch =
-        !term ||
-        coincideTexto(item.description, term) ||
-        terminos.some(
-          (t) => coincideCodigo(item.part_number, t) || sds.some((sd) => coincideCodigo(sd, t))
-        );
+      const matchSearch = coincideBusqueda(searchDemand, {
+        codigos: [item.part_number, ...sds],
+        textos: [item.description],
+      });
       const matchStatus =
         filterStatus === "todos" ? true : item.status === filterStatus;
       return matchSearch && matchStatus;
@@ -358,15 +354,11 @@ export function SupplyOrderBom() {
   const tableContainerRef = useRef<HTMLDivElement>(null);
 
   const filteredRelations = useMemo(() => {
-    const q = normalizarTermino(searchRelation);
     return relations.filter((rel) => {
-      const matchSearch =
-        coincideTexto(rel.sd, q) ||
-        coincideTexto(rel.sector, q) ||
-        coincideCodigo(rel.codigo_tasa, q) ||
-        coincideCodigo(rel.codigo_sap_padre, q) ||
-        coincideCodigo(rel.id_material_hijo, q) ||
-        coincideTexto(rel.descripcion_hijo, q);
+      const matchSearch = coincideBusqueda(searchRelation, {
+        codigos: [rel.sd, rel.codigo_tasa, rel.codigo_sap_padre, rel.id_material_hijo],
+        textos: [rel.sector, rel.descripcion_hijo],
+      });
       const matchSector =
         filterSector === "todos" ? true : rel.sector === filterSector;
       return matchSearch && matchSector;
@@ -1165,7 +1157,7 @@ export function SupplyOrderBom() {
                 <div className="relative flex-1">
                   <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                   <Input
-                    placeholder="Buscar por SD, Nº de Parte o descripción. Varios SD separados por coma o espacio..."
+                    placeholder="Buscar por SD, Nº de Parte o descripción (varios: separá con coma o espacio)"
                     className="pl-9"
                     value={searchDemand}
                     onChange={(e) => setSearchDemand(e.target.value)}
@@ -1622,7 +1614,7 @@ export function SupplyOrderBom() {
                     <div className="relative flex-1">
                       <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                       <Input
-                        placeholder="Buscar por producto raíz, padre, componente hijo o descripción en la base de datos..."
+                        placeholder="Buscar por producto raíz, padre, componente o descripción (varios códigos: separá con coma)"
                         className="pl-9 text-xs"
                         value={searchEstructura}
                         onChange={(e) => {
@@ -1782,7 +1774,7 @@ export function SupplyOrderBom() {
                     <div className="relative flex-1">
                       <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                       <Input
-                        placeholder="Buscar por SD, código padre, componente hijo o descripción..."
+                        placeholder="Buscar por SD, código padre, componente o descripción (varios: separá con coma)"
                         className="pl-9"
                         value={searchRelation}
                         onChange={(e) => setSearchRelation(e.target.value)}

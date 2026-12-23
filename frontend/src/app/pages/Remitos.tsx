@@ -587,7 +587,7 @@ export function Remitos() {
             <div className="relative w-full sm:w-80">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
               <Input
-                placeholder="Buscar por N° Factura, PO o proveedor..."
+                placeholder="Buscar por N° Factura, PO o proveedor (varios: separá con coma o espacio)"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 className="pl-9 h-9 text-xs"

@@ -20,6 +20,7 @@ import { mensajeError } from "../../services/api";
 import { FilaMaterial, Umbrales } from "./RundownContenedores";
 import { PrevisualizarFacturaDialog } from "./PrevisualizarFacturaDialog";
 import { formatoFechaCorta, formatoNumero, hoyIso } from "./fechas";
+import { coincideBusqueda } from "../../busqueda";
 
 type Nivel = "QUIEBRE" | "ALERTA" | "CRITICA" | "SEGURA" | "SIN_CONSUMO";
 type Modo = "resumen" | "detalle";
@@ -305,11 +306,10 @@ export function VistaMensualContenedores({ fechaReferencia, origen, onCerrar }: 
 
   const filas = useMemo(() => {
     if (!datos) return [];
-    const term = busqueda.trim().toLowerCase();
     return datos.filas.filter((f) => {
       const nivel = niveles.get(f.id_material);
       if (filtroNivel ? nivel !== filtroNivel : nivel === "SIN_CONSUMO" && !mostrarSinConsumo) return false;
-      return !term || f.id_material.toLowerCase().includes(term) || f.nombre_material.toLowerCase().includes(term);
+      return coincideBusqueda(busqueda, { codigos: [f.id_material], textos: [f.nombre_material] });
     });
   }, [datos, busqueda, niveles, filtroNivel, mostrarSinConsumo]);
 
@@ -445,7 +445,7 @@ export function VistaMensualContenedores({ fechaReferencia, origen, onCerrar }: 
             <Input
               value={busquedaActual}
               onChange={(e) => setBusqueda(e.target.value)}
-              placeholder="Buscar código o descripción..."
+              placeholder="Buscar código o descripción (varios códigos: separá con coma)"
               className="h-8 pl-8 text-xs bg-white"
             />
           </div>

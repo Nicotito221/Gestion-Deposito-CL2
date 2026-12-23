@@ -1,6 +1,7 @@
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
 import pyodbc
+from app.repositories.sql_utils import condicion_busqueda
 
 from app.core.config import get_db_connection
 from app.core.time import get_argentina_now, get_argentina_today
@@ -37,14 +38,10 @@ class IngresoRepository:
                 where_clauses.append("im.id_proveedor = ?")
                 params.append(id_proveedor)
 
-            if search and search.strip():
-                term = f"%{search.strip()}%"
-                compacto = "%" + "".join(c for c in search.strip() if c not in "- ") + "%"
-                where_clauses.append(
-                    "(im.numero_factura LIKE ? OR im.orden_compra LIKE ? OR p.nombre LIKE ? "
-                    "OR REPLACE(REPLACE(im.numero_factura, '-', ''), ' ', '') LIKE ? OR REPLACE(REPLACE(im.orden_compra, '-', ''), ' ', '') LIKE ?)"
-                )
-                params.extend([term, term, term, compacto, compacto])
+            condicion, valores = condicion_busqueda(search, ["im.numero_factura", "im.orden_compra"], ["p.nombre"])
+            if condicion:
+                where_clauses.append(condicion)
+                params.extend(valores)
 
             where_str = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
 

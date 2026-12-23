@@ -884,7 +884,7 @@ export function NewOrder() {
               <div className="relative">
                 <div className="relative">
                   <Input
-                    placeholder="Escriba código SAP, descripción o nombre de caja para buscar..."
+                    placeholder="Código SAP, descripción o caja (varios códigos: separá con coma)"
                     value={searchValue}
                     onChange={(e) => {
                       setSearchValue(e.target.value);

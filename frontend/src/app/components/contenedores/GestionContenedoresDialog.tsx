@@ -19,6 +19,7 @@ import {
 import { mensajeError } from "../../services/api";
 import { DesactivarContenedorDialog } from "./DesactivarContenedorDialog";
 import { formatoFechaCorta } from "./fechas";
+import { coincideBusqueda } from "../../busqueda";
 
 type Filtro = "todos" | "activos" | "desactivados";
 
@@ -119,12 +120,10 @@ export function GestionContenedoresDialog({ origen, abierto, onCambiarAbierto, o
   }, [abierto, cargar]);
 
   const grupos = useMemo(() => {
-    const term = busqueda.trim().toLowerCase();
     const filtrados = contenedores.filter((c) => {
       if (filtro === "activos" && c.desactivado) return false;
       if (filtro === "desactivados" && !c.desactivado) return false;
-      if (!term) return true;
-      return c.numero_contenedor.toLowerCase().includes(term) || (c.numero_factura ?? "").toLowerCase().includes(term);
+      return coincideBusqueda(busqueda, { codigos: [c.numero_contenedor, c.numero_factura] });
     });
     return agrupar(filtrados, contenedores);
   }, [contenedores, busqueda, filtro]);
@@ -187,7 +186,7 @@ export function GestionContenedoresDialog({ origen, abierto, onCambiarAbierto, o
                 autoFocus
                 value={busqueda}
                 onChange={(e) => setBusqueda(e.target.value)}
-                placeholder="Buscar contenedor o factura..."
+                placeholder="Buscar contenedor o factura (varios: separá con coma o espacio)"
                 className="h-8 pl-8 text-xs"
               />
             </div>

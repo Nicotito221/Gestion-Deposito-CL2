@@ -7,7 +7,7 @@ from app.core.config import get_db_connection
 from app.core.time import get_argentina_now, get_argentina_today
 from app.repositories.auditoria_repository import AuditoriaRepository
 from app.core.auditoria_detalle import construir_detalle
-from app.repositories.sql_utils import lotes_in
+from app.repositories.sql_utils import condicion_busqueda, lotes_in
 
 
 _SQL_FROM_STOCK = """
@@ -76,11 +76,10 @@ class StockRepository:
             where_clauses: List[str] = ["m.activo = 1", "ISNULL(m.categoria, '') <> 'CAJA_PEDIDO'"]
             params: List[Any] = []
 
-            if search and search.strip():
-                term = f"%{search.strip()}%"
-                compacto = "%" + "".join(c for c in search.strip() if c not in "- ") + "%"
-                where_clauses.append("(m.id_material LIKE ? OR m.nombre LIKE ? OR REPLACE(REPLACE(m.id_material, '-', ''), ' ', '') LIKE ?)")
-                params.extend([term, term, compacto])
+            condicion, valores = condicion_busqueda(search, ["m.id_material"], ["m.nombre"])
+            if condicion:
+                where_clauses.append(condicion)
+                params.extend(valores)
 
             if id_proveedor and id_proveedor > 0:
                 where_clauses.append("prov.id_proveedor = ?")
@@ -533,13 +532,10 @@ class StockRepository:
             where_clauses: List[str] = []
             params: List[Any] = []
 
-            if search and search.strip():
-                term = f"%{search.strip()}%"
-                compacto = "%" + "".join(c for c in search.strip() if c not in "- ") + "%"
-                where_clauses.append(
-                    "(ms.id_material LIKE ? OR m.nombre LIKE ? OR ms.observacion LIKE ? OR REPLACE(REPLACE(ms.id_material, '-', ''), ' ', '') LIKE ?)"
-                )
-                params.extend([term, term, term, compacto])
+            condicion, valores = condicion_busqueda(search, ["ms.id_material"], ["m.nombre", "ms.observacion"])
+            if condicion:
+                where_clauses.append(condicion)
+                params.extend(valores)
 
             if tipo and tipo.strip() and tipo != "all":
                 where_clauses.append("ms.tipo = ?")
@@ -622,13 +618,10 @@ class StockRepository:
             where_clauses: List[str] = ["m.activo = 1", "ISNULL(m.categoria, '') <> 'CAJA_PEDIDO'"]
             params: List[Any] = []
 
-            if search and search.strip():
-                term = f"%{search.strip()}%"
-                compacto = "".join(c for c in search.strip() if c not in "- ")
-                where_clauses.append(
-                    "(m.id_material LIKE ? OR m.nombre LIKE ? OR REPLACE(REPLACE(m.id_material, '-', ''), ' ', '') LIKE ?)"
-                )
-                params.extend([term, term, f"%{compacto}%"])
+            condicion, valores = condicion_busqueda(search, ["m.id_material"], ["m.nombre"])
+            if condicion:
+                where_clauses.append(condicion)
+                params.extend(valores)
 
             if id_proveedor and id_proveedor > 0:
                 where_clauses.append("prov.id_proveedor = ?")

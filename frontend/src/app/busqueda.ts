@@ -31,3 +31,28 @@ export function coincideNumero(valor: number, termino: string): boolean {
   const limpio = termino.replace(/^#/, "").replace(/^0+(?=\d)/, "");
   return limpio.length > 0 && /^\d+$/.test(limpio) && String(valor).includes(limpio);
 }
+
+type Valor = string | null | undefined;
+
+export interface CamposBusqueda {
+  codigos?: Valor[];
+  textos?: Valor[];
+  numeros?: number[];
+}
+
+export function coincideBusqueda(texto: string, { codigos = [], textos = [], numeros = [] }: CamposBusqueda): boolean {
+  const termino = normalizarTermino(texto);
+  if (!termino) return true;
+  if (
+    textos.some((t) => coincideTexto(t, termino)) ||
+    codigos.some((c) => coincideCodigo(c, termino)) ||
+    numeros.some((n) => coincideNumero(n, termino))
+  ) {
+    return true;
+  }
+  const terminos = terminosMultiples(texto);
+  return (
+    terminos.length > 1 &&
+    terminos.some((t) => codigos.some((c) => coincideCodigo(c, t)) || numeros.some((n) => coincideNumero(n, t)))
+  );
+}

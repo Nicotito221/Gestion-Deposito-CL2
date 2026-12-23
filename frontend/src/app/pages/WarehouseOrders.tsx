@@ -36,7 +36,7 @@ import { toast } from "sonner";
 import { getPedidos, type PedidoOut } from "../services/api";
 import { formatSoloFechaAR, formatFechaHoraAR, getTodayISODate } from "../components/ui/format";
 import { DeliveryNoteModal } from "../components/DeliveryNoteModal";
-import { coincideCodigo, coincideNumero, coincideTexto, normalizarTermino } from "../busqueda";
+import { coincideBusqueda } from "../busqueda";
 
 const statusConfig: Record<string, { label: string; color: string }> = {
   pendiente: { label: "Pendiente", color: "bg-amber-100 text-amber-800 border-amber-200" },
@@ -101,15 +101,12 @@ export function WarehouseOrders() {
     if (statusFilter === "tarde") {
       list = list.filter((o) => o.es_demorado && o.estado !== "completo" && o.estado !== "cancelado");
     }
-    const term = normalizarTermino(search);
-    if (!term) return list;
-    return list.filter(
-      (o) =>
-        coincideNumero(o.id_pedido, term) ||
-        coincideTexto(o.sector, term) ||
-        coincideTexto(o.usuario_solicitante, term) ||
-        coincideTexto(o.comentario, term) ||
-        (o.items ?? []).some((it) => coincideCodigo(it.id_material, term) || coincideTexto(it.nombre_material, term))
+    return list.filter((o) =>
+      coincideBusqueda(search, {
+        numeros: [o.id_pedido],
+        codigos: (o.items ?? []).map((it) => it.id_material),
+        textos: [o.sector, o.usuario_solicitante, o.comentario, ...(o.items ?? []).map((it) => it.nombre_material)],
+      })
     );
   }, [orders, search, statusFilter]);
 
@@ -201,7 +198,7 @@ export function WarehouseOrders() {
             <div className="relative flex-1">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
               <Input
-                placeholder="Buscar por N.º, solicitante o sector..."
+                placeholder="Buscar por N.º, PN, solicitante o sector (varios: separá con coma)"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 className="pl-9 text-xs"

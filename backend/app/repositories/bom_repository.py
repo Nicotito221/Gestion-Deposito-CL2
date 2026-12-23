@@ -1,5 +1,6 @@
 from typing import List, Optional, Tuple
 import pyodbc
+from app.repositories.sql_utils import condicion_busqueda
 
 from app.core.config import get_db_connection
 from app.schemas.bom import (
@@ -60,14 +61,12 @@ class BomRepository:
                 where_clauses.append("s.sector = ?")
                 params.append(sector)
 
-            if search:
-                pattern = f"%{search.strip()}%"
-                compacto = "%" + "".join(c for c in search.strip() if c not in "- ") + "%"
-                where_clauses.append(
-                    "(s.sd LIKE ? OR s.codigo_tasa LIKE ? OR s.codigo_sap_padre LIKE ? OR s.id_material_hijo LIKE ? OR m.nombre LIKE ? "
-                    "OR REPLACE(REPLACE(s.codigo_sap_padre, '-', ''), ' ', '') LIKE ? OR REPLACE(REPLACE(s.id_material_hijo, '-', ''), ' ', '') LIKE ?)"
-                )
-                params.extend([pattern, pattern, pattern, pattern, pattern, compacto, compacto])
+            condicion, valores = condicion_busqueda(
+                search, ["s.sd", "s.codigo_tasa", "s.codigo_sap_padre", "s.id_material_hijo"], ["m.nombre"]
+            )
+            if condicion:
+                where_clauses.append(condicion)
+                params.extend(valores)
 
             where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
 
@@ -371,14 +370,10 @@ class BomRepository:
             where_conditions = ["b.id_version = ?"]
             params: List[object] = [target_version_id]
 
-            if search and search.strip():
-                s = f"%{search.strip()}%"
-                compacto = "%" + "".join(c for c in search.strip() if c not in "- ") + "%"
-                where_conditions.append(
-                    "(b.id_producto_raiz LIKE ? OR b.id_padre LIKE ? OR b.id_hijo LIKE ? OR m.nombre LIKE ? "
-                    "OR REPLACE(REPLACE(b.id_producto_raiz, '-', ''), ' ', '') LIKE ? OR REPLACE(REPLACE(b.id_padre, '-', ''), ' ', '') LIKE ? OR REPLACE(REPLACE(b.id_hijo, '-', ''), ' ', '') LIKE ?)"
-                )
-                params.extend([s, s, s, s, compacto, compacto, compacto])
+            condicion, valores = condicion_busqueda(search, ["b.id_producto_raiz", "b.id_padre", "b.id_hijo"], ["m.nombre"])
+            if condicion:
+                where_conditions.append(condicion)
+                params.extend(valores)
 
             where_sql = " AND ".join(where_conditions)
 

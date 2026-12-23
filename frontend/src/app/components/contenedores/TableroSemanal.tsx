@@ -6,6 +6,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
 import { ContenedorItem } from "../../services/contenedorService";
 import { DIAS_NOMBRES, DIAS_SEMANA, formatoFechaCorta, sumarDias } from "./fechas";
 import { TarjetaContenedor } from "./TarjetaContenedor";
+import { coincideBusqueda } from "../../busqueda";
 
 export type AsignacionSemana = Record<number, number[]>;
 
@@ -48,15 +49,10 @@ export function TableroSemanal({
   }, [asignacion]);
 
   const filtrados = useMemo(() => {
-    const term = busqueda.trim().toLowerCase();
-    if (!term) return contenedores;
-    return contenedores.filter(
-      (c) =>
-        c.numero_contenedor.toLowerCase().includes(term) ||
-        (c.numero_factura ?? "").toLowerCase().includes(term) ||
-        c.detalles.some(
-          (d) => d.pn_factura.toLowerCase().includes(term) || (d.id_material ?? "").toLowerCase().includes(term)
-        )
+    return contenedores.filter((c) =>
+      coincideBusqueda(busqueda, {
+        codigos: [c.numero_contenedor, c.numero_factura, ...c.detalles.flatMap((d) => [d.pn_factura, d.id_material])],
+      })
     );
   }, [contenedores, busqueda]);
 
@@ -158,7 +154,7 @@ export function TableroSemanal({
             <Input
               value={busqueda}
               onChange={(e) => setBusqueda(e.target.value)}
-              placeholder="Contenedor, factura o PN..."
+              placeholder="Contenedor, factura o PN (varios: separá con coma)"
               className="h-8 pl-8 text-xs"
             />
           </div>

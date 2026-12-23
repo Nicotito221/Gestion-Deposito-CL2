@@ -16,6 +16,7 @@ import {
 } from "../../services/contenedorService";
 import { mensajeError } from "../../services/api";
 import { ORIGENES_EXCLUIDOS, SelectorOrigen } from "./SelectorOrigen";
+import { coincideBusqueda } from "../../busqueda";
 
 const MAX_CONVERSIONES_VISIBLES = 100;
 
@@ -134,16 +135,9 @@ export function ImportacionesPanel({ origenes, onImportado }: ImportacionesPanel
   );
 
   const conversionesFiltradas = useMemo(() => {
-    const term = busqueda.trim().toLowerCase();
-    const lista = term
-      ? conversiones.filter(
-          (c) =>
-            c.pn_factura.toLowerCase().includes(term) ||
-            (c.id_material ?? "").toLowerCase().includes(term) ||
-            (c.origen ?? "").toLowerCase().includes(term) ||
-            (c.sd ?? "").toLowerCase().includes(term)
-        )
-      : conversiones;
+    const lista = conversiones.filter((c) =>
+      coincideBusqueda(busqueda, { codigos: [c.pn_factura, c.id_material, c.sd], textos: [c.origen] })
+    );
     return lista.slice(0, MAX_CONVERSIONES_VISIBLES);
   }, [conversiones, busqueda]);
 
@@ -297,7 +291,7 @@ export function ImportacionesPanel({ origenes, onImportado }: ImportacionesPanel
               <Input
                 value={busqueda}
                 onChange={(e) => setBusqueda(e.target.value)}
-                placeholder="Buscar PN, material u origen..."
+                placeholder="Buscar PN, material u origen (varios: separá con coma o espacio)"
                 className="h-8 pl-8 text-xs"
               />
             </div>

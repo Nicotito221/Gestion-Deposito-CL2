@@ -5,6 +5,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "../ui/input";
 import { ContenedorItem } from "../../services/contenedorService";
 import { formatoFechaCorta, formatoNumero } from "./fechas";
+import { coincideBusqueda } from "../../busqueda";
 
 interface DetalleContenedorDialogProps {
   contenedor: ContenedorItem;
@@ -17,11 +18,7 @@ export function DetalleContenedorDialog({ contenedor, estado, abierto, onCambiar
   const [busqueda, setBusqueda] = useState<string>("");
 
   const piezas = useMemo(() => {
-    const term = busqueda.trim().toLowerCase();
-    if (!term) return contenedor.detalles;
-    return contenedor.detalles.filter(
-      (d) => d.pn_factura.toLowerCase().includes(term) || (d.id_material ?? "").toLowerCase().includes(term)
-    );
+    return contenedor.detalles.filter((d) => coincideBusqueda(busqueda, { codigos: [d.pn_factura, d.id_material] }));
   }, [contenedor.detalles, busqueda]);
 
   const totalPiezas = useMemo(
@@ -65,7 +62,7 @@ export function DetalleContenedorDialog({ contenedor, estado, abierto, onCambiar
             autoFocus
             value={busqueda}
             onChange={(e) => setBusqueda(e.target.value)}
-            placeholder="Buscar pieza por código BOM o PN de factura..."
+            placeholder="Buscar por código BOM o PN de factura (varios: separá con coma o espacio)"
             className="h-8 pl-8 text-xs"
           />
         </div>

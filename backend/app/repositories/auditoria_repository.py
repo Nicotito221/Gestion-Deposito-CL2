@@ -1,6 +1,7 @@
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 import pyodbc
+from app.repositories.sql_utils import condicion_busqueda
 
 from app.core.config import get_db_connection
 from app.core.time import get_argentina_now
@@ -131,12 +132,12 @@ class AuditoriaRepository:
                 where_conditions.append("p.estado = ?")
                 params.append(estado)
 
-            if search:
-                s_term = f"%{search.strip()}%"
-                where_conditions.append(
-                    "(CAST(p.id_pedido AS VARCHAR) LIKE ? OR RIGHT('000000' + CAST(p.id_pedido AS VARCHAR), 6) LIKE ? OR p.sector LIKE ?)"
-                )
-                params.extend([s_term, s_term, s_term])
+            condicion, valores = condicion_busqueda(
+                search, ["CAST(p.id_pedido AS VARCHAR)", "RIGHT('000000' + CAST(p.id_pedido AS VARCHAR), 6)"], ["p.sector"]
+            )
+            if condicion:
+                where_conditions.append(condicion)
+                params.extend(valores)
 
             where_sql = " AND ".join(where_conditions)
 
